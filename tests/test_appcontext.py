@@ -23,8 +23,8 @@ def _make_test_context() -> AppContext:
     """创建最小测试用 AppContext"""
     from magnet_harvester.crawler import MagnetCrawler
     from magnet_harvester.classifier import LocalClassifier
-    from magnet_harvester.qbit_client import QBittorrentClient
-    from magnet_harvester.config import CrawlerConfig, QBitConfig
+    from magnet_harvester.aria2_client import Aria2BridgeClient
+    from magnet_harvester.config import Aria2Config, CrawlerConfig
     from magnet_harvester.pipeline import HarvestPipeline
 
     store = AsyncItemStore(FakeStore())
@@ -32,7 +32,7 @@ def _make_test_context() -> AppContext:
     cfg = CrawlerConfig(headless=True, timeout=5)
     crawler = MagnetCrawler(config=cfg)
     classifier = LocalClassifier()
-    qbit = QBittorrentClient(config=QBitConfig(host="http://localhost:9999"))
+    qbit = Aria2BridgeClient(config=Aria2Config(state_db_path=":memory:"))
     pipeline = HarvestPipeline(
         crawler=crawler, classifier=classifier, qbit=qbit, store=store, bus=bus
     )
@@ -102,9 +102,16 @@ def test_appcontext_in_lifespan():
 def test_runtime_context_replaces_qbit_everywhere():
     import asyncio
 
+    from magnet_harvester.config import Aria2Config
+
     class FakeQbit:
-        def __init__(self):
+        def __init__(self, config=None):
+            self.config = config
+            self.ping_ok = True
             self.closed = False
+
+        async def ping(self):
+            return self.ping_ok
 
         async def close(self):
             self.closed = True
@@ -116,17 +123,30 @@ def test_runtime_context_replaces_qbit_everywhere():
         def replace_download_phase(self, new_qbit):
             self.replaced_with = new_qbit
 
+    class FakeSettings:
+        def build_aria2_config(self, rpc_url, secret, save_path):
+            candidate = Aria2Config(rpc_url=rpc_url, secret=secret, save_path=save_path or "")
+            candidate.validate()
+            return candidate
+
+        def persist_aria2_config(self, config):
+            pass
+
+        def commit_aria2_config(self, config):
+            pass
+
     ctx = _make_test_context()
-    old_qbit = ctx.core.qbit
-    new_qbit = FakeQbit()
+    old_qbit = FakeQbit()
+    ctx.core.qbit = old_qbit
     ctx.core.pipeline = FakePipeline()
-    runtime = QBitRuntime.from_context(ctx)
+    runtime = QBitRuntime.from_context(ctx, settings=FakeSettings(), client_factory=FakeQbit)
 
-    asyncio.run(runtime.replace_qbit(new_qbit))
+    asyncio.run(runtime.replace_aria2_config(rpc_url="http://new:6800", secret="s", save_path=""))
 
-    assert ctx.core.qbit is new_qbit
-    assert ctx.core.pipeline.replaced_with is new_qbit
-    assert old_qbit._client is None
+    assert ctx.core.qbit is not old_qbit
+    assert ctx.core.qbit.config.rpc_url == "http://new:6800/jsonrpc"
+    assert ctx.core.pipeline.replaced_with is ctx.core.qbit
+    assert old_qbit.closed is True
 
 
 @pytest.mark.asyncio
@@ -321,7 +341,7 @@ async def test_main_lifespan_supports_end_to_end_pipeline_flow(monkeypatch, tmp_
     assert created["crawler"].stopped is True
     assert created["sync_loop"].started is True
     assert created["sync_loop"].stopped is True
-    assert created["sync_loop"].poll_interval == assembly_module.settings.QBIT_SYNC_INTERVAL
+    assert created["sync_loop"].poll_interval == assembly_module.settings.ARIA2_SYNC_INTERVAL
     assert created["qbit"].closed is True
 
 
@@ -375,13 +395,11 @@ def test_runtime_service_constructor_contracts_are_not_typed_as_any():
         DiscoveryTransitions,
         DownloadTransitions,
     )
-    from magnet_harvester.qbit_client import QBittorrentClient
     from magnet_harvester.services.user_actions import UserActionExecutor
     from magnet_harvester.services.qbit_sync import QBitSyncLoop
 
     event_hints = Event.__annotations__
     error_record_hints = ErrorRecord.__annotations__
-    qbit_client_hints = QBittorrentClient.get_maindata.__annotations__
     websocket_hints = WSBroadcaster.__init__.__annotations__
     classify_usage_hints = ClassifyPhase.usage.fget.__annotations__
     download_phase_hints = DownloadPhase.__annotations__
@@ -397,7 +415,6 @@ def test_runtime_service_constructor_contracts_are_not_typed_as_any():
     assert "Any" not in str(event_hints["data"]), "Event.data"
     assert "Any" not in str(Subscriber), "Subscriber"
     assert "Any" not in str(error_record_hints["details"]), "ErrorRecord.details"
-    assert "Any" not in str(qbit_client_hints["return"]), "QBittorrentClient.get_maindata"
     assert "Any" not in str(websocket_hints["store"]), "WSBroadcaster.store"
     assert "Any" not in str(classify_usage_hints["return"]), "ClassifyPhase.usage"
     assert "last_error" in download_phase_hints, "DownloadPhase.last_error"

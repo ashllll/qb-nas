@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from magnet_harvester.models import TaskStatus
-from magnet_harvester.qbit_client import QBittorrentClient, TorrentStatusMapper
+from magnet_harvester.qbit_client.mapper import TorrentStatusMapper
 
 
 def _map(state: str, progress: float = 0.0, **extra) -> dict:
@@ -162,17 +162,3 @@ def test_healthy_states_have_no_error_msg():
     ]:
         result = TorrentStatusMapper.map({"state": state, "progress": progress})
         assert result["error_msg"] is None
-
-
-def test_qbit_client_status_mapping_keeps_backward_compatibility():
-    states = [
-        ("queuedDL", 0.0),
-        ("pausedDL", 0.0),
-        ("stoppedDL", 0.0),
-        ("downloading", 0.42),
-        ("uploading", 1.0),
-        ("error", 0.0),
-    ]
-    for state, progress in states:
-        torrent = {"state": state, "progress": progress}
-        assert QBittorrentClient.map_torrent_status(torrent) == TorrentStatusMapper.map(torrent)

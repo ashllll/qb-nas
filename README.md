@@ -59,11 +59,11 @@ Magnet Harvester（`qb-nas`）是一套**自托管的磁力采集 → 分类 →
 
 ### 0. 前置条件
 
-| 角色        | 要求                                                                                     |
-| ----------- | ---------------------------------------------------------------------------------------- |
-| NAS         | 飞牛 fnOS，已装 Docker 与 Docker Compose；数据盘建议 ≥ 50 GB 空闲           |
+| 角色         | 要求                                                                                                                       |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| NAS          | 飞牛 fnOS，已装 Docker 与 Docker Compose；数据盘建议 ≥ 50 GB 空闲                                                          |
 | 下载中心桥接 | NAS 已安装 [aria2bridge](https://github.com/jjsxjxj/fnos-aria2-bridge)（目前 x86_64，需要 Python 3.12 应用），下载中心可用 |
-| Mac（可选） | macOS 13+，装过 Xcode Command Line Tools（`xcode-select --install`），用于构建菜单栏代理 |
+| Mac（可选）  | macOS 13+，装过 Xcode Command Line Tools（`xcode-select --install`），用于构建菜单栏代理                                   |
 
 先在飞牛应用中心手动安装桥接 FPK，按向导设置专用账号、RPC 密钥和默认保存目录。桥接要求账号未开启两步验证；使用专用低权限账号，不改主账号的两步验证。桥接只放在可信局域网，6800 端口不要映射公网。
 
@@ -98,14 +98,14 @@ Key     /vol3/1000/qb-nas/api-key.txt        # 程序通道用，浏览器不需
 
 常用安装参数（完整列表 `bash deploy/install.sh --help`）：
 
-| 参数                          | 说明                                                        |
-| ----------------------------- | ----------------------------------------------------------- |
-| `--prefix DIR`                | 安装根目录，默认 `/vol3/1000/qb-nas`（必须在存储空间 3 下） |
-| `--port N` / `--bind-ip ADDR` | 对外端口（默认 8899）/ 只监听指定局域网地址                 |
+| 参数                           | 说明                                                             |
+| ------------------------------ | ---------------------------------------------------------------- |
+| `--prefix DIR`                 | 安装根目录，默认 `/vol3/1000/qb-nas`（必须在存储空间 3 下）      |
+| `--port N` / `--bind-ip ADDR`  | 对外端口（默认 8899）/ 只监听指定局域网地址                      |
 | `--aria2-url` / `--aria2-path` | 桥接 RPC 地址与 NAS 下载目录；RPC 密钥建议在网页「连接设置」里填 |
-| `--test`                      | 测试档：`/vol3/1000/qb-nas-test`、端口 18999，不碰正式目录  |
-| `--prepare` / `--no-start`    | 只摆文件 / 只构建不启动                                     |
-| `--commit SHA`                | 记录构建来源（推 GitHub 后用 `git rev-parse --short HEAD`） |
+| `--test`                       | 测试档：`/vol3/1000/qb-nas-test`、端口 18999，不碰正式目录       |
+| `--prepare` / `--no-start`     | 只摆文件 / 只构建不启动                                          |
+| `--commit SHA`                 | 记录构建来源（推 GitHub 后用 `git rev-parse --short HEAD`）      |
 
 安装后跑一次自检（容器、健康、Key、挂载、配置事实源、只监听局域网、kill -9 自愈）：
 
@@ -115,7 +115,7 @@ ssh llll@192.168.20.193 'cd /vol3/1000/qb-nas && bash deploy/verify.sh --crash'
 
 **升级**：重复上面的「同步 + install」即可，配置与数据库保留；**卸载**：`bash deploy/uninstall.sh`（默认保留数据，`--purge --yes` 连数据一起删）。
 
-**资源库保留**：不自动清理，也没有 TTL。SQLite 只增不减；单条用界面删除，整库用 `DELETE /api/items?scope=all`（只删资源库，不动 qB 队列）。需要自动归档时再单独设计。
+**资源库保留**：不自动清理，也没有 TTL。SQLite 只增不减；单条用界面删除，整库用 `DELETE /api/items?scope=all`（只删资源库，不动下载中心队列）。需要自动归档时再单独设计。
 
 ### 2. 构建并安装 Mac 菜单栏代理（可选，但推荐）
 
@@ -172,7 +172,7 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 
 - 右侧面板读的是服务端真实配置（RPC 密钥不回显）；「保存并测试」会写 `config/.env` 并热替换桥接客户端，无需重启。
 - RPC 地址填 `http://<NAS-IP>:6800/jsonrpc`，密钥填桥接的 Secret；可选下载目录填 NAS 真实路径（如 `/vol3/1000/Download`），留空使用桥接默认目录。分类子目录会附加到该目录，无需挂载 NAS 下载盘到采集服务。
-- 切换只影响今后的提交；已有 Docker qB 任务、文件不会被迁移、删除或停止，也不会自动回退到 Docker qB。旧 `QBIT_*` 配置可以留作历史记录，但不再控制下载。
+- 切换只影响今后的提交；已有 Docker qB 任务、文件不会被迁移、删除或停止，也不会自动回退到 Docker qB。旧 `QBIT_*` 变量已不再读取，可以留作历史记录。
 - 本项目提交得到的 GID 与磁力哈希保存在 `STORE_DB_PATH` 的数据库中，重启继续同步；不要只迁移 `.env` 而遗漏数据库。
 - 提交超时或中断且没有收到 GID 时，会保留“结果未知”记录并阻止重复提交。当前没有页面恢复入口，需要核对 NAS 后按[人工恢复步骤](docs/verification.md#提交结果未知时的人工恢复)处理，不能直接反复点下载。
 - 上游 v1.0.18 的超时补偿按创建时间挑选任务；其他客户端同时提交时仍可能返回错误 GID。本项目串行提交只能减少自身并发，不能修复上游的跨客户端误匹配。
@@ -186,14 +186,14 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 
 **资源条目**（`/api/items` 的 `status`）：
 
-| 状态          | 含义              | 下一步                       |
-| ------------- | ----------------- | ---------------------------- |
-| `pending`     | 已入库，待分类    | 自动进入分类                 |
-| `classified`  | 分类完成          | 可下载                       |
+| 状态          | 含义                   | 下一步                           |
+| ------------- | ---------------------- | -------------------------------- |
+| `pending`     | 已入库，待分类         | 自动进入分类                     |
+| `classified`  | 分类完成               | 可下载                           |
 | `queued`      | 已提交下载中心，排队中 | 等待下载中心调度                 |
-| `downloading` | 下载中心正在下载       | 看百分比                     |
-| `success`     | 下载完成          | —                            |
-| `failed`      | 提交或下载失败    | 看 `error` 字段与任务面板    |
+| `downloading` | 下载中心正在下载       | 看百分比                         |
+| `success`     | 下载完成               | —                                |
+| `failed`      | 提交或下载失败         | 看 `error` 字段与任务面板        |
 | `paused`      | 下载中心中暂停         | 在下载中心里恢复，页面状态会同步 |
 
 **采集任务**（`/api/v1/status?jobs=N`）：`status` 四态 + `reason`（`no_magnet` 页面没有磁力、`http_error` 状态码异常、`sslerror` TLS/代理问题、`timeout` 超时、`robots` 被 robots.txt 拒绝）。
@@ -206,21 +206,21 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 
 配置文件只有一个：`/vol3/1000/qb-nas/config/.env`（600）。网页「保存并测试」写它、`install.sh` 幂等合并它、容器启动读它——**不要**在别处再维护第二份配置。优先级：文件 > 进程环境 > 内置默认；`SERVICE_HOST` / `SERVICE_PORT` / `STORE_DB_PATH` 由 compose 钉死。
 
-| 变量                                                            | 说明                                                        | 默认              |
-| --------------------------------------------------------------- | ----------------------------------------------------------- | ----------------- |
-| `ARIA2_RPC_URL` / `ARIA2_SECRET` | 桥接 JSON-RPC 地址与密钥 | 空（先配置） |
-| `ARIA2_SAVE_PATH` | NAS 下载根目录；留空使用桥接默认目录 | 空 |
-| `ARIA2_SYNC_INTERVAL`                                            | 下载中心状态轮询间隔（秒）                                       | `2.0`             |
-| `AUTH_MODE`                                                     | `trusted`（局域网内直接读写）/ `strict`（写必须带 API Key） | `trusted`         |
-| `API_KEY`                                                       | 程序通道 `X-API-Key`（Mac 代理等）；浏览器不使用            | 空（strict 下必填） |
-| `TRUSTED_HOSTS`                                                 | 额外允许的 Host（域名/反代场景，防 DNS rebinding）          | 空                |
-| `SITE_COOKIES`                                                  | 需要登录站点的 Cookie 注入，JSON `{"domain": "cookie"}`     | `{}`              |
-| `CRAWLER_TIMEOUT` / `CRAWLER_MAX_DEPTH` / `CRAWLER_PER_HOST_CONCURRENCY` | 抓取超时 / 最大深度 / 同一站点并发                         | `30` / `2` / `4`  |
-| `CRAWLER_ALLOWED_RESOLUTIONS`                                   | 只保留这些清晰度（逗号分隔）                                | `2160p,4k`        |
-| `CRAWLER_ALLOW_FAKE_IP`                                         | 允许 mihomo/Clash fake-IP 作为抓取目标（SSRF 豁免）         | `false`           |
-| `STORE_BACKEND` / `STORE_DB_PATH`                               | `memory` 或 `sqlite` 及数据库路径                           | `memory` / —      |
-| `MIN_DISK_SPACE_GB`                                             | 磁盘告警阈值                                                | `10.0`            |
-| `LOG_LEVEL` / `LOG_FILE`                                        | 日志级别与文件输出（轮转）                                  | `INFO` / 控制台   |
+| 变量                                                                     | 说明                                                        | 默认                |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------- | ------------------- |
+| `ARIA2_RPC_URL` / `ARIA2_SECRET`                                         | 桥接 JSON-RPC 地址与密钥                                    | 空（先配置）        |
+| `ARIA2_SAVE_PATH`                                                        | NAS 下载根目录；留空使用桥接默认目录                        | 空                  |
+| `ARIA2_SYNC_INTERVAL`                                                    | 下载中心状态轮询间隔（秒）                                  | `2.0`               |
+| `AUTH_MODE`                                                              | `trusted`（局域网内直接读写）/ `strict`（写必须带 API Key） | `trusted`           |
+| `API_KEY`                                                                | 程序通道 `X-API-Key`（Mac 代理等）；浏览器不使用            | 空（strict 下必填） |
+| `TRUSTED_HOSTS`                                                          | 额外允许的 Host（域名/反代场景，防 DNS rebinding）          | 空                  |
+| `SITE_COOKIES`                                                           | 需要登录站点的 Cookie 注入，JSON `{"domain": "cookie"}`     | `{}`                |
+| `CRAWLER_TIMEOUT` / `CRAWLER_MAX_DEPTH` / `CRAWLER_PER_HOST_CONCURRENCY` | 抓取超时 / 最大深度 / 同一站点并发                          | `30` / `2` / `4`    |
+| `CRAWLER_ALLOWED_RESOLUTIONS`                                            | 只保留这些清晰度（逗号分隔）                                | `2160p,4k`          |
+| `CRAWLER_ALLOW_FAKE_IP`                                                  | 允许 mihomo/Clash fake-IP 作为抓取目标（SSRF 豁免）         | `false`             |
+| `STORE_BACKEND` / `STORE_DB_PATH`                                        | `memory` 或 `sqlite` 及数据库路径                           | `memory` / —        |
+| `MIN_DISK_SPACE_GB`                                                      | 磁盘告警阈值                                                | `10.0`              |
+| `LOG_LEVEL` / `LOG_FILE`                                                 | 日志级别与文件输出（轮转）                                  | `INFO` / 控制台     |
 
 > 时间约定：数据与接口时间戳一律 **UTC-aware**（`+00:00`，来自 `utils/timeutil.utc_now()`）；前端按 `updated_at` 的 ISO 字符串字典序比较，不要写入 naive 时间戳。
 
@@ -258,7 +258,7 @@ qb-nas/
 │   ├── services/              # ingest / qbit_sync / item_queries / observability
 │   ├── classifier/            # 关键词 → 厂牌 → 回退 规则链
 │   ├── aria2_client.py        # fnOS Aria2 桥接提交、GID 持久化和状态同步
-│   ├── qbit_client/           # 旧 qB 实现与复用的状态/路径辅助代码
+│   ├── qbit_client/           # aria2 链路复用的状态映射、路径安全与统计辅助
 │   ├── api/                   # REST / WebSocket / 静态页
 │   ├── context/               # AppContext 依赖容器 · 下载器配置热替换
 │   └── utils/                 # SSRF 校验、鉴权、序列化、后台任务
@@ -298,7 +298,7 @@ bash scripts/preflight.sh --fast  # 只跑 lint/format
 | --------------------------------- | ----------------------------------------------------- | --------------------------------------------------------- |
 | 抓取全部失败（`sslerror` / 超时） | NAS 上 `curl -v https://目标站`；网关日志             | NAS 出口被强制直连，海外站需要加 AND 放行规则             |
 | 页面显示「没有找到磁力」          | 任务面板的触发 URL 与页数                             | 页面确实没有 `magnet:`；站点需要登录（用 `SITE_COOKIES`） |
-| 下载中心显示离线 / 提交失败            | 右侧连接设置 →「保存并测试」；`docker logs`           | RPC 地址/密钥、桥接里的飞牛登录或目录权限                        |
+| 下载中心显示离线 / 提交失败       | 右侧连接设置 →「保存并测试」；`docker logs`           | RPC 地址/密钥、桥接里的飞牛登录或目录权限                 |
 | 下载完成但页面不更新              | `/api/health`、WebSocket 状态                         | 同步循环异常或 WS 断线（会自动重连）                      |
 | 修改配置后重启又回去了            | `docker logs qb-nas-center \| head -5` 的配置事实源行 | 改错文件；唯一事实源是 `config/.env`                      |
 | 页面时间对不上                    | 时间戳约定                                            | 数据一律 UTC-aware；容器 `TZ=UTC` 只影响日志              |

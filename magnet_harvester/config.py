@@ -35,9 +35,6 @@ log = logging.getLogger(__name__)
 #   · 其余键：文件 > 环境 > 默认（文件名就是事实源，方便手改）。
 FILE_AUTHORITATIVE_KEYS: frozenset[str] = frozenset(
     {
-        "QBIT_HOST",
-        "QBIT_USERNAME",
-        "QBIT_PASSWORD",
         "ARIA2_RPC_URL",
         "ARIA2_SECRET",
         "ARIA2_SAVE_PATH",
@@ -161,15 +158,6 @@ class Aria2Config:
         self.save_path = path
 
 
-@dataclass
-class QBitConfig:
-    host: str = "http://192.168.1.100:8080"
-    username: str = "admin"
-    password: str = "adminadmin"
-    fs_base_path: str = ""
-    auto_create_dirs: bool = True
-
-
 # ── 主配置 ──────────────────────────────
 
 
@@ -198,11 +186,6 @@ class Settings(BaseSettings):
     ARIA2_SECRET: str = ""
     ARIA2_SAVE_PATH: str = ""
     ARIA2_SYNC_INTERVAL: float = 2.0
-
-    QBIT_HOST: str = "http://192.168.1.100:8080"
-    QBIT_USERNAME: str = "admin"
-    QBIT_PASSWORD: str = "adminadmin"
-    QBIT_SYNC_INTERVAL: float = 2.0
 
     SERVICE_HOST: str = "127.0.0.1"
     SERVICE_PORT: int = 8899
@@ -236,7 +219,6 @@ class Settings(BaseSettings):
     FS_BASE_PATH: str = ""  # 脚本可创建目录的真实路径（如 Z:\downloads），为空则跳过 mkdir
 
     MIN_DISK_SPACE_GB: float = 10.0
-    AUTO_CREATE_DIRS: bool = True
 
     # ── 日志 ──
     LOG_LEVEL: str = "INFO"
@@ -314,7 +296,6 @@ class Settings(BaseSettings):
         env_file_override = kwargs.get("_env_file")
         super().__init__(**kwargs)
         self._env_file_override = str(env_file_override) if env_file_override else None
-        self._qbit_config: Optional[QBitConfig] = None
         self._crawler_config: Optional[CrawlerConfig] = None
 
     # ── 配置事实源自检（启动日志 + 证据） ──────────────────────────────
@@ -469,18 +450,6 @@ class Settings(BaseSettings):
         log.info("下载中心桥接配置已落盘：%s", self.config_file)
 
     @property
-    def qbit(self) -> QBitConfig:
-        if self._qbit_config is None:
-            self._qbit_config = QBitConfig(
-                host=self.QBIT_HOST,
-                username=self.QBIT_USERNAME,
-                password=self.QBIT_PASSWORD,
-                fs_base_path=self.FS_BASE_PATH,
-                auto_create_dirs=self.AUTO_CREATE_DIRS,
-            )
-        return self._qbit_config
-
-    @property
     def crawler(self) -> CrawlerConfig:
         if self._crawler_config is None:
             self._crawler_config = CrawlerConfig(
@@ -512,53 +481,6 @@ class Settings(BaseSettings):
                 allow_fake_ip=self.CRAWLER_ALLOW_FAKE_IP,
             )
         return self._crawler_config
-
-    def build_qbit_config(
-        self,
-        host: str | None = None,
-        username: str | None = None,
-        password: str | None = None,
-    ) -> QBitConfig:
-        """Build a fully validated candidate without mutating live settings."""
-        candidate_host = self.QBIT_HOST if host is None else host.strip()
-        candidate_username = self.QBIT_USERNAME if username is None else username.strip()
-        candidate_password = self.QBIT_PASSWORD if password is None else password
-
-        if not candidate_host:
-            raise ValueError("qBittorrent 主机地址不能为空")
-        if not candidate_host.startswith(("http://", "https://")):
-            raise ValueError(
-                f"非法的 qBittorrent 主机地址: {candidate_host}（必须以 http:// 或 https:// 开头）"
-            )
-        if not candidate_username:
-            raise ValueError("用户名不能为空")
-        if not candidate_password:
-            raise ValueError("密码不能为空")
-
-        return QBitConfig(
-            host=candidate_host,
-            username=candidate_username,
-            password=candidate_password,
-            fs_base_path=self.FS_BASE_PATH,
-            auto_create_dirs=self.AUTO_CREATE_DIRS,
-        )
-
-    def commit_qbit_config(self, config: QBitConfig) -> None:
-        self.QBIT_HOST = config.host
-        self.QBIT_USERNAME = config.username
-        self.QBIT_PASSWORD = config.password
-        self._qbit_config = None
-
-    def persist_qbit_config(self, config: QBitConfig, env_path: str | Path | None = None) -> None:
-        """把 qBittorrent 连接设置写进唯一的那份配置文件（默认 config_file）。"""
-        path = Path(env_path or self.config_file)
-        updates = {
-            "QBIT_HOST": config.host,
-            "QBIT_USERNAME": config.username,
-            "QBIT_PASSWORD": config.password,
-        }
-        self._write_env_values(path, updates)
-        log.info("qBittorrent 配置已落盘：%s（600，同目录临时文件 + 原子替换）", path)
 
     @field_validator("AUTH_MODE")
     @classmethod

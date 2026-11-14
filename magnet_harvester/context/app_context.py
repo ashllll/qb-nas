@@ -11,8 +11,7 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from fastapi import Request
 
-from magnet_harvester.config import Aria2Config, QBitConfig, Settings, settings as default_settings
-from magnet_harvester.qbit_client import QBittorrentClient
+from magnet_harvester.config import Aria2Config, Settings, settings as default_settings
 
 if TYPE_CHECKING:
     from magnet_harvester.store import ItemStore
@@ -63,22 +62,15 @@ class QBitSyncLike(Protocol):
 
 
 class QBitClientLike(Protocol):
-    """QBitRuntime 热替换所需的最小 qBittorrent 客户端接口。"""
+    """热替换所需的最小下载器客户端接口。"""
 
     async def ping(self) -> bool: ...
     async def close(self) -> None: ...
 
 
 class QBitRuntimeLike(Protocol):
-    async def replace_qbit(self, new_qbit) -> None: ...
     async def replace_aria2_config(
         self, rpc_url: str | None, secret: str | None, save_path: str | None
-    ) -> dict: ...
-    async def replace_qbit_config(
-        self,
-        host: str | None,
-        username: str | None,
-        password: str | None,
     ) -> dict: ...
 
 
@@ -181,7 +173,7 @@ class AppContext:
     runtime: RuntimeState = field(default_factory=RuntimeState)
 
     def replacement_target(self) -> QBitReplacementTarget:
-        """提取 qBittorrent 热替换所需的最窄依赖集合。
+        """提取下载器热替换所需的最窄依赖集合。
 
         QBitRuntime 只应依赖该 target，不再持有完整 AppContext。
         on_qbit_replaced 回调负责把新客户端写回 core.qbit，
@@ -198,10 +190,10 @@ class AppContext:
 
 @dataclass
 class QBitReplacementTarget:
-    """热替换 qBittorrent 客户端所需的最窄依赖集合。
+    """热替换下载器客户端所需的最窄依赖集合。
 
     字段说明：
-    - qbit: 当前生效的 qBittorrent 客户端（替换操作从它回滚）。
+    - qbit: 当前生效的下载器客户端（替换操作从它回滚）。
     - pipeline / qbit_sync / observability: 需要对齐新客户端的运行时依赖。
     - on_qbit_replaced: 可选回调，替换成功后写回主容器（如 core.qbit）。
     """
@@ -215,51 +207,21 @@ class QBitReplacementTarget:
 
 @dataclass
 class QBitRuntime:
-    """qBittorrent 配置热替换适配器 — 只依赖 QBitReplacementTarget。
+    """下载器配置热替换适配器 — 只依赖 QBitReplacementTarget。
 
     不再持有完整 AppContext（见 AppContext.replacement_target）。
     用 QBitRuntime.from_context(ctx) 从容器构建。
     """
 
     target: QBitReplacementTarget
+    client_factory: Callable[..., QBitClientLike]
     settings: Settings = field(default_factory=lambda: default_settings)
-    client_factory: Callable[..., QBitClientLike] = field(default_factory=lambda: QBittorrentClient)
     transaction_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @classmethod
     def from_context(cls, ctx: AppContext, **kwargs) -> QBitRuntime:
         """从 AppContext 构建，只提取热替换所需的最窄依赖。"""
         return cls(target=ctx.replacement_target(), **kwargs)
-
-    async def replace_qbit(self, new_qbit: QBitClientLike) -> None:
-        async with self.transaction_lock:
-            old_qbit = self.target.qbit
-            await self._replace_runtime(new_qbit)
-            await self._close_replaced_client(old_qbit, new_qbit)
-
-    async def replace_qbit_config(
-        self,
-        host: str | None,
-        username: str | None,
-        password: str | None,
-    ) -> dict:
-        """Validate, persist, and hot-swap the qBittorrent configuration.
-
-        Returns:
-            {"status": "ok", "connected": True} on success.
-            {"status": "failed", "connected": False} when the new endpoint is unreachable.
-
-        Raises:
-            ValueError: if the candidate config is invalid (maps to HTTP 422).
-            OSError: if persisting the config fails (maps to HTTP 500).
-        """
-        async with self.transaction_lock:
-            candidate = self.settings.build_qbit_config(
-                host=host, username=username, password=password
-            )
-            return await self._replace_config(
-                candidate, self.settings.persist_qbit_config, self.settings.commit_qbit_config
-            )
 
     async def replace_aria2_config(
         self,
@@ -277,7 +239,7 @@ class QBitRuntime:
 
     async def _replace_config(
         self,
-        candidate: Aria2Config | QBitConfig,
+        candidate: Aria2Config,
         persist: Callable,
         commit: Callable,
     ) -> dict:
@@ -327,7 +289,7 @@ class QBitRuntime:
             await asyncio.wait_for(self._commit_runtime(new_qbit), timeout=30.0)
         except asyncio.TimeoutError:
             await self._rollback_runtime(old_qbit)
-            raise RuntimeError("热替换 qBittorrent 客户端超时") from None
+            raise RuntimeError("热替换下载器客户端超时") from None
         except asyncio.CancelledError:
             await self._rollback_runtime(old_qbit)
             raise
@@ -342,9 +304,9 @@ class QBitRuntime:
             try:
                 await asyncio.wait_for(old_qbit.close(), timeout=10.0)
             except asyncio.TimeoutError:
-                log.error("关闭旧 qBittorrent 客户端超时")
+                log.error("关闭旧下载器客户端超时")
             except Exception:
-                log.exception("关闭旧 qBittorrent 客户端失败")
+                log.exception("关闭旧下载器客户端失败")
 
     async def _commit_runtime(self, new_qbit: QBitClientLike) -> None:
         pipeline = self.target.pipeline
@@ -371,17 +333,17 @@ class QBitRuntime:
             try:
                 pipeline.replace_download_phase(old_qbit)
             except Exception:
-                log.exception("回滚 pipeline qBittorrent 客户端失败")
+                log.exception("回滚 pipeline 下载器客户端失败")
         if qbit_sync is not None:
             try:
                 await qbit_sync.replace_qbit_client(old_qbit)
             except Exception:
-                log.exception("回滚 qB 同步客户端失败")
+                log.exception("回滚下载器同步客户端失败")
         if observability is not None:
             try:
                 observability.replace_qbit_client(old_qbit)
             except Exception:
-                log.exception("回滚可观测 qBittorrent 客户端失败")
+                log.exception("回滚可观测下载器客户端失败")
         self.target.qbit = old_qbit
         if self.target.on_qbit_replaced is not None:
             self.target.on_qbit_replaced(old_qbit)

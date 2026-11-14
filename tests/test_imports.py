@@ -15,12 +15,12 @@ def test_core_modules_import_and_instantiate():
     from magnet_harvester.config import settings
     from magnet_harvester.crawler import CrawlMetrics, MagnetCrawler
     from magnet_harvester.errors import ErrorCategory, ErrorHandler, ErrorSeverity
+    from magnet_harvester.aria2_client import Aria2BridgeClient
     from magnet_harvester.magnet_parser import parse_magnet
     from magnet_harvester.models import CrawlRequest, MagnetItem, TaskStatus
     from magnet_harvester.pipeline import HarvestPipeline
     from magnet_harvester.crawler import CrawlPhase
     from magnet_harvester.pipeline import ClassifyPhase, DownloadPhase
-    from magnet_harvester.qbit_client import QBittorrentClient
     from magnet_harvester.store import FakeStore, InMemoryItemStore, ItemStore, StoreStats
     from magnet_harvester.classifier.keyword_recognizer import KeywordCategoryRecognizer
 
@@ -55,7 +55,7 @@ def test_core_modules_import_and_instantiate():
     recognizer = KeywordCategoryRecognizer()
     assert recognizer.recognize("Ubuntu.24.04.Desktop.iso") is not None
 
-    assert QBittorrentClient(config=settings.qbit) is not None
+    assert Aria2BridgeClient(config=settings.aria2) is not None
     assert ErrorHandler() is not None
     assert ErrorCategory.CRAWLER.value == "crawler"
     assert ErrorSeverity.ERROR.value == "error"

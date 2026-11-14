@@ -111,17 +111,6 @@ class Aria2ConfigUpdate(BaseModel):
     aria2_save_path: Optional[str] = None
 
 
-class QBitConfigUpdate(BaseModel):
-    """qBittorrent 配置更新请求体，替换 routes.py 中的裸 dict。
-
-    所有字段可选：仅更新显式传入的字段。
-    """
-
-    qbit_host: Optional[str] = None
-    qbit_username: Optional[str] = None
-    qbit_password: Optional[str] = None
-
-
 # ── Mac → NAS 入库（采集中心入口） ──────────────────────
 
 

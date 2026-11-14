@@ -14,9 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from magnet_harvester.models import TaskStatus
-from magnet_harvester.qbit_client.paths import _safe_fs_segment
+from magnet_harvester.qbit_client.paths import _resolve_relative_save_path, _safe_fs_segment
 from magnet_harvester.qbit_client.stats import QBittorrentStats
-from magnet_harvester.qbit_client.submitter import _resolve_relative_save_path
 from magnet_harvester.utils.infohash import normalize_infohash
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 

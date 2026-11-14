@@ -58,21 +58,21 @@ npm run check                      # npm 入口：lock + lint + coverage（不�
 
 All settings in `.env` (see `.env.example`). Key categories:
 
-| Variable                          | Default                     | Description                                             |
-| --------------------------------- | --------------------------- | ------------------------------------------------------- |
-| `ARIA2_RPC_URL` / `ARIA2_SECRET` | 空（先配置） | aria2 桥接 JSON-RPC 地址与密钥 |
-| `ARIA2_SAVE_PATH` | 空 | NAS 下载根目录；留空用桥接默认目录 |
-| `ARIA2_SYNC_INTERVAL` | `2.0` | 下载中心状态轮询间隔（秒） |
-| `SERVICE_HOST` / `SERVICE_PORT`   | `127.0.0.1` / `8899`        | Service listen address                                  |
-| `AUTH_MODE`                       | `trusted`                   | `trusted`（局域网直接读写）/ `strict`（写必须带 key）  |
-| `API_KEY`                         | `""` (empty = disabled)     | 程序通道 `X-API-Key`（Mac 代理）；strict 写接口要求     |
-| `TRUSTED_HOSTS`                   | `""`                        | 反代/域名访问时额外允许的 Host（逗号分隔）               |
-| `ALLOW_INSECURE_WRITE_API`        | `false`                     | strict 下允许无 key 写（仅本地开发）                    |
-| `CORS_ALLOWED_ORIGINS`            | `""` (disabled)             | Comma-separated CORS origins                            |
-| `CRAWLER_*`                       | See `.env.example`          | 超时、深度、每站并发、清晰度过滤、页面处理              |
-| `FS_BASE_PATH`                    | `""`                        | Local FS root for dir creation (optional)               |
-| `MIN_DISK_SPACE_GB`               | `10.0`                      | Disk warning threshold                                  |
-| `SITE_COOKIES`                    | `{}`                        | JSON `{"domain": "cookie-string"}` for cookie injection |
+| Variable                         | Default                 | Description                                             |
+| -------------------------------- | ----------------------- | ------------------------------------------------------- |
+| `ARIA2_RPC_URL` / `ARIA2_SECRET` | 空（先配置）            | aria2 桥接 JSON-RPC 地址与密钥                          |
+| `ARIA2_SAVE_PATH`                | 空                      | NAS 下载根目录；留空用桥接默认目录                      |
+| `ARIA2_SYNC_INTERVAL`            | `2.0`                   | 下载中心状态轮询间隔（秒）                              |
+| `SERVICE_HOST` / `SERVICE_PORT`  | `127.0.0.1` / `8899`    | Service listen address                                  |
+| `AUTH_MODE`                      | `trusted`               | `trusted`（局域网直接读写）/ `strict`（写必须带 key）   |
+| `API_KEY`                        | `""` (empty = disabled) | 程序通道 `X-API-Key`（Mac 代理）；strict 写接口要求     |
+| `TRUSTED_HOSTS`                  | `""`                    | 反代/域名访问时额外允许的 Host（逗号分隔）              |
+| `ALLOW_INSECURE_WRITE_API`       | `false`                 | strict 下允许无 key 写（仅本地开发）                    |
+| `CORS_ALLOWED_ORIGINS`           | `""` (disabled)         | Comma-separated CORS origins                            |
+| `CRAWLER_*`                      | See `.env.example`      | 超时、深度、每站并发、清晰度过滤、页面处理              |
+| `FS_BASE_PATH`                   | `""`                    | Local FS root for dir creation (optional)               |
+| `MIN_DISK_SPACE_GB`              | `10.0`                  | Disk warning threshold                                  |
+| `SITE_COOKIES`                   | `{}`                    | JSON `{"domain": "cookie-string"}` for cookie injection |
 
 **Security posture**: 默认 `AUTH_MODE=trusted`——局域网内读写直接放行，非 loopback 且无 `API_KEY` 只告警不拒绝启动。`AUTH_MODE=strict` 时写接口必须带正确 `X-API-Key`（未配置 key 则 fail-closed 401），且非 loopback 无 key 也无 `ALLOW_INSECURE_WRITE_API` 时拒绝启动。`/ws` 在 strict 下用握手后第一帧认证，key 不进 URL。
 
@@ -93,7 +93,7 @@ All settings in `.env` (see `.env.example`). Key categories:
 
 - **Framework**: pytest + pytest-asyncio (`asyncio_mode = auto` in `pyproject.toml`)
 - **Test doubles**: `InMemoryItemStore` for store, `NullBus` for bus, manual `AppContext` for DI
-- **Coverage**: URL 校验/SSRF、aria2 桥接与旧 qB 辅助模块、爬虫调度与单页抓取、分类规则链、状态转换/事件、API 鉴权/路由、WebSocket 广播与反压、Mac Agent ingest、存储查询；具体数量以 CI 的 pytest 输出为准
+- **Coverage**: URL 校验/SSRF、aria2 桥接与其复用的路径/状态辅助模块、爬虫调度与单页抓取、分类规则链、状态转换/事件、API 鉴权/路由、WebSocket 广播与反压、Mac Agent ingest、存储查询；具体数量以 CI 的 pytest 输出为准
 - **生产链路验证**: 自动化测试（pytest 全绿）≠ 生产验收。真实站点/下载中心/NAS 链路验证用 `scripts/smoke_production.py`（可选，见 `docs/verification.md`），两者不可互相替代
 - **机器闸门**: `scripts/preflight.sh` 跑 `uv lock --check` + `ruff check` + `ruff format --check` + `pytest --cov`（覆盖率门槛 79%）；CI 还构建 Docker 镜像并对 mac_agent 跑 Swift 自测
 
