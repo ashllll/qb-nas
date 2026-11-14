@@ -32,7 +32,7 @@
     <rect x="310" y="190" width="112" height="34" rx="17" fill="#141a25" stroke="#2b3446"/>
     <text x="366" y="212" text-anchor="middle">飞牛 NAS</text>
     <rect x="434" y="190" width="104" height="34" rx="17" fill="#141a25" stroke="#2b3446"/>
-    <text x="486" y="212" text-anchor="middle">qBittorrent</text>
+    <text x="486" y="212" text-anchor="middle">下载中心</text>
     <rect x="550" y="190" width="126" height="34" rx="17" fill="#141a25" stroke="#2b3446"/>
     <text x="613" y="212" text-anchor="middle">WebSocket 实时</text>
   </g>

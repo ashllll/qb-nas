@@ -1,5 +1,5 @@
 """
-Test QBitSyncLoop — background polling service for qBittorrent state sync.
+Test QBitSyncLoop — background polling service for download-center state sync.
 """
 
 import sys

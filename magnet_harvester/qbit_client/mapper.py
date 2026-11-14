@@ -1,4 +1,5 @@
-"""Map qBittorrent torrent states to the application's TaskStatus model.
+"""Map legacy qBittorrent-style torrent states to the application's TaskStatus model.
+The aria2 bridge supplies ``download_state`` directly; this mapper is the fallback for qB-shaped snapshots.
 
 qBittorrent 5.x 改了一批状态名（``pausedDL``/``pausedUP`` → ``stoppedDL``/
 ``stoppedUP``），两个大版本的状态串都必须认。映射规则见《约定》第 3 条：

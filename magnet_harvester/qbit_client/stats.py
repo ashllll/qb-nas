@@ -1,4 +1,4 @@
-"""qBittorrent client operation statistics."""
+"""Download-center client operation statistics (legacy class name kept)."""
 
 from __future__ import annotations
 

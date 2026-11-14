@@ -444,7 +444,7 @@ class HarvestPipeline:
         return await recover()
 
     def replace_download_phase(self, new_qbit: DownloadPhase):
-        """Hot-swap the download phase (e.g. when qBittorrent config changes)."""
+        """Hot-swap the download phase (e.g. when download-center (aria2) config changes)."""
         if new_qbit is None:
             raise ValueError("new_qbit must not be None")
         self._qbit = new_qbit

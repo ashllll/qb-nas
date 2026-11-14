@@ -29,7 +29,6 @@ class ErrorCategory(str, Enum):
     NETWORK = "network"
     CRAWLER = "crawler"
     CLASSIFIER = "classifier"
-    QBIT = "qbit"
     STORAGE = "storage"
     CONFIG = "config"
     UNKNOWN = "unknown"

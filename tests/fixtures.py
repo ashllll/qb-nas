@@ -1,6 +1,6 @@
 """Shared test fixtures and factory helpers for integration tests.
 
-Provides reusable Fake components (crawler, classifier, qbit) and
+Provides reusable Fake components (crawler, classifier, download-center client) and
 a _make_test_app() factory so every integration test doesn't re-define
 the same boilerplate.
 """

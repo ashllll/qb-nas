@@ -1,5 +1,5 @@
 """
-QBitSyncLoop — background polling service for qBittorrent state sync.
+QBitSyncLoop — background polling service for download-center (aria2 bridge) state sync.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ class _ReconcileProgress:
 
 
 class QBitSyncLoop:
-    """Polls qBittorrent state and reconciles tracked items."""
+    """Polls the download center state and reconciles tracked items."""
 
     def __init__(
         self,
@@ -126,14 +126,14 @@ class QBitSyncLoop:
                 qbit = self._qbit
             store = self._store
             if qbit is None:
-                log.warning("qB 同步跳过：qbit client 为 None（可能尚未配置）")
+                log.warning("下载中心同步跳过：下载器客户端为 None（可能尚未配置）")
                 continue
             if store is None:
-                log.error("qB 同步跳过：store 为 None，数据持久化不可用")
+                log.error("下载中心同步跳过：store 为 None，数据持久化不可用")
                 continue
 
             # 一轮里的任何异常都只影响这一轮：循环本身死了不会自动重启，
-            # 用户从此看不到状态更新（qB 重启、SQLite 偶发 locked 都能触发）。
+            # 用户从此看不到状态更新（下载中心重启、SQLite 偶发 locked 都能触发）。
             try:
                 await self._sync_round(qbit, store)
             except asyncio.CancelledError:

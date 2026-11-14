@@ -11,7 +11,7 @@ from magnet_harvester.transitions import DownloadTransitions
 
 
 class _SnapshotQBit:
-    """Fake qB client that returns a fixed torrent snapshot."""
+    """Fake download-center client that returns a fixed torrent snapshot."""
 
     def __init__(self, snapshot: dict | None = None, removed: set[str] | None = None):
         self._snapshot = snapshot or {}
@@ -54,7 +54,7 @@ def _reconcile(store, transitions, snapshot, removed_hashes):
 
 
 def test_qbit_sync_marks_downloaded_item_as_success():
-    """When qB reports a torrent as 'completed', the item should be marked success."""
+    """When the download center reports a torrent as 'completed', the item should be marked success."""
     store = InMemoryItemStore()
     bus = NullBus()
     transitions = DownloadTransitions(store=AsyncItemStore(store), bus=bus)
@@ -100,7 +100,7 @@ def test_qbit_sync_marks_downloaded_item_as_success():
 
 
 def test_qbit_sync_marks_removed_torrent_as_error():
-    """When a tracked torrent disappears from qB, it should be marked as error/removed."""
+    """When a tracked torrent disappears from the download center, it should be marked as error/removed."""
     store = InMemoryItemStore()
     bus = NullBus()
     transitions = DownloadTransitions(store=AsyncItemStore(store), bus=bus)

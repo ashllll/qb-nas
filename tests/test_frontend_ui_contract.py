@@ -268,14 +268,14 @@ async def test_repeated_identical_failures_collapse_into_one_toast(static_server
               for (const text of ['第一件事', '第二件事', '第三件事', '第四件事']) {
                 toast(text, 'error', {key: 'k:' + text});
               }
-              for (let i = 0; i < 8; i += 1) toast('qBittorrent 配置持久化失败', 'error');
+              for (let i = 0; i < 8; i += 1) toast('下载中心配置持久化失败', 'error');
             }
             """
         )
         toasts = page.locator("#toastStack .toast")
         count = await toasts.count()
         collapsed = page.locator(
-            '#toastStack .toast[data-toast-key="error:qBittorrent 配置持久化失败"]'
+            '#toastStack .toast[data-toast-key="error:下载中心配置持久化失败"]'
         )
         collapsed_count = await collapsed.locator(".toast-count").inner_text()
         await browser.close()

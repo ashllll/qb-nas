@@ -9,11 +9,11 @@
 
 NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局的数据控制面板。
 
-核心功能：发起网页爬取采集磁力链接 → 本地规则分类 → 投递至 qBittorrent 下载。
+核心功能：发起网页爬取采集磁力链接 → 本地规则分类 → 投递至飞牛下载中心（aria2 桥接）下载。
 
 ## 目标用户
 
-自建 NAS 的技术用户，熟悉 qBittorrent / 种子 / 磁力链接生态，通常在桌面浏览器中管理资源采集与下载队列。
+自建 NAS 的技术用户，熟悉下载中心 / 磁力链接生态，通常在桌面浏览器中管理资源采集与下载队列。
 
 ## 设计气质
 
@@ -37,109 +37,120 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 ### 暗色模式（默认）
 
 #### 空间层
-| Token | 色值 | 用途 |
-|---|---|---|
-| `--space-0` | `#060A0E` | 最深底层（body bg） |
-| `--space-1` | `#0C1117` | 主背景（window bg） |
+
+| Token       | 色值      | 用途                              |
+| ----------- | --------- | --------------------------------- |
+| `--space-0` | `#060A0E` | 最深底层（body bg）               |
+| `--space-1` | `#0C1117` | 主背景（window bg）               |
 | `--space-2` | `#131A22` | 抬升面板（sidebar、inspector bg） |
-| `--space-3` | `#1B2330` | 悬停 / 激活态 |
-| `--space-4` | `#242E3B` | 边框强调 |
+| `--space-3` | `#1B2330` | 悬停 / 激活态                     |
+| `--space-4` | `#242E3B` | 边框强调                          |
 
 #### 磁极强调色
-| Token | 色值 | 用途 |
-|---|---|---|
-| `--pole-north` | `#7C6FF0` | 北极——主强调色、主要按钮、链接 |
-| `--pole-south` | `#14C9C9` | 南极——聚焦环、选中态、次强调 |
-| `--north-soft` | `#A599F5` | 北极辉光 |
-| `--south-soft` | `#5CECEC` | 南极辉光 |
-| `--north-muted` | `rgba(124,111,240,0.12)` | 北极背景染（悬停等） |
-| `--south-muted` | `rgba(20,201,201,0.10)` | 南极背景染（选中等） |
+
+| Token           | 色值                     | 用途                           |
+| --------------- | ------------------------ | ------------------------------ |
+| `--pole-north`  | `#7C6FF0`                | 北极——主强调色、主要按钮、链接 |
+| `--pole-south`  | `#14C9C9`                | 南极——聚焦环、选中态、次强调   |
+| `--north-soft`  | `#A599F5`                | 北极辉光                       |
+| `--south-soft`  | `#5CECEC`                | 南极辉光                       |
+| `--north-muted` | `rgba(124,111,240,0.12)` | 北极背景染（悬停等）           |
+| `--south-muted` | `rgba(20,201,201,0.10)`  | 南极背景染（选中等）           |
 
 #### 文本色
-| Token | 色值 | 用途 |
-|---|---|---|
-| `--text-primary` | `#E6EDF3` | 主文字（对比度约 14:1） |
-| `--text-secondary` | `#8D9BAE` | 辅助文字、标签 |
-| `--text-tertiary` | `#4B5A6E` | 弱化文字、占位符 |
+
+| Token              | 色值      | 用途                    |
+| ------------------ | --------- | ----------------------- |
+| `--text-primary`   | `#E6EDF3` | 主文字（对比度约 14:1） |
+| `--text-secondary` | `#8D9BAE` | 辅助文字、标签          |
+| `--text-tertiary`  | `#4B5A6E` | 弱化文字、占位符        |
 
 #### 边框色
-| Token | 色值 | 用途 |
-|---|---|---|
-| `--border-subtle` | `rgba(230,237,243,0.06)` | 微妙分隔线 |
+
+| Token             | 色值                     | 用途             |
+| ----------------- | ------------------------ | ---------------- |
+| `--border-subtle` | `rgba(230,237,243,0.06)` | 微妙分隔线       |
 | `--border-normal` | `rgba(230,237,243,0.10)` | 标准边框、表格线 |
 | `--border-strong` | `rgba(230,237,243,0.16)` | 强调边框、聚焦态 |
 
 #### 功能色
-| Token | 色值 | 用途 |
-|---|---|---|
-| `--success` | `#2DA44E` | 成功 / 在线 / 完成 |
-| `--success-muted` | `rgba(45,164,78,0.12)` | 成功背景染 |
-| `--warning` | `#D29922` | 警告 / 进行中 |
-| `--warning-muted` | `rgba(210,153,34,0.12)` | 警告背景染 |
-| `--danger` | `#F85149` | 错误 / 危险 / 离线 |
-| `--danger-muted` | `rgba(248,81,73,0.10)` | 危险背景染 |
+
+| Token             | 色值                    | 用途               |
+| ----------------- | ----------------------- | ------------------ |
+| `--success`       | `#2DA44E`               | 成功 / 在线 / 完成 |
+| `--success-muted` | `rgba(45,164,78,0.12)`  | 成功背景染         |
+| `--warning`       | `#D29922`               | 警告 / 进行中      |
+| `--warning-muted` | `rgba(210,153,34,0.12)` | 警告背景染         |
+| `--danger`        | `#F85149`               | 错误 / 危险 / 离线 |
+| `--danger-muted`  | `rgba(248,81,73,0.10)`  | 危险背景染         |
 
 #### 分类色（磁力谱——在色相环上等距分布）
-| Token | 色值 | 用途 |
-|---|---|---|
-| `--cat-电影` | `#58A6FF` | 电影分类 |
+
+| Token          | 色值      | 用途       |
+| -------------- | --------- | ---------- |
+| `--cat-电影`   | `#58A6FF` | 电影分类   |
 | `--cat-电视剧` | `#BC8CFF` | 电视剧分类 |
-| `--cat-动漫` | `#FF967D` | 动漫分类 |
-| `--cat-音乐` | `#3FB950` | 音乐分类 |
-| `--cat-游戏` | `#F778BA` | 游戏分类 |
-| `--cat-软件` | `#D29922` | 软件分类 |
-| `--cat-综艺` | `#79C0FF` | 综艺分类 |
+| `--cat-动漫`   | `#FF967D` | 动漫分类   |
+| `--cat-音乐`   | `#3FB950` | 音乐分类   |
+| `--cat-游戏`   | `#F778BA` | 游戏分类   |
+| `--cat-软件`   | `#D29922` | 软件分类   |
+| `--cat-综艺`   | `#79C0FF` | 综艺分类   |
 | `--cat-纪录片` | `#14C9C9` | 纪录片分类 |
-| `--cat-其他` | `#8D9BAE` | 其他分类 |
-| `--cat-待分类` | `#4B5A6E` | 待分类 |
+| `--cat-其他`   | `#8D9BAE` | 其他分类   |
+| `--cat-待分类` | `#4B5A6E` | 待分类     |
 
 ### 亮色模式
 
 亮色模式通过 `prefers-color-scheme: light` 触发，为全套反转色板。基础色变为 `#F6F8FA` → `#FFFFFF` 层次，强调色和分类色保持不变以保证品牌识别。
 
 #### 空间层（亮色）
-| Token | 色值 | 用途 |
-|---|---|---|
-| `--space-0` | `#F0F2F5` | 最深底层 |
-| `--space-1` | `#F6F8FA` | 主背景 |
-| `--space-2` | `#FFFFFF` | 抬升面板 |
+
+| Token       | 色值      | 用途          |
+| ----------- | --------- | ------------- |
+| `--space-0` | `#F0F2F5` | 最深底层      |
+| `--space-1` | `#F6F8FA` | 主背景        |
+| `--space-2` | `#FFFFFF` | 抬升面板      |
 | `--space-3` | `#F0F2F5` | 悬停 / 激活态 |
-| `--space-4` | `#D8DEE4` | 边框强调 |
+| `--space-4` | `#D8DEE4` | 边框强调      |
 
 #### 文本色（亮色）
-| Token | 色值 | 用途 |
-|---|---|---|
-| `--text-primary` | `#1A2028` | 主文字 |
+
+| Token              | 色值      | 用途     |
+| ------------------ | --------- | -------- |
+| `--text-primary`   | `#1A2028` | 主文字   |
 | `--text-secondary` | `#576270` | 辅助文字 |
-| `--text-tertiary` | `#8D9BAE` | 弱化文字 |
+| `--text-tertiary`  | `#8D9BAE` | 弱化文字 |
 
 #### 边框色（亮色）
-| Token | 色值 | 用途 |
-|---|---|---|
+
+| Token             | 色值                  | 用途       |
+| ----------------- | --------------------- | ---------- |
 | `--border-subtle` | `rgba(26,32,40,0.06)` | 微妙分隔线 |
-| `--border-normal` | `rgba(26,32,40,0.10)` | 标准边框 |
-| `--border-strong` | `rgba(26,32,40,0.16)` | 强调边框 |
+| `--border-normal` | `rgba(26,32,40,0.10)` | 标准边框   |
+| `--border-strong` | `rgba(26,32,40,0.16)` | 强调边框   |
 
 ## 字体规则
 
-| 用途 | 字体栈 | 字号 | 字重 | 行高 |
-|---|---|---|---|---|
-| 品牌名 | `"Space Grotesk", system-ui, -apple-system, sans-serif` | 14px | 700 | 1.2 |
-| 面板标题 | `system-ui, -apple-system, "Segoe UI", sans-serif` | 11px | 600 | 1.3 |
-| 正文 / 控件 | `system-ui, -apple-system, "Segoe UI", sans-serif` | 13px | 400 | 1.4 |
-| 表格内容 | `system-ui, -apple-system, "Segoe UI", sans-serif` | 13px | 400 | 1.3 |
-| 表格资源名 | `system-ui, -apple-system, "Segoe UI", sans-serif` | 13px | 600 | 1.3 |
-| 统计数字 | `"JetBrains Mono", "SF Mono", "Cascadia Code", "Consolas", monospace` | 20px | 600 | 1.2 |
-| 哈希 / 大小 | `"JetBrains Mono", "SF Mono", "Cascadia Code", "Consolas", monospace` | 11px | 400 | 1.3 |
-| 日志 | `"JetBrains Mono", "SF Mono", "Cascadia Code", "Consolas", monospace` | 11px | 400 | 1.55 |
-| 辅助 / 标签 | `system-ui, -apple-system, "Segoe UI", sans-serif` | 10px | 400 | 1.3 |
+| 用途        | 字体栈                                                                | 字号 | 字重 | 行高 |
+| ----------- | --------------------------------------------------------------------- | ---- | ---- | ---- |
+| 品牌名      | `"Space Grotesk", system-ui, -apple-system, sans-serif`               | 14px | 700  | 1.2  |
+| 面板标题    | `system-ui, -apple-system, "Segoe UI", sans-serif`                    | 11px | 600  | 1.3  |
+| 正文 / 控件 | `system-ui, -apple-system, "Segoe UI", sans-serif`                    | 13px | 400  | 1.4  |
+| 表格内容    | `system-ui, -apple-system, "Segoe UI", sans-serif`                    | 13px | 400  | 1.3  |
+| 表格资源名  | `system-ui, -apple-system, "Segoe UI", sans-serif`                    | 13px | 600  | 1.3  |
+| 统计数字    | `"JetBrains Mono", "SF Mono", "Cascadia Code", "Consolas", monospace` | 20px | 600  | 1.2  |
+| 哈希 / 大小 | `"JetBrains Mono", "SF Mono", "Cascadia Code", "Consolas", monospace` | 11px | 400  | 1.3  |
+| 日志        | `"JetBrains Mono", "SF Mono", "Cascadia Code", "Consolas", monospace` | 11px | 400  | 1.55 |
+| 辅助 / 标签 | `system-ui, -apple-system, "Segoe UI", sans-serif`                    | 10px | 400  | 1.3  |
 
 ### 数字展示规则
+
 - 统计数字使用等宽字体 `tabular-nums`，保证数字对齐
 - 哈希截断显示（前 16 字符 + …），使用等宽字体
 - 文件大小保持原始格式，使用等宽字体
 
 ### 字重规则
+
 - 标题：600 或 700
 - 正文：400
 - 强调（表格资源名、按钮文字）：600
@@ -148,6 +159,7 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 ## 组件规则
 
 ### 按钮
+
 - `min-height: 32px`，`padding: 0 12px`，`border-radius: 6px`
 - **primary**：`--pole-north` 背景 + 白色文字 + 同色边框，悬停加深至 `#6B5ED9`，按下 `scale(0.97)`
 - **default**：透明背景 + `--border-normal` 边框 + `--text-primary` 文字，悬停背景变为 `--space-3`
@@ -158,6 +170,7 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 - **disabled**：`opacity: 0.4`，`cursor: default`，不响应悬停
 
 ### 输入框
+
 - `height: 34px`，`padding: 0 10px`，`border-radius: 6px`
 - 背景 `--space-1`，边框 `--border-normal`，文字色 `--text-primary`
 - `::placeholder` 颜色 `--text-tertiary`
@@ -165,6 +178,7 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 - **错误**：边框变为 `--danger`
 
 ### 表格
+
 - 行高 48px
 - 表头 sticky（`top: 0`），背景 `--space-2`，文字 `--text-secondary`，字号 10px，font-weight 600
 - 表体行：底部 1px `--border-subtle` 分隔
@@ -173,11 +187,13 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 - 复选框使用 `accent-color: var(--pole-north)`
 
 ### 分类 Chip
+
 - `border-radius: 5px`，`padding: 2px 8px`，`font-size: 10px`，`font-weight: 600`
 - 各类别使用独立的前景色 + 半透明背景（使用分类色 + 对应 muted 背景）
 - 待分类状态使用 `--text-tertiary` + `--space-3` 背景
 
 ### 开关
+
 - 宽 34px，高 20px，`border-radius: 10px`
 - **关闭态**：轨道 `--space-4`，滑块白色 `left: 2px`
 - **开启态**：轨道 `--pole-north`，滑块白色 `left: 14px`
@@ -185,6 +201,7 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 - 过渡：`background 0.18s ease`，`transform 0.18s ease`
 
 ### Toast
+
 - `border-radius: 6px`，`padding: 11px 12px`
 - 左侧 3px 色条：success=绿 / error=红 / info=青
 - 入场：从右侧滑入，`@keyframes toast-in`（200ms ease-out）
@@ -192,6 +209,7 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 - 不使用 emoji，使用 SVG 图标
 
 ### 弹窗（Dialog）
+
 - `border-radius: 8px`，背景 `--space-2`，`border: 1px solid var(--border-normal)`
 - `::backdrop`：`rgba(6,10,14,0.6)`
 - 入场使用原生 `<dialog>` 的 `showModal()`（浏览器处理动画）
@@ -200,6 +218,7 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 - 支持 Escape 关闭
 
 ### 空状态
+
 - 居中布局，最大宽度 280px
 - 图标：48×48 圆角矩形背景 + 单色 SVG 图标（使用 `--pole-north` 色）
 - 标题：13px，700 字重，`--text-primary`
@@ -208,27 +227,32 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 ## 交互规则
 
 ### 基础交互
+
 - **hover**：120ms ease 过渡，背景色微变
 - **focus-visible**：`outline: 2px solid var(--pole-south)`，`outline-offset: 2px`
 - **active（按下）**：`transform: scale(0.97)`，80ms ease
 - **disabled**：`opacity: 0.4`，`cursor: default`，移除所有交互反馈
 
 ### 加载状态
+
 - 按钮 loading：图标旋转 + 文字变为操作进行中描述（如"爬取中"、"发送中"）
 - 全局进度条：固定在页面顶部的 2px 蓝色条，宽度由 JS 控制
 
 ### 选中状态
+
 - 表格行选中：左侧 `--pole-south` 竖线 + 行背景 `--south-muted`
 - 分类标签选中：背景 `--space-3` + 文字 `--text-primary`，无阴影
 - 开关选中：轨道变为 `--pole-north`
 
 ### 弹窗规则
+
 - 使用原生 `<dialog>` 元素
 - 点击 `::backdrop` 不自动关闭（需要明确操作）
 - Escape 键关闭
 - 危险操作（如清空）需要确认弹窗
 
 ### 键盘快捷键
+
 - `/`：聚焦搜索框
 - `Escape`：关闭弹窗（如果打开）
 - Enter（在 URL 输入框中）：发起爬取
@@ -245,11 +269,11 @@ NAS 资源工作台 —— 后台工具型 Web App，单页应用，三栏布局
 ## 文案风格
 
 - 按钮：动词开头，具体可预期——"开始爬取"、"下载选中"、"保存并测试"、"重新分类"、"清空资源"
-- 错误提示：说明发生了什么 + 用户如何修复，不暴露技术堆栈。格式："无法连接 qBittorrent · 请检查地址和凭据"
-- 成功提示：简洁确认——"qBittorrent 连接成功"、"下载任务已提交"
+- 错误提示：说明发生了什么 + 用户如何修复，不暴露技术堆栈。格式："无法连接下载中心 · 请检查地址和凭据"
+- 成功提示：简洁确认——"下载中心连接成功"、"下载任务已提交"
 - 空状态引导：说明当前状态 + 下一步操作——"资源库为空 · 从左侧创建采集任务，或打开 Mac 代理"
 - 面板标题：名词短语——"新建采集任务"、"任务概览"、"活动记录"、"连接设置"、"访问安全"、"运行状态"
-- 使用用户熟悉的术语：qB / qBittorrent（而非"下载客户端"）、磁力链接（而非"magnet URI"）
+- 使用用户熟悉的术语：下载中心（飞牛原生，经 aria2 桥接）、磁力链接（而非"magnet URI"）
 
 ## 无障碍要求
 

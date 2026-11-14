@@ -11,26 +11,26 @@
 
 ## 文件
 
-| 文件 | 作用 |
-| --- | --- |
-| `install.sh` | 在 **NAS 上**跑：用同步过去的源码 → 幂等合并 `config/.env` → 生成 `compose.yaml` → `docker compose build` → 起容器 → 健康检查 |
-| `uninstall.sh` | 在 **NAS 上**跑：停容器、删镜像与程序；默认留数据，`--purge --yes` 连数据删 |
-| `compose.yaml.tpl` | 生成到 `/vol3/1000/qb-nas/compose.yaml` 的模板（也可直接给 Docker 界面导入） |
-| `verify.sh` | 装完自检：容器/健康/Key/挂载/配置事实源/无环境注入/只监听局域网/kill -9 自愈 |
-| `docker/Dockerfile` | 镜像：`python:3.11-slim` + 依赖 + 代码，非 root(1000:1001) 运行，自带 HEALTHCHECK |
-| `docker/dockerignore` | 构建上下文只送 `requirements.txt`、`magnet_harvester/`、`static/` |
-| `安装.command` / `卸载.command` / `卸载并删除数据.command` / `状态与日志.command` | Mac 上双击（本质是 ssh 到 NAS 执行上面的脚本） |
-| `打包-导入包.sh` | 生成给 NAS Docker 界面手动导入的压缩包（没有 docker 权限时的备用路径） |
+| 文件                                                                              | 作用                                                                                                                          |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `install.sh`                                                                      | 在 **NAS 上**跑：用同步过去的源码 → 幂等合并 `config/.env` → 生成 `compose.yaml` → `docker compose build` → 起容器 → 健康检查 |
+| `uninstall.sh`                                                                    | 在 **NAS 上**跑：停容器、删镜像与程序；默认留数据，`--purge --yes` 连数据删                                                   |
+| `compose.yaml.tpl`                                                                | 生成到 `/vol3/1000/qb-nas/compose.yaml` 的模板（也可直接给 Docker 界面导入）                                                  |
+| `verify.sh`                                                                       | 装完自检：容器/健康/Key/挂载/配置事实源/无环境注入/只监听局域网/kill -9 自愈                                                  |
+| `docker/Dockerfile`                                                               | 镜像：`python:3.11-slim` + 依赖 + 代码，非 root(1000:1001) 运行，自带 HEALTHCHECK                                             |
+| `docker/dockerignore`                                                             | 构建上下文只送 `requirements.txt`、`magnet_harvester/`、`static/`                                                             |
+| `安装.command` / `卸载.command` / `卸载并删除数据.command` / `状态与日志.command` | Mac 上双击（本质是 ssh 到 NAS 执行上面的脚本）                                                                                |
+| `打包-导入包.sh`                                                                  | 生成给 NAS Docker 界面手动导入的压缩包（没有 docker 权限时的备用路径）                                                        |
 
 ## 配置的唯一事实源（别绕开它）
 
 只有一份配置文件：`/vol3/1000/qb-nas/config/.env`（600，属主 llll `1000:1001`）。
 
-| 谁 | 怎么碰它 |
-| --- | --- |
+| 谁                   | 怎么碰它                                                                                              |
+| -------------------- | ----------------------------------------------------------------------------------------------------- |
 | Web UI「保存并测试」 | 经 `/config` 目录挂载写它：同目录临时文件 + 原子 rename（单文件 bind mount 会 EBUSY，所以挂的是目录） |
-| `install.sh` | 幂等合并：只补缺、只改部署派生键；界面改过的值原样保留（整行保留，不重排引号/转义） |
-| 容器启动 | `ENV_FILE=/config/.env` 读它；compose **不用** `env_file`，进程环境里没有 `ARIA2_*`/`API_KEY` |
+| `install.sh`         | 幂等合并：只补缺、只改部署派生键；界面改过的值原样保留（整行保留，不重排引号/转义）                   |
+| 容器启动             | `ENV_FILE=/config/.env` 读它；compose **不用** `env_file`，进程环境里没有 `ARIA2_*`/`API_KEY`         |
 
 优先级（`magnet_harvester/config.py` 里是唯一实现，测试锁住）：
 **文件 > 进程环境 > 内置默认**；例外是 `SERVICE_HOST` / `SERVICE_PORT` / `STORE_DB_PATH`
@@ -92,7 +92,7 @@ bash deploy/install.sh --test      # /vol3/1000/qb-nas-test + 18999 + qb-nas-tes
    - 「项目 / Compose」→ 新建，粘 `compose.yaml`（删掉 `build:` 段，`image:` 指向导入的镜像），数据目录选 `/vol3/1000/qb-nas/data`；
    - 端口映射 `8899:8899`（或只绑局域网 `192.168.20.193:8899:8899`），重启策略 `unless-stopped`；
      配置目录 `config/` 挂到 `/config`，`ENV_FILE=/config/.env`，**不要**加 `env_file`。
-   界面不支持 compose 构建时，用导入的镜像跑，不依赖 `build`。
+     界面不支持 compose 构建时，用导入的镜像跑，不依赖 `build`。
 
 ## 装完怎么确认
 
@@ -113,7 +113,7 @@ docker logs --tail 50 qb-nas-center
 - **镜像拉取**：NAS 的 `/etc/docker/daemon.json` 已配镜像加速（`docker.fnnas.com` 等）；构建时 PyPI 自动走阿里云镜像，也可 `--pypi-index` 指定。
 - **浏览器兜底**：默认只装 HTTP 依赖（`CRAWLER_HTTP_FIRST=true`）；确实需要跑 JS 时加 `--with-browser` 重建镜像（装 Chromium，镜像大 ~400MB）。
 - **飞牛下载中心**：先在 NAS 安装 [aria2bridge FPK](https://github.com/jjsxjxj/fnos-aria2-bridge/releases/latest)（x86_64，需要 Python 3.12 应用）。桥接使用未开两步验证的专用低权限账号，主账号保留两步验证。网页连接设置填写 `http://<NAS-IP>:6800/jsonrpc`、RPC 密钥及可选 `/volN/...` 下载目录；密钥写入 `config/.env` 的 `ARIA2_SECRET`。只对可信局域网开放桥接，禁止公网映射：上游当前状态/设置页无鉴权，RPC 也接受缺省 token。
-- **从 Docker qB 切换**：新版本只向桥接提交，不回退 qB。旧 `QBIT_*` 值原样保留但不再使用；既有 qB 任务和文件不迁移、不删除、不停止。先核对旧队列再自行处理旧下载器。下载目录用 NAS 真实 `/volN/...` 路径，不沿用容器内 `/downloads`；GID 对应关系与资源库共用 `STORE_DB_PATH`，升级和备份需保留数据库。
+- **从旧下载器切换**：新版本只向 aria2 桥接提交，不回退旧客户端。旧下载器的容器/卷不在本仓库管理范围；升级前核对旧队列，由用户自行停用/删除，本版本不迁移、不删除、不停止。下载目录用 NAS 真实 `/volN/...` 路径，不沿用容器内 `/downloads`；GID 对应关系与资源库共用 `STORE_DB_PATH`，升级和备份需保留数据库。
 - **fake-IP 必须放行**：这台局域网（Mac 与 NAS 都一样）DNS 把公开域名解析到 `198.18.x.x`（mihomo/Clash fake-IP）。`config/.env` 里 `CRAWLER_ALLOW_FAKE_IP=1` 不能删，否则所有网址都会被 SSRF 校验判成「不安全」。`install.sh` 会自动探测并写入。
 - **docker logs 里的 Key 已脱敏**：WebSocket 握手把 Key 放查询参数，uvicorn 会写日志；`logger.py` 已加 `RedactingDefaultFormatter`，日志里只会看到 `api_key=***`。
 - **自检**：装完跑 `bash /vol3/1000/qb-nas/verify.sh --crash`：容器/health/API Key/挂载只在 /vol3/

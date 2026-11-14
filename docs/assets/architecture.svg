@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" width="100%" role="img" aria-label="Magnet Harvester 架构：Mac 菜单栏代理、NAS 服务、qBittorrent 与网页端">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" width="100%" role="img" aria-label="Magnet Harvester 架构：Mac 菜单栏代理、NAS 服务、aria2 桥接与网页端">
   <title>Magnet Harvester 架构</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -62,16 +62,16 @@
     <text class="m" x="374" y="450" font-size="15">重启不丢</text>
 
     <rect class="inner" x="618" y="378" width="248" height="86" rx="12"/>
-    <text class="t" x="638" y="405" font-size="18" font-weight="600">qB 客户端 + 同步</text>
-    <text class="m" x="638" y="429" font-size="15">Web API v2 · 提交即开下</text>
+    <text class="t" x="638" y="405" font-size="18" font-weight="600">下载中心 + 同步</text>
+    <text class="m" x="638" y="429" font-size="15">aria2 RPC · 提交即开下</text>
     <text class="m" x="638" y="450" font-size="15">每 2s 拉状态</text>
   </g>
 
   <!-- 右侧 -->
   <g>
     <rect class="box" x="916" y="96" width="248" height="128" rx="16"/>
-    <text class="t" x="940" y="132" font-size="20" font-weight="700">qBittorrent</text>
-    <text class="m" x="940" y="160" font-size="16">下载 / 做种 / 暂停</text>
+    <text class="t" x="940" y="132" font-size="20" font-weight="700">下载中心</text>
+    <text class="m" x="940" y="160" font-size="16">下载 / 暂停</text>
     <text class="m" x="940" y="186" font-size="16">保存到 NAS 磁盘</text>
     <text class="m" x="940" y="208" font-size="15">点下载后立即开始</text>
 

@@ -1,9 +1,9 @@
 {
-  "_note": "Generic keyword-to-category hints. keyword is matched in filenames, category is the qBittorrent category/save path.",
+  "_note": "Generic keyword-to-category hints. keyword is matched in filenames, category is the download-center category/save path.",
   "keywords": [
-    {"keyword": "ubuntu", "category": "软件"},
-    {"keyword": "debian", "category": "软件"},
-    {"keyword": "national geographic", "category": "纪录片"},
-    {"keyword": "bbc", "category": "纪录片"}
+    { "keyword": "ubuntu", "category": "软件" },
+    { "keyword": "debian", "category": "软件" },
+    { "keyword": "national geographic", "category": "纪录片" },
+    { "keyword": "bbc", "category": "纪录片" }
   ]
 }

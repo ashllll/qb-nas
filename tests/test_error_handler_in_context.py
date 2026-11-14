@@ -18,9 +18,9 @@ def test_error_handler_standalone_record():
     """ErrorHandler instances are independently usable — no singleton needed."""
     eh = ErrorHandler()
     eid = eh.record(
-        ErrorCategory.QBIT,
+        ErrorCategory.NETWORK,
         ErrorSeverity.ERROR,
-        "qBittorrent connection refused",
+        "download center connection refused",
     )
     assert eid
     stats = eh.get_error_stats()
@@ -44,7 +44,7 @@ def test_error_handler_instances_are_independent():
     """Two ErrorHandler instances don't share state."""
     eh1 = ErrorHandler()
     eh2 = ErrorHandler()
-    eh1.record(ErrorCategory.QBIT, ErrorSeverity.ERROR, "only in eh1")
+    eh1.record(ErrorCategory.NETWORK, ErrorSeverity.ERROR, "only in eh1")
     assert eh1.get_error_stats()["unique_errors"] == 1
     assert eh2.get_error_stats()["unique_errors"] == 0
 

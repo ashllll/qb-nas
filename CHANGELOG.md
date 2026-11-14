@@ -4,6 +4,11 @@
 
 ## 未发布
 
+### 移除
+
+- **旧 qBittorrent 客户端链与 qB 配置热替换**：删除 `qbit_client` 中的 qB 客户端 / 传输 / 同步 / 提交实现，仅保留下载中心链路复用的状态映射、路径与统计辅助；移除 `QBIT_*` 配置与 qB 配置热替换入口；`/api/health` 的 `qbittorrent` 字段保留为兼容别名（提交 `34a975d`）
+- **qB/torrent/Docker-qB 残留**：清理文档、架构图、部署说明与测试注释中的旧 qBittorrent 标签与旧 Docker-qB 迁移说明；活代码内部名（`QBitRuntime` / `QBitSyncLoop` 等）按边界决定保留
+
 ### 修改
 
 - **qB 异常状态透传真实原因**：`TorrentStatusMapper` 对 `error` / `missingFiles` / `unknown` 及无法识别的状态生成可读 `error_msg`（如 `qB 种子状态异常: missingFiles`），`reconcile_snapshot` 在同步时透传到条目并在状态恢复后自动清除；前端不再笼统显示「qB 状态暂时异常，正在重试」（同步层只报告状态，不存在自动重试），有真实原因时显示「下载失败 · 名称 · 原因」

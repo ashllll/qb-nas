@@ -395,7 +395,7 @@ def test_errors_routes_return_and_clear_all_records():
     assert eh is not None
 
     error_id = eh.record(
-        ErrorCategory.QBIT,
+        ErrorCategory.NETWORK,
         ErrorSeverity.ERROR,
         "route test error",
         {"source": "test"},
@@ -404,7 +404,7 @@ def test_errors_routes_return_and_clear_all_records():
 
     try:
         with asgi_client(app) as client:
-            listed = client.get("/api/errors", params={"category": "qbit", "severity": "error"})
+            listed = client.get("/api/errors", params={"category": "network", "severity": "error"})
             cleared = client.post("/api/errors/clear")
     finally:
         eh._errors.pop(error_id, None)

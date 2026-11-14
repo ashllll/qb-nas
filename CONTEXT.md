@@ -4,7 +4,7 @@
 
 ### Magnet item
 
-A discovered magnet link plus the metadata needed to classify it, show it in the UI, and submit it to qBittorrent. Its lifecycle is represented by `TaskStatus`.
+A discovered magnet link plus the metadata needed to classify it, show it in the UI, and submit it to the download center (aria2 bridge). Its lifecycle is represented by `TaskStatus`.
 
 ### Magnet item store
 
@@ -12,7 +12,7 @@ The source of truth for discovered Magnet items, including their lifecycle state
 
 ### Crawl pipeline
 
-The orchestration that crawls a URL, stores new Magnet items, classifies them, and optionally submits them to qBittorrent.
+The orchestration that crawls a URL, stores new Magnet items, classifies them, and optionally submits them to the download center.
 
 ### DynamicPagePolicy
 
@@ -28,15 +28,15 @@ The lifecycle that records classification start, success, failure, and manual ca
 
 ### Download lifecycle
 
-The lifecycle that records qBittorrent submission and reconciles later download state changes for a Magnet item.
+The lifecycle that records download-center submission and reconciles later download state changes for a Magnet item.
 
 ### QBitRuntime
 
-The hot-swap adapter responsible for validating, persisting, and atomically replacing the active qBittorrent configuration. It depends only on the narrow `QBitReplacementTarget` (never the full `AppContext`), built via `AppContext.replacement_target()` / `QBitRuntime.from_context(ctx)`.
+The hot-swap adapter responsible for validating, persisting, and atomically replacing the active download-center (aria2 bridge) configuration. It depends only on the narrow `QBitReplacementTarget` (never the full `AppContext`), built via `AppContext.replacement_target()` / `QBitRuntime.from_context(ctx)`.
 
 ### QBitReplacementTarget
 
-The narrow dependency set a qBittorrent hot-swap needs: current client, crawl pipeline, download state sync, observability, plus an `on_qbit_replaced` callback that writes the new client back into the primary container. Keeps `QBitRuntime` decoupled from `AppContext`.
+The narrow dependency set a download-center hot-swap needs: current client, crawl pipeline, download state sync, observability, plus an `on_qbit_replaced` callback that writes the new client back into the primary container. Keeps `QBitRuntime` decoupled from `AppContext`.
 
 ### Event versioning
 
@@ -52,11 +52,11 @@ The optional helper module that maps configured filename keywords to Local class
 
 ### Download state sync
 
-The background process that polls qBittorrent state and reconciles tracked Magnet items with the current torrent snapshot.
+The background process that polls the download center state and reconciles tracked Magnet items with the current torrent snapshot.
 
 ### TorrentStatusMapper
 
-The qB lifecycle module that maps qBittorrent torrent state snapshots to Magnet item task status fields.
+The legacy state mapper that maps qBittorrent-style torrent snapshots to Magnet item task status fields.
 
 ### WSBroadcaster
 
@@ -64,7 +64,7 @@ The module that manages all active WebSocket client connections and subscribes t
 
 ### QBitSyncLoop
 
-The background module that polls qBittorrent state at regular intervals and reconciles tracked Magnet items with the current torrent snapshot.
+The background module that polls the download center state at regular intervals and reconciles tracked Magnet items with the current torrent snapshot.
 
 ### ItemQueryExecutor
 
@@ -76,7 +76,7 @@ The command module that executes user-triggered actions shared by HTTP routes an
 
 ### ObservabilitySnapshot
 
-The query module that builds user-facing runtime snapshots for status, health, and service stats from `ItemStore`, qBittorrent, `SystemStats`, WebSocket state, and error stats.
+The query module that builds user-facing runtime snapshots for status, health, and service stats from `ItemStore`, the download center, `SystemStats`, WebSocket state, and error stats.
 
 ### BGTaskManager
 

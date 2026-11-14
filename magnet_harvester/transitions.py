@@ -106,8 +106,8 @@ class DiscoveryTransitions(_TransitionBase):
     async def removed(self, hash_key: str) -> bool:
         """删除单条资源记录并通知界面立即移除。
 
-        只删资源库里的这一行，**不动 qBittorrent 里的种子**：用户真实下载队列
-        不归资源库管（约定：测试条目用完删掉，但不许动 qB 队列）。
+        只删资源库里的这一行，**不动下载中心里的任务**：用户真实下载队列
+        不归资源库管（约定：测试条目用完删掉，但不许动下载中心队列）。
         """
         if not await self._store.remove(hash_key):
             return False
@@ -362,7 +362,7 @@ class DownloadTransitions(_TransitionBase):
         *,
         was_removed: bool = False,
     ) -> bool:
-        """Reconcile a tracked MagnetItem against a qBittorrent torrent snapshot.
+        """Reconcile a tracked MagnetItem against a download-center torrent snapshot.
 
         If the torrent snapshot is missing and the hash was recently removed,
         mark the item as error/removed (unless it already succeeded). If a
@@ -391,7 +391,7 @@ class DownloadTransitions(_TransitionBase):
 
         if mapped["status"] is None:
             # 增量里 state 还没到（字段未到 ≠ 状态未知）：只同步进度，
-            # 不动 status / torrent_state / error_msg，更不许把正在下载的种子说成失败。
+            # 不动 status / torrent_state / error_msg，更不许把正在下载的任务说成失败。
             if item.progress != mapped["progress"]:
                 fields["progress"] = mapped["progress"]
             if fields:

@@ -119,7 +119,7 @@ fi
 
 # 10. 没有任何配置值被注入进程环境（旧部署的 env_file 陷阱）
 leaked=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null \
-  | cut -d= -f1 | grep -E '^(ARIA2_|QBIT_|API_KEY$|CRAWLER_|LOG_LEVEL$|STORE_BACKEND$)' | paste -sd' ' -)
+  | cut -d= -f1 | grep -E '^(ARIA2_|API_KEY$|CRAWLER_|LOG_LEVEL$|STORE_BACKEND$)' | paste -sd' ' -)
 [ -z "$leaked" ] && ok "容器进程环境里没有配置键（配置只来自 /config/.env）" || bad "进程环境里仍有配置键：${leaked}（会与文件形成双源）"
 tz=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null | grep '^TZ=' || echo 'TZ=(未设)')
 note "容器时区：${tz}（只影响日志与本地钟；数据时间戳一律 UTC-aware）"

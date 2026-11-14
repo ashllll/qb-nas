@@ -21,7 +21,7 @@ def test_aria2_secret_is_persisted_without_frontend_echo():
     assert "if (password) payload.aria2_secret = password;" in app_js
 
 
-def test_frontend_throttles_transient_qbit_logs_but_keeps_real_failures():
+def test_frontend_throttles_transient_download_center_logs_but_keeps_real_failures():
     app_js = Path("static/app.js").read_text(encoding="utf-8")
     assert "LOG_DEDUPE_WINDOW_MS" in app_js
     assert '"qbit-transient-retry"' in app_js
