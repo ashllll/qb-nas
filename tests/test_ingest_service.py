@@ -11,6 +11,7 @@ from magnet_harvester.bus import EventType, MessageBus
 from magnet_harvester.classifier.local_classifier import LocalClassifier
 from magnet_harvester.jobs import CrawlJob, JobStatus, JobStore
 from magnet_harvester.models import IngestKind, IngestRequest, TaskStatus
+from magnet_harvester.pipeline import HarvestPipeline
 from magnet_harvester.services.ingest import IngestService
 from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
@@ -18,7 +19,8 @@ from magnet_harvester.utils.bg_tasks import BGTaskManager
 
 HEX = "0123456789ABCDEF0123456789ABCDEF01234567"
 HEX_B32 = base64.b32encode(bytes.fromhex(HEX)).decode()
-MAGNET = f"magnet:?xt=urn:btih:{HEX}&dn=Movie.2024.1080p"
+MAGNET = f"magnet:?xt=urn:btih:{HEX}&dn=Movie.2024.2160p"
+MAGNET_1080P = f"magnet:?xt=urn:btih:{'F' * 40}&dn=Movie.2024.1080p"
 ROOT_URL = "https://example.com/torrents/search/4/sexart"
 
 
@@ -34,6 +36,18 @@ class RecordingCrawler:
         self.calls.append((url, depth))
         for event in self.events:
             yield event
+
+
+class RecordingDownloader:
+    last_error = "桥接不可用"
+
+    def __init__(self, *, success: bool = True):
+        self.success = success
+        self.calls: list[tuple[str, str, str]] = []
+
+    async def add_magnet(self, magnet: str, category: str, save_path: str) -> bool:
+        self.calls.append((magnet, category, save_path))
+        return self.success
 
 
 class RecordingBus(MessageBus):
@@ -62,11 +76,15 @@ def build(tmp_path, crawler=None, *, task_manager=None):
     store = AsyncItemStore(InMemoryItemStore())
     bus = RecordingBus()
     jobs = JobStore(tmp_path / "jobs.db")
+    classifier = LocalClassifier()
+    crawler = crawler or RecordingCrawler([])
+    pipeline = HarvestPipeline(crawler, classifier, RecordingDownloader(), store, bus)
     service = IngestService(
         store=store,
         jobs=jobs,
-        classifier=LocalClassifier(),
-        crawler=crawler or RecordingCrawler([]),
+        classifier=classifier,
+        crawler=crawler,
+        pipeline=pipeline,
         bus=bus,
         discovery=DiscoveryTransitions(store=store, bus=bus),
         classification=ClassificationTransitions(store=store, bus=bus),
@@ -79,7 +97,7 @@ def build(tmp_path, crawler=None, *, task_manager=None):
 
 
 @pytest.mark.asyncio
-async def test_magnet_ingest_stores_classified_item_without_download(tmp_path):
+async def test_mac_magnet_ingest_stores_classified_item_and_submits(tmp_path):
     service, store, _jobs, _bus = build(tmp_path)
 
     result = await service.handle_event(
@@ -92,9 +110,32 @@ async def test_magnet_ingest_stores_classified_item_without_download(tmp_path):
     assert item is not None
     assert item.hash == HEX
     assert item.category  # 走了现有分类规则链
-    # 默认 A：只入库，状态停在 pending（等用户点选才提交 qB）
-    assert item.status == TaskStatus.pending
+    assert item.status == TaskStatus.queued
     assert item.source_kind == "mac_magnet"
+
+
+@pytest.mark.asyncio
+async def test_mac_rejects_non_4k_magnet_before_store(tmp_path):
+    service, store, _jobs, _bus = build(tmp_path)
+
+    result = await service.handle_event(
+        IngestRequest(event_id="evt-1080p", kind=IngestKind.magnet, value=MAGNET_1080P)
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "rejected"
+    assert "4K" in result["reason"]
+    assert await store.count() == 0
+
+
+@pytest.mark.asyncio
+async def test_ui_magnet_bypasses_4k_gate(tmp_path):
+    service, store, _jobs, _bus = build(tmp_path)
+
+    result = await service.ingest_magnet_text(MAGNET_1080P, source="ui")
+
+    assert result["status"] == "accepted"
+    assert (await store.get("F" * 40)).name == "Movie.2024.1080p"
 
 
 @pytest.mark.asyncio
@@ -109,7 +150,7 @@ async def test_magnet_ingest_dedupes_by_normalized_infohash(tmp_path):
         IngestRequest(
             event_id="evt-2",
             kind=IngestKind.magnet,
-            value=f"magnet:?xt=urn:btih:{HEX_B32}&dn=Movie.2024.1080p",
+            value=f"magnet:?xt=urn:btih:{HEX_B32}&dn=Movie.2024.2160p",
         )
     )
 
@@ -173,7 +214,7 @@ async def test_unsafe_url_is_rejected_before_any_fetch(tmp_path):
 async def test_url_job_streams_items_and_reports_batch_summary(tmp_path):
     crawler = RecordingCrawler(
         [
-            found_event(HEX, "First.1080p", "https://example.com/torrents/details/1"),
+            found_event(HEX, "First.2160p", "https://example.com/torrents/details/1"),
             {"type": "progress", "msg": "发现 1 个新磁力", "metrics": {"pages_crawled": 1}},
             {
                 "type": "done",
@@ -292,7 +333,7 @@ async def test_retry_reports_executor_failure(tmp_path):
 @pytest.mark.asyncio
 async def test_resume_pending_reruns_interrupted_job(tmp_path):
     crawler = RecordingCrawler(
-        [found_event(HEX, "After.Restart.1080p"), {"type": "done", "total": 1, "url": ROOT_URL}]
+        [found_event(HEX, "After.Restart.2160p"), {"type": "done", "total": 1, "url": ROOT_URL}]
     )
     manager = BGTaskManager()
     service, store, jobs, _bus = build(tmp_path, crawler, task_manager=manager)
@@ -308,6 +349,9 @@ async def test_resume_pending_reruns_interrupted_job(tmp_path):
         classifier=LocalClassifier(),
         crawler=crawler,
         bus=RecordingBus(),
+        pipeline=HarvestPipeline(
+            crawler, LocalClassifier(), RecordingDownloader(), store, MessageBus()
+        ),
         discovery=DiscoveryTransitions(store=store, bus=MessageBus()),
         classification=ClassificationTransitions(store=store, bus=MessageBus()),
         task_manager=manager,
@@ -331,7 +375,7 @@ async def test_shutdown_returns_running_job_to_queue(tmp_path):
     class SlowCrawler(RecordingCrawler):
         async def crawl(self, url: str, depth: int = 1):
             self.calls.append((url, depth))
-            yield found_event(HEX, "Slow.1080p")
+            yield found_event(HEX, "Slow.2160p")
             await asyncio.sleep(30)
             yield {"type": "done", "total": 1, "url": url}
 

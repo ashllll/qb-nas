@@ -71,8 +71,8 @@ class CrawlerConfig:
     headless: bool = True
     http_first: bool = True
     disable_resources: bool = True
-    # 默认不做分辨率过滤：产品要求「多条全收」，1080p/720p 也是有效资源。
-    allowed_resolutions: tuple[str, ...] = ()
+    # 4K-only：只收标题带这些标识的条目；显式传空元组可关闭过滤（仅代码级）。
+    allowed_resolutions: tuple[str, ...] = ("2160p", "4k", "uhd")
     wait_until: str = "load"
     delay_before_return_html: float = 1.0
     scan_full_page: bool = True
@@ -196,8 +196,8 @@ class Settings(BaseSettings):
     CRAWLER_HEADLESS: bool = True
     CRAWLER_HTTP_FIRST: bool = True
     CRAWLER_DISABLE_RESOURCES: bool = True
-    # 空 = 不做分辨率过滤（详情页 1080p/720p 也要收，多条全收）
-    CRAWLER_ALLOWED_RESOLUTIONS: str = ""
+    # 4K-only；空值也回落到 2160p,4k,uhd（兼容旧部署留下的空行）
+    CRAWLER_ALLOWED_RESOLUTIONS: str = "2160p,4k,uhd"
     CRAWLER_WAIT_UNTIL: str = "load"
     CRAWLER_DELAY_BEFORE_HTML: float = 1.0
     CRAWLER_SCAN_FULL_PAGE: bool = True
@@ -460,7 +460,8 @@ class Settings(BaseSettings):
                 http_first=self.CRAWLER_HTTP_FIRST,
                 disable_resources=self.CRAWLER_DISABLE_RESOURCES,
                 allowed_resolutions=self._parse_csv_tuple(
-                    self.CRAWLER_ALLOWED_RESOLUTIONS, default=()
+                    self.CRAWLER_ALLOWED_RESOLUTIONS,
+                    default=("2160p", "4k", "uhd"),
                 ),
                 wait_until=self.CRAWLER_WAIT_UNTIL,
                 delay_before_return_html=self.CRAWLER_DELAY_BEFORE_HTML,
@@ -559,7 +560,7 @@ class Settings(BaseSettings):
 
     @staticmethod
     def _parse_csv_tuple(
-        value: str, *, default: tuple[str, ...] = ("2160p", "4k")
+        value: str, *, default: tuple[str, ...] = ("2160p", "4k", "uhd")
     ) -> tuple[str, ...]:
         values = tuple(item.strip() for item in value.split(",") if item.strip())
         return values or default

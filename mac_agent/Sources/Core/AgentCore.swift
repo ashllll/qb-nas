@@ -12,6 +12,7 @@ struct AgentSnapshot: Equatable {
     var keyConfigured = false
     var keyRejected = false
     var queueCount = 0
+    var trackedJobCount = 0
     var results: [ResultRecord] = []
     var baseURL = ""
     var lastHealthAt: Double?
@@ -47,15 +48,21 @@ final class AgentCore: @unchecked Sendable {
     private var nextSendAt: Double = 0
     private var inFlightSend = false
     private var inFlightHealth = false
+    private var inFlightJob = false
     private var cachedKey: String?
     private var keyCacheValidUntil: Double = 0
     private var didSeedClipboard = false
+    private var running = false
+    private var failureNotified = false
+    private var keyMissingNotified = false
+    private var lastDedupeNoticeAt = 0.0
 
     /// 记录“离线从什么时候开始”，恢复后菜单可以说明补齐了多少条。
     private var offlineSince: Double?
 
     var onSnapshot: ((AgentSnapshot) -> Void)?
     var onCapture: ((ClipItem) -> Void)?
+    var onNotice: ((AgentNotice) -> Void)?
 
     init(settings: Settings, store: QueueStore, client: APIClient, log: AgentLog) {
         self.settings = settings
@@ -75,6 +82,7 @@ final class AgentCore: @unchecked Sendable {
 
     func start() {
         coreQueue.sync {
+            running = true
             // 启动时把当前剪贴板当作“已处理”，这样重启/登录时不会把旧内容再收一遍。
             if let pasteboard {
                 lastChangeCount = pasteboard.changeCount
@@ -82,7 +90,8 @@ final class AgentCore: @unchecked Sendable {
             didSeedClipboard = true
             state.queueCount = store.queueCount
             log.info("agent 启动 · 队列 \(store.queueCount) 条 · 地址 \(settings.baseURLString) · key \(settings.keySourceDescription)")
-            if !store.entries.isEmpty {
+            state.trackedJobCount = store.jobs.count
+            if !store.entries.isEmpty || !store.jobs.isEmpty {
                 store.kickAll(now: now())
             }
             nextHealthAt = 0
@@ -98,7 +107,7 @@ final class AgentCore: @unchecked Sendable {
     func stop() {
         timer?.cancel()
         timer = nil
-        coreQueue.sync { store.save() }
+        coreQueue.sync { running = false; store.save() }
     }
 
     // MARK: - 用户动作
@@ -142,7 +151,7 @@ final class AgentCore: @unchecked Sendable {
 
     func tick() {
         coreQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.running else { return }
             let t = self.now()
             self.refreshKey(t)
             if !self.state.paused {
@@ -152,6 +161,7 @@ final class AgentCore: @unchecked Sendable {
             }
             self.maybeProbeHealth(t)
             self.maybeSend(t)
+            self.maybeCheckJob(t)
             self.publish()
         }
     }
@@ -163,6 +173,7 @@ final class AgentCore: @unchecked Sendable {
         cachedKey = settings.apiKey
         keyCacheValidUntil = t + 20
         state.keyConfigured = (cachedKey?.isEmpty == false)
+        if state.keyConfigured { keyMissingNotified = false }
     }
 
     private func pollPasteboard(_ t: Double) {
@@ -181,6 +192,12 @@ final class AgentCore: @unchecked Sendable {
             log.info("本地去重：\(item.kind.rawValue) \(item.shortLabel)")
             state.lastCaptureAt = t
             state.lastCaptureLabel = item.shortLabel
+            if t - lastDedupeNoticeAt > 60 {
+                lastDedupeNoticeAt = t
+                notify(AgentNotice(id: "dedupe-\(Int(t))", title: "本地重复，未再次上报",
+                                   body: "这条内容刚处理过，不会重复提交。最近结果见菜单。",
+                                   destination: "center"))
+            }
             publish(force: true)
             return
         }
@@ -189,6 +206,14 @@ final class AgentCore: @unchecked Sendable {
         state.lastCaptureAt = t
         state.lastCaptureLabel = item.shortLabel
         state.lastError = nil
+        if state.keyConfigured {
+            keyMissingNotified = false
+        } else if !keyMissingNotified {
+            keyMissingNotified = true
+            notify(AgentNotice(id: "nokey-\(Int(t))", title: "还没设置 API Key",
+                               body: "链接已留在本机队列；设置 Key 后会自动补发。",
+                               destination: "settings"))
+        }
         log.info("收下 \(item.kind.rawValue) \(item.shortLabel) · 队列 \(state.queueCount)")
         onCapture?(item)
         nextSendAt = t
@@ -216,6 +241,7 @@ final class AgentCore: @unchecked Sendable {
                 failure = error.localizedDescription
             }
             self.coreQueue.async {
+                guard self.running else { return }
                 self.inFlightHealth = false
                 let now = self.now()
                 let wasOnline = self.state.online
@@ -244,14 +270,15 @@ final class AgentCore: @unchecked Sendable {
 
     private func maybeSend(_ t: Double) {
         guard !inFlightSend, state.online, state.keyConfigured, t >= nextSendAt else { return }
-        guard let entry = store.nextReady(now: t) else { return }
+        guard let server = settings.baseURL, let entry = store.nextReady(now: t) else { return }
         inFlightSend = true
         nextSendAt = t + 0.3
         Task { [weak self] in
             guard let self else { return }
             do {
-                let response = try await self.client.ingest(entry)
+                let response = try await self.client.ingest(entry, server: server)
                 self.coreQueue.async {
+                    guard self.running else { return }
                     self.inFlightSend = false
                     let now = self.now()
                     self.state.keyRejected = false
@@ -259,7 +286,22 @@ final class AgentCore: @unchecked Sendable {
                                               kind: entry.kind.rawValue,
                                               status: response.status,
                                               detail: self.detail(for: entry, response: response))
-                    self.store.markSent(entry.id, result: result)
+                    let tracking = response.jobID.map { TrackedJob(id: $0, server: server.absoluteString) }
+                    guard self.store.markSent(entry.id, result: result, tracking: tracking) else {
+                        self.state.lastError = "本地记录未保存，将自动重试"
+                        self.nextSendAt = now + 30
+                        self.publish(force: true)
+                        return
+                    }
+                    self.state.trackedJobCount = self.store.jobs.count
+                    let notice = NoticeBuilder.ingest(response, id: entry.id)
+                    if self.failureNotified {
+                        self.failureNotified = false
+                        self.notify(AgentNotice(id: "recovered-\(Int(now))", title: "连接已恢复，队列已补发",
+                                                body: "积压的链接已重新上报；是否真正提交以下载中心结果为准。",
+                                                destination: "center"))
+                    }
+                    DispatchQueue.main.async { self.onNotice?(notice) }
                     self.state.queueCount = self.store.queueCount
                     self.state.results = self.store.results.suffix(6).reversed()
                     self.state.lastSentAt = now
@@ -269,11 +311,13 @@ final class AgentCore: @unchecked Sendable {
                 }
             } catch let error as APIError {
                 self.coreQueue.async {
+                    guard self.running else { return }
                     self.inFlightSend = false
                     self.handle(error: error, entry: entry)
                 }
             } catch {
                 self.coreQueue.async {
+                    guard self.running else { return }
                     self.inFlightSend = false
                     self.handle(error: .offline(error.localizedDescription), entry: entry)
                 }
@@ -289,13 +333,20 @@ final class AgentCore: @unchecked Sendable {
             state.lastError = "API Key 被拒绝，去「设置」里核对"
             store.markFailed(entry.id, error: "API Key 被拒绝", now: now, retryIn: 60)
             log.warn("API Key 被拒绝，暂停 60s 后重试")
-        case .offline(let reason):
+            if !keyMissingNotified {
+                keyMissingNotified = true
+                notify(AgentNotice(id: "keyrejected-\(Int(now))", title: "API Key 被拒绝",
+                                   body: "链接仍在本机队列。请在设置里核对 Key，保存后会自动补发。",
+                                   destination: "settings"))
+            }
+        case .offline:
             state.online = false
             offlineSince = offlineSince ?? now
-            state.lastError = error.shortDescription
-            store.markFailed(entry.id, error: reason, now: now, retryIn: backoff(entry.attempts))
+            state.lastError = "连不上 NAS，稍后自动重试"
+            store.markFailed(entry.id, error: "连不上 NAS", now: now, retryIn: backoff(entry.attempts))
             nextHealthAt = now + 3
             log.warn("上报失败：\(error.shortDescription) · 队列 \(store.queueCount) 条，稍后重试")
+            noteTransientFailure()
         case .http(let code, _) where code == 400 || code == 404 || code == 422:
             // 服务明确不收这一条（例如 URL 安全校验没过），重试也没用，记为结果并出队。
             let result = ResultRecord(at: now, kind: entry.kind.rawValue, status: "rejected",
@@ -303,14 +354,72 @@ final class AgentCore: @unchecked Sendable {
             store.markSent(entry.id, result: result)
             state.queueCount = store.queueCount
             state.results = store.results.suffix(6).reversed()
-            state.lastError = error.shortDescription
+            state.lastError = "NAS 拒收这条链接"
             log.warn("NAS 拒收 \(entry.kind.rawValue) \(entry.shortLabel)：\(error.shortDescription)")
+            notify(AgentNotice(id: "rejected-\(entry.id)", title: "NAS 未接收此链接",
+                               body: "这条链接不会自动重试。请打开下载中心查看拒收原因。",
+                               destination: "center"))
         default:
-            state.lastError = error.shortDescription
-            store.markFailed(entry.id, error: error.shortDescription, now: now, retryIn: backoff(entry.attempts))
+            state.lastError = "NAS 上报失败，稍后自动重试"
+            store.markFailed(entry.id, error: "上报失败", now: now, retryIn: backoff(entry.attempts))
             log.warn("上报失败：\(error.shortDescription)")
+            noteTransientFailure()
         }
         publish(force: true)
+    }
+
+    private func maybeCheckJob(_ t: Double) {
+        guard !inFlightJob, state.online, state.keyConfigured,
+              let server = settings.baseURL,
+              let job = store.nextJob(server: server.absoluteString, now: t) else { return }
+        inFlightJob = true
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let response = try await self.client.job(job.id, server: server)
+                self.coreQueue.async {
+                    guard self.running else { return }
+                    self.inFlightJob = false
+                    self.state.keyRejected = false
+                    if response.terminal {
+                        let notice = NoticeBuilder.job(response, id: job.key)
+                        let result = ResultRecord(at: self.now(), kind: "url", status: response.status, detail: notice.title)
+                        if self.store.finishJob(job.key, result: result) {
+                            DispatchQueue.main.async { self.onNotice?(notice) }
+                        } else {
+                            self.store.deferJob(job.key, until: self.now() + 30, failed: true)
+                            self.state.lastError = "本地记录未保存，将自动重试"
+                        }
+                    } else {
+                        self.store.deferJob(job.key, until: self.now() + 5, failed: false)
+                    }
+                    self.state.trackedJobCount = self.store.jobs.count
+                    self.state.results = self.store.results.suffix(6).reversed()
+                    self.publish(force: true)
+                }
+            } catch {
+                self.coreQueue.async {
+                    guard self.running else { return }
+                    self.inFlightJob = false
+                    if case APIError.unauthorized = error { self.state.keyRejected = true }
+                    self.state.lastError = "网页结果暂时无法查询，保留跟踪并自动重试"
+                    self.store.deferJob(job.key, until: self.now() + self.backoff(job.attempts), failed: true)
+                    self.publish(force: true)
+                }
+            }
+        }
+    }
+
+    private func notify(_ notice: AgentNotice) {
+        DispatchQueue.main.async { [weak self] in self?.onNotice?(notice) }
+    }
+
+    private func noteTransientFailure() {
+        guard !failureNotified else { return }
+        failureNotified = true
+        notify(AgentNotice(id: "fault-\(Int(now()))", title: "上报失败，将自动重试",
+                           body: "链接仍在本机队列，会自动重试，不需要重新复制。详情见菜单「最近结果」。",
+                           destination: "center"))
     }
 
     private func backoff(_ attempts: Int) -> TimeInterval {

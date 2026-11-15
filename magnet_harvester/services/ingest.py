@@ -1,9 +1,9 @@
 """IngestService — Mac 上报的入口，也是「网址 → 磁力」任务的执行者。
 
-职责边界（默认 A）：
+职责边界：
 
 1. 磁力：解析 → 归一化 infohash → 按 infohash 去重 → 走现有分类规则链 → 写 SQLite 资源库。
-   **不下载**；qB 只在用户点选后由 ``/api/download`` 提交。
+   ``source=mac`` 再经现有管道的提交前分类与下载；网页默认只入库。
 2. 网址：URL 安全校验 → 落一个持久化的抓取任务 → 交给 ``MagnetCrawler.crawl`` 事件流，
    边找到边入库、边分类（首条不等整轮）；每条失败原因记进任务，UI 能说清为什么没有结果。
 3. 幂等：``event_id`` 重复不再处理；同一个网址已有进行中的任务时复用，不重复抓。
@@ -21,6 +21,10 @@ import logging
 import time
 import uuid
 from typing import Optional
+from urllib.parse import unquote, urljoin, urlsplit
+from weakref import WeakValueDictionary
+
+import httpx
 
 from magnet_harvester.bus import Event, EventType, MessageBus
 from magnet_harvester.classifier.local_classifier import LocalClassifier
@@ -28,12 +32,19 @@ from magnet_harvester.config import settings
 from magnet_harvester.context.app_context import BackgroundTaskSpawner
 from magnet_harvester.jobs import AsyncJobStore, CrawlJob, JobStatus, JobStore
 from magnet_harvester.magnet_parser import parse_magnet
+from magnet_harvester.magnet_sources import is_resolution_allowed
 from magnet_harvester.models import IngestKind, IngestRequest, MagnetItem, TaskStatus
+from magnet_harvester.pipeline import PipelineProtocol
 from magnet_harvester.store import ItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from magnet_harvester.utils.infohash import normalize_infohash
 from magnet_harvester.utils.timeutil import iso_utc, utc_now
-from magnet_harvester.utils.url_validator import URLValidationError, validate_crawl_url
+from magnet_harvester.utils.torrent import MAX_TORRENT_BYTES, torrent_to_magnet
+from magnet_harvester.utils.url_validator import (
+    CrawlTargetAdmission,
+    URLValidationError,
+    validate_crawl_url,
+)
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 
 log = logging.getLogger(__name__)
@@ -56,6 +67,7 @@ class IngestService:
         discovery: DiscoveryTransitions,
         classification: ClassificationTransitions,
         task_manager: BackgroundTaskSpawner | None = None,
+        pipeline: PipelineProtocol | None = None,
         job_depth: int = 2,
         job_concurrency: int = 2,
         max_attempts: int = 2,
@@ -71,6 +83,7 @@ class IngestService:
         self._discovery = discovery
         self._classification = classification
         self._task_manager = task_manager
+        self._pipeline = pipeline
         self._job_depth = max(1, int(job_depth))
         self._max_attempts = max(1, int(max_attempts))
         self._semaphore = asyncio.Semaphore(max(1, int(job_concurrency)))
@@ -83,13 +96,14 @@ class IngestService:
         # 「查同网址任务 + 建任务」必须在同一个临界区：落盘改走线程池后，两步之间会
         # 让出事件循环，并发上报会各自查到空、各建一个任务（以前同步调用天然原子）。
         self._job_create_lock = asyncio.Lock()
+        self._item_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     # ── 上报入口 ──────────────────────────
 
     async def handle_event(self, req: IngestRequest, *, source: str = "mac") -> dict:
-        """处理一条上报事件；返回 ``{ok,status,item_id,job_id,reason}``。
+        """处理上报；download_status 是当前条目状态，不是入库 status 的别名。
 
-        幂等键是 ``event_id``：重发只处理一次并原样返回第一次的结果；同一 event_id
+        幂等键是 ``event_id``：重发不再处理，下载状态重新读取；同一 event_id
         带着不同内容再来，按客户端事件号重复拒掉，绝不覆盖第一次的记录。
         """
         event_id = req.event_id or uuid.uuid4().hex
@@ -97,9 +111,14 @@ class IngestService:
 
         lock = await self._event_lock(event_id)
         async with lock:
-            return await self._handle_event_once(
+            response = await self._handle_event_once(
                 req, event_id=event_id, value_hash=value_hash, source=source
             )
+            # accepted/duplicate 只表示入库；重放也读当前状态，不复用过期的下载结论。
+            item_id = response.get("item_id") if response.get("ok") else None
+            item = await self._store.get(item_id) if item_id else None
+            response["download_status"] = item.status.value if item else None
+            return response
 
     async def _event_lock(self, event_id: str) -> asyncio.Lock:
         """按 event_id 取一把串行锁（有上限，满了先清掉没人持有的）。"""
@@ -138,6 +157,7 @@ class IngestService:
                     "event_id": event_id,
                 }
             response = previous.as_response()
+            response["ok"] = previous.status not in {"rejected", "error"}
             if previous.status == "accepted":
                 response["status"] = "duplicate"
                 response["reason"] = "同一 event_id 已处理过（幂等忽略）"
@@ -149,6 +169,8 @@ class IngestService:
                 source=source,
                 batch_id=event_id,
             )
+        elif req.kind == IngestKind.torrent_url:
+            result = await self.ingest_torrent_url(req.value, source=source, batch_id=event_id)
         else:
             result = await self.ingest_url(req.value, source=source, batch_id=event_id)
 
@@ -185,8 +207,9 @@ class IngestService:
         source: str = "mac",
         batch_id: Optional[str] = None,
         source_url: str = "",
+        enforce_resolution: bool = True,
     ) -> dict:
-        """把一条磁力文本（或其中一条 magnet 链接）入库并分类；不下载。"""
+        """磁力入库分类；Mac 来源等待现有下载管道提交，其他来源只入库。"""
         parsed = parse_magnet(value)
         if parsed is None:
             return {"ok": False, "status": "rejected", "reason": "不是有效的磁力链接（缺少 btih）"}
@@ -199,18 +222,22 @@ class IngestService:
                 "reason": "无法识别的 infohash（既不是 40 位 hex 也不是 32 位 base32）",
             }
 
-        existing = await self._store.get(normalized)
-        if existing is not None:
+        name = parsed.get("name") or f"Unknown_{normalized[:8]}"
+        if (
+            source == "mac"
+            and enforce_resolution
+            and not is_resolution_allowed(name, settings.crawler.allowed_resolutions)
+        ):
+            markers = "、".join(settings.crawler.allowed_resolutions) or "4K"
             return {
-                "ok": True,
-                "status": "duplicate",
-                "item_id": normalized,
-                "reason": "库里已有同一 infohash",
+                "ok": False,
+                "status": "rejected",
+                "reason": f"仅接收 4K 资源（标题需含 {markers}），已忽略",
             }
 
         item = MagnetItem(
             hash=normalized,
-            name=parsed.get("name") or f"Unknown_{normalized[:8]}",
+            name=name,
             magnet=parsed.get("magnet") or value.strip(),
             size=parsed.get("size"),
             source_url=source_url,
@@ -218,16 +245,108 @@ class IngestService:
             source_kind=f"{source}_magnet",
             status=TaskStatus.pending,
         )
-        added = await self._discovery.found(item)
-        if not added:
+        added = await self._process_item(item, source=source)
+        return {
+            "ok": True,
+            "status": "accepted" if added else "duplicate",
+            "item_id": normalized,
+            "reason": "" if added else "库里已有同一 infohash",
+        }
+
+    async def _process_item(self, item: MagnetItem, *, source: str) -> bool:
+        # 同一 hash 的网页发现/新事件等待前一次提交结束，避免分类与提交互相抢状态。
+        lock = self._item_locks.setdefault(item.hash, asyncio.Lock())
+        async with lock:
+            added = await self._discovery.found(item)
+            if added:
+                await self._classify_one(item.hash, item.name)
+            current = await self._store.get(item.hash)
+            if (
+                source == "mac"
+                and current is not None
+                and current.status in {TaskStatus.pending, TaskStatus.error}
+            ):
+                await self._download_one(item.hash)
+            return added
+
+    async def _download_one(self, hash_key: str) -> None:
+        """等待现有提交前分类/下载链完成，不把后台排队误报成提交成功。"""
+        if self._pipeline is None:
+            raise RuntimeError("下载服务未就绪")
+        await self._pipeline.download([hash_key])
+        item = await self._store.get(hash_key)
+        if item is None or item.status not in {
+            TaskStatus.queued,
+            TaskStatus.downloading,
+            TaskStatus.paused,
+            TaskStatus.success,
+        }:
+            raise RuntimeError((item.error_msg if item else None) or "自动下载未能提交")
+
+    async def ingest_torrent_bytes(
+        self,
+        data: bytes,
+        *,
+        source: str = "ui",
+        batch_id: Optional[str] = None,
+        source_url: str = "",
+    ) -> dict:
+        """种子只用于提取磁力，复用现有去重、分类与提交链路。"""
+        try:
+            magnet = await asyncio.to_thread(torrent_to_magnet, data)
+        except ValueError as exc:
+            return {"ok": False, "status": "rejected", "reason": str(exc)}
+        return await self.ingest_magnet_text(
+            magnet,
+            source=source,
+            batch_id=batch_id,
+            source_url=source_url,
+            # 种子内部文件名不是网页标题，不能按 4K 标识把它拦掉。
+            enforce_resolution=False,
+        )
+
+    async def ingest_torrent_url(
+        self,
+        url: str,
+        *,
+        source: str = "ui",
+        batch_id: Optional[str] = None,
+    ) -> dict:
+        """有限取回 torrent；每一跳先校验，绝不把种子 URL 当下载内容提交。"""
+        admission = CrawlTargetAdmission(allow_fake_ip=settings.CRAWLER_ALLOW_FAKE_IP)
+        current = url.strip()
+        try:
+            async with asyncio.timeout(45):
+                async with httpx.AsyncClient(
+                    follow_redirects=False, timeout=15, trust_env=False
+                ) as client:
+                    for hop in range(6):
+                        current = await admission.admit(current)
+                        async with client.stream("GET", current) as response:
+                            if response.status_code in {301, 302, 303, 307, 308}:
+                                location = response.headers.get("location")
+                                if not location or hop == 5:
+                                    raise ValueError("种子链接重定向过多或缺少目标")
+                                current = urljoin(current, location)
+                                continue
+                            response.raise_for_status()
+                            data = bytearray()
+                            async for chunk in response.aiter_bytes(chunk_size=65536):
+                                if len(data) + len(chunk) > MAX_TORRENT_BYTES:
+                                    raise ValueError("种子文件超过 4 MiB 限制")
+                                data.extend(chunk)
+                            break
+        except (URLValidationError, ValueError) as exc:
+            return {"ok": False, "status": "rejected", "reason": str(exc)}
+        except (httpx.HTTPError, TimeoutError):
             return {
-                "ok": True,
-                "status": "duplicate",
-                "item_id": normalized,
-                "reason": "库里已有同一 infohash",
+                "ok": False,
+                "status": "rejected",
+                "reason": "无法取回种子文件（网络或 HTTP 错误）",
             }
-        await self._classify_one(item.hash, item.name)
-        return {"ok": True, "status": "accepted", "item_id": normalized, "reason": ""}
+        return await self.ingest_torrent_bytes(
+            bytes(data), source=source, batch_id=batch_id, source_url=url
+        )
 
     async def ingest_url(
         self,
@@ -251,8 +370,11 @@ class IngestService:
                 "reason": f"不安全的网址：{exc}",
             }
 
+        if unquote(urlsplit(url).path).lower().endswith(".torrent"):
+            return await self.ingest_torrent_url(url, source=source, batch_id=batch_id)
+
         async with self._job_create_lock:
-            active = await self._jobs_async.find_active_by_url(url)
+            active = await self._jobs_async.find_active_by_url(url, source=source)
             if active is not None:
                 return {
                     "ok": True,
@@ -269,6 +391,7 @@ class IngestService:
                 status=JobStatus.queued,
                 source=source,
                 message="等待抓取",
+                submission_unknown=False,
             )
             await self._jobs_async.create(job)
         await self._emit_job(job)
@@ -462,6 +585,7 @@ class IngestService:
                     job_id,
                     status=JobStatus.queued,
                     message="服务关闭，重启后继续",
+                    submission_unknown=True,
                     **counters,
                 )
                 raise
@@ -477,6 +601,7 @@ class IngestService:
                     status=JobStatus.error,
                     reason=fatal,
                     message="抓取失败",
+                    submission_unknown=True,
                     elapsed_ms=elapsed_ms,
                     **counters,
                 )
@@ -510,10 +635,6 @@ class IngestService:
         if not detail_url and page_url and page_url != job.url:
             detail_url = page_url
 
-        existing = await self._store.get(normalized)
-        if existing is not None:
-            return "duplicate"
-
         item = MagnetItem(
             hash=normalized,
             name=str(raw.get("name") or f"Unknown_{normalized[:8]}"),
@@ -525,22 +646,36 @@ class IngestService:
             source_kind=f"{job.source}_url" if job.source else "crawl",
             status=TaskStatus.pending,
         )
-        added = await self._discovery.found(item)
-        if not added:
-            return "duplicate"
-        await self._classify_one(item.hash, item.name)
-        return "added"
+        added = await self._process_item(item, source=job.source)
+        current = await self._store.get(normalized)
+        if current is not None and current.status in {
+            TaskStatus.queued,
+            TaskStatus.downloading,
+            TaskStatus.paused,
+            TaskStatus.success,
+        }:
+            # 跨续跑/手动重试只计一次；只记已观察到的下载状态，绝不由 added 推断。
+            if normalized not in job.submitted_hashes:
+                await self._jobs_async.update(
+                    job.job_id, submitted_hashes=[*job.submitted_hashes, normalized]
+                )
+        return "added" if added else "duplicate"
 
     async def _classify_one(self, hash_key: str, name: str) -> None:
         """单条即时分类：让「边抓边出」的条目立刻有分类，而不是等整轮抓完。"""
         try:
+            if not await self._classification.started(hash_key):
+                raise RuntimeError("条目当前状态不可分类")
             result = await asyncio.to_thread(self._classifier.classify_one, name)
-        except Exception as exc:
+            category = result.get("category") if isinstance(result, dict) else None
+            if not isinstance(category, str) or not category.strip():
+                raise ValueError("分类结果缺少 category")
+            if await self._classification.classified(hash_key, result) is None:
+                raise RuntimeError("分类结果未能保存")
+        except (Exception, asyncio.CancelledError) as exc:
             log.warning("分类失败 hash=%s: %s", hash_key, exc)
-            await self._classification.failed(hash_key, f"分类失败：{exc}")
-            return
-        await self._classification.started(hash_key)
-        await self._classification.classified(hash_key, result or {})
+            await self._classification.failed(hash_key, f"分类失败：{exc or '已取消'}")
+            raise
 
     # ── 任务查询 ──────────────────────────
 

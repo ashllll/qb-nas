@@ -18,7 +18,7 @@ from magnet_harvester.config import CrawlerConfig
 from magnet_harvester.crawler import MagnetCrawler
 from magnet_harvester.page_fetch import PageFetch
 
-MAGNET_HEX_A = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Alpha.1080p"
+MAGNET_HEX_A = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Alpha.2160p"
 MAGNET_HEX_B = "magnet:?xt=urn:btih:" + "b" * 40 + "&dn=Beta.2160p"
 # b*40 的 base32 写法（同一个 infohash，另一种编码）
 MAGNET_BASE32_B = "magnet:?xt=urn:btih:" + "XO53XO53XO53XO53XO53XO53XO53XO53" + "&dn=Beta.2160p"

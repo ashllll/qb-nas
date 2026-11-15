@@ -43,17 +43,19 @@ def test_store_backend_from_env_file_rejects_unknown_value(tmp_path):
 
 
 def test_crawler_allowed_resolutions_parse_csv():
-    cfg = Settings(CRAWLER_ALLOWED_RESOLUTIONS="1080p, 2160p, 4k")
+    cfg = Settings(CRAWLER_ALLOWED_RESOLUTIONS="1080p, 2160p, 4k, uhd")
 
-    assert cfg.crawler.allowed_resolutions == ("1080p", "2160p", "4k")
+    assert cfg.crawler.allowed_resolutions == ("1080p", "2160p", "4k", "uhd")
 
 
-def test_crawler_allowed_resolutions_empty_disables_filtering():
-    """空值 = 不过滤分辨率：详情页 1080p/720p 也要收（采集中心约定）。"""
-    cfg = Settings(CRAWLER_ALLOWED_RESOLUTIONS="")
-
-    assert cfg.crawler.allowed_resolutions == ()
-    assert Settings().crawler.allowed_resolutions == ()
+def test_crawler_allowed_resolutions_defaults_to_4k_even_when_empty():
+    """默认只收 4K；空值（旧部署）也回落到 4K，不能退回全收。"""
+    assert Settings(CRAWLER_ALLOWED_RESOLUTIONS="").crawler.allowed_resolutions == (
+        "2160p",
+        "4k",
+        "uhd",
+    )
+    assert Settings().crawler.allowed_resolutions == ("2160p", "4k", "uhd")
 
 
 def test_default_crawler_per_host_concurrency_is_tuned_for_detail_pages():
@@ -332,7 +334,7 @@ def test_config_source_report_points_at_file_without_leaking_values(tmp_path):
 
 if __name__ == "__main__":
     test_crawler_allowed_resolutions_parse_csv()
-    test_crawler_allowed_resolutions_empty_disables_filtering()
+    test_crawler_allowed_resolutions_defaults_to_4k_even_when_empty()
     test_default_crawler_per_host_concurrency_is_tuned_for_detail_pages()
     test_default_crawler_detail_link_limit_keeps_large_result_sets()
     print("=== config tests passed! ===")

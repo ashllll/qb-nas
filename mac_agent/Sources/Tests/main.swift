@@ -168,6 +168,133 @@ func item2DigestEntryId(_ store: QueueStore) -> String {
     store.nextReady(now: 1_000_000_000)?.id ?? "missing"
 }
 
+// 网络与剪贴板是外部 seam；使用真实 APIClient / AgentCore / QueueStore。
+final class TestPasteboard: PasteboardSource {
+    var changeCount = 1
+    var text: String?
+    func string() -> String? { text }
+    func copy(_ value: String) { text = value; changeCount += 1 }
+}
+
+final class TestNAS: URLProtocol {
+    static let lock = NSLock()
+    static var responses: [String: (Int, [String: Any])] = [:]
+    static func respond(_ path: String, _ body: [String: Any], code: Int = 200) {
+        lock.lock(); defer { lock.unlock() }
+        responses[path] = (code, body)
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.lock.lock()
+        let result = Self.responses[request.url!.path] ?? (404, [:])
+        Self.lock.unlock()
+        let data = try! JSONSerialization.data(withJSONObject: result.1)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: result.0,
+                                                            httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@discardableResult
+func until(_ predicate: () -> Bool, timeout: Double = 3) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !predicate(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    return predicate()
+}
+
+final class TestAgent {
+    let pasteboard = TestPasteboard()
+    let store: QueueStore
+    let settings: Settings
+    let core: AgentCore
+    var notices: [AgentNotice] = []
+    init(dir: URL = tempDir("notices"), key: String = "fake-key") {
+        let defaults = UserDefaults(suiteName: "qbnas-notice-test-\(UUID().uuidString)")!
+        settings = Settings(defaults: defaults, environment: ["QBNAS_AGENT_HOME": dir.path,
+                             "QBNAS_BASE_URL": "http://nas.test", "QBNAS_API_KEY": key])
+        store = QueueStore(dir: dir)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TestNAS.self]
+        let client = APIClient(baseURLProvider: { URL(string: "http://nas.test") },
+                               apiKeyProvider: { key }, session: URLSession(configuration: config))
+        core = AgentCore(settings: settings, store: store, client: client, log: AgentLog(dir: nil))
+        core.onNotice = { [weak self] in self?.notices.append($0) }
+        core.attach(pasteboard: pasteboard)
+        core.start()
+        core.tick()
+        _ = until { self.core.snapshot().online }
+    }
+    func copy(_ text: String) { pasteboard.copy(text); core.tick() }
+    func stop() { core.stop() }
+}
+
+print("== 真实提交才报成功")
+TestNAS.respond("/api/v1/health", ["ok": true])
+TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "accepted", "item_id": hex, "download_status": "queued"])
+let confirmedAgent = TestAgent()
+confirmedAgent.copy(magnet)
+check(until { confirmedAgent.notices.contains { $0.title == "已添加到下载中心" } }, "确认提交后才通知添加成功")
+check(confirmedAgent.notices.allSatisfy { !$0.body.contains(hex) && !$0.body.contains("Movie") }, "系统通知隐藏磁力和文件名")
+confirmedAgent.stop()
+
+print("== 网页重启续查与部分失败")
+let jobID = "test-job"
+TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "accepted", "job_id": jobID])
+TestNAS.respond("/api/v1/jobs/\(jobID)", ["job_id": jobID, "status": "running"])
+let trackingDir = tempDir("restart-job")
+let webAgent = TestAgent(dir: trackingDir)
+webAgent.copy("https://example.com/private?token=secret")
+check(until { webAgent.core.snapshot().lastSentAt != nil }, "网页接收并保存后续跟踪")
+check(!webAgent.notices.contains { $0.title == "已添加到下载中心" }, "网页接收不冒充提交")
+webAgent.stop()
+TestNAS.respond("/api/v1/jobs/\(jobID)", ["job_id": jobID, "status": "done", "found": 2,
+                "submitted": 1, "submission_unknown": false, "errors": [["msg": "secret URL"]]])
+let resumedAgent = TestAgent(dir: trackingDir)
+check(until { resumedAgent.notices.contains { $0.title == "网页部分处理失败" } }, "重启继续查询并报告部分失败")
+check(resumedAgent.notices.contains { $0.body.contains("已确认 1 项提交过下载中心") }, "只报告已确认的提交数量")
+check(resumedAgent.notices.allSatisfy { !$0.body.contains("secret") && !$0.body.contains("example.com") }, "网页结果不泄露地址或原始错误")
+resumedAgent.stop()
+let settledAgent = TestAgent(dir: trackingDir)
+check(settledAgent.notices.isEmpty, "已结束网页不在重启后重发通知")
+settledAgent.stop()
+
+print("== 保守确认、故障与通知降噪")
+for status in ["accepted", "duplicate"] {
+    TestNAS.respond("/api/v1/ingest", ["ok": true, "status": status, "item_id": hex])
+    let agent = TestAgent()
+    agent.copy(magnet)
+    check(until { agent.notices.contains { $0.title.contains("提交未确认") } }, "\(status) 本身不是下载成功")
+    agent.stop()
+}
+TestNAS.respond("/api/v1/ingest", ["detail": "https://private.test/token=secret"], code: 503)
+let retryAgent = TestAgent()
+retryAgent.copy(magnet)
+check(until { retryAgent.notices.contains { $0.body.contains("自动重试") } }, "临时失败保留队列并告知自动重试")
+check(retryAgent.core.snapshot().queueCount == 1, "HTTP503 不出队")
+check(!(retryAgent.core.snapshot().lastError ?? "").contains("secret"), "原始错误不进入状态文案")
+let beforeRetry = retryAgent.notices.count
+retryAgent.core.retryNow()
+_ = until({ retryAgent.store.entries.first?.attempts == 2 })
+check(retryAgent.notices.count == beforeRetry, "同一故障重复重试不刷通知")
+TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "duplicate", "item_id": hex, "download_status": "queued"])
+retryAgent.core.retryNow()
+check(until({ retryAgent.notices.contains { $0.title.contains("恢复") || $0.body.contains("恢复") } }, timeout: 8), "有积压才通知恢复并补发")
+check(retryAgent.core.snapshot().queueCount == 0, "恢复后真正补发成功")
+retryAgent.stop()
+let unconfiguredAgent = TestAgent(key: " ")
+unconfiguredAgent.copy(magnet)
+check(until { unconfiguredAgent.notices.contains { $0.destination == "settings" } }, "未配 Key 时提示设置而非假成功")
+unconfiguredAgent.stop()
+let duplicateAgent = TestAgent()
+duplicateAgent.copy(magnet)
+_ = until { duplicateAgent.core.snapshot().lastSentAt != nil }
+duplicateAgent.copy(magnet)
+check(until({ duplicateAgent.notices.contains { $0.title.contains("本地重复") || $0.body.contains("本地重复") } }, timeout: 8), "本地去重也解释没有再次上报")
+duplicateAgent.stop()
+
 print("")
 print(failures == 0 ? "通过 \(checks) 项" : "失败 \(failures)/\(checks) 项")
 exit(failures == 0 ? 0 : 1)

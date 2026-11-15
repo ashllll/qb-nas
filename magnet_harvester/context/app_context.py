@@ -81,6 +81,21 @@ class IngestServiceLike(Protocol):
     """
 
     async def handle_event(self, req, *, source: str = "mac") -> dict: ...
+    async def ingest_torrent_bytes(
+        self,
+        data: bytes,
+        *,
+        source: str = "ui",
+        batch_id: str | None = None,
+        source_url: str = "",
+    ) -> dict: ...
+    async def ingest_torrent_url(
+        self,
+        url: str,
+        *,
+        source: str = "ui",
+        batch_id: str | None = None,
+    ) -> dict: ...
     async def ingest_url(
         self,
         url: str,

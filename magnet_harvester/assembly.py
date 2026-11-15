@@ -231,6 +231,7 @@ def _build_services(
             discovery=discovery,
             classification=classification,
             task_manager=bg_manager,
+            pipeline=pipeline,
             job_depth=settings.CRAWLER_MAX_DEPTH,
             job_concurrency=settings.INGEST_JOB_CONCURRENCY,
             max_attempts=settings.INGEST_JOB_MAX_ATTEMPTS,

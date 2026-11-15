@@ -119,6 +119,7 @@ class IngestKind(str, Enum):
 
     magnet = "magnet"
     url = "url"
+    torrent_url = "torrent_url"
 
 
 class IngestRequest(BaseModel):

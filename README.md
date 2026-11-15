@@ -216,7 +216,7 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 | `TRUSTED_HOSTS`                                                          | 额外允许的 Host（域名/反代场景，防 DNS rebinding）          | 空                  |
 | `SITE_COOKIES`                                                           | 需要登录站点的 Cookie 注入，JSON `{"domain": "cookie"}`     | `{}`                |
 | `CRAWLER_TIMEOUT` / `CRAWLER_MAX_DEPTH` / `CRAWLER_PER_HOST_CONCURRENCY` | 抓取超时 / 最大深度 / 同一站点并发                          | `30` / `2` / `4`    |
-| `CRAWLER_ALLOWED_RESOLUTIONS`                                            | 只保留这些清晰度（逗号分隔）                                | `2160p,4k`          |
+| `CRAWLER_ALLOWED_RESOLUTIONS`                                            | 只保留标题含这些标识的条目（默认 4K-only）                  | `2160p,4k,uhd`      |
 | `CRAWLER_ALLOW_FAKE_IP`                                                  | 允许 mihomo/Clash fake-IP 作为抓取目标（SSRF 豁免）         | `false`             |
 | `STORE_BACKEND` / `STORE_DB_PATH`                                        | `memory` 或 `sqlite` 及数据库路径                           | `memory` / —        |
 | `MIN_DISK_SPACE_GB`                                                      | 磁盘告警阈值                                                | `10.0`              |

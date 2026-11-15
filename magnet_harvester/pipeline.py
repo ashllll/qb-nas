@@ -86,6 +86,7 @@ class HarvestPipeline:
         self._discovery = discovery or DiscoveryTransitions(store=store, bus=bus)
         self._classification = classification or ClassificationTransitions(store=store, bus=bus)
         self._downloads = downloads or DownloadTransitions(store=store, bus=bus)
+        self._submitting_hashes: set[str] = set()
 
     def _spawn(self, coro, *, name: str | None = None) -> asyncio.Task:
         task = BGTaskManager.spawn(coro, task_manager=self._task_manager, name=name)
@@ -351,7 +352,8 @@ class HarvestPipeline:
     async def _download_items(self, hashes: List[str], concurrency: int = 3):
         if not hashes:
             return
-        # 预检一次批量读取；submitting() 还会再做原子状态校验，这里的条目只用于取磁力与分类。
+        hashes = list(dict.fromkeys(hashes))
+        # 快照只提供名称和磁力；分类及提交状态必须在每次实际提交前重新确认。
         prepared = await self._store.get_many(hashes)
         semaphore = asyncio.Semaphore(concurrency)
         try:
@@ -370,46 +372,71 @@ class HarvestPipeline:
             )
             for i, result in enumerate(results):
                 if isinstance(result, asyncio.CancelledError):
-                    log.warning("下载取消 %s，回退状态", hashes[i])
-                    await self._downloads.failed(hashes[i], "下载被取消")
+                    log.warning("下载取消 %s", hashes[i])
                 elif isinstance(result, Exception):
                     log.error("下载失败 %s: %s", hashes[i], result)
-                    await self._downloads.failed(hashes[i], str(result))
         except asyncio.TimeoutError:
+            # 单项任务只回退自己认领的状态，不碰被跳过或正在其他请求中提交的记录。
             log.warning("批量下载超时 (%d 条目)", len(hashes))
-            current = await self._store.get_many(hashes)
-            for h in hashes:
-                item = current.get(h)
-                if item and item.status in {TaskStatus.pending, TaskStatus.adding}:
-                    await self._downloads.failed(h, "下载超时")
 
     async def _download_single_item(
         self, hash_key: str, item: MagnetItem | None, semaphore: asyncio.Semaphore
     ) -> None:
-        if item is None:
+        if item is None or hash_key in self._submitting_hashes:
             return
-        if not item.category:
-            log.warning("跳过下载 %s：分类结果缺少 category", hash_key)
-            await self._downloads.failed(hash_key, "分类结果缺少 category")
-            return
-        async with semaphore:
-            try:
-                if not await self._downloads.submitting(hash_key):
-                    # 预检后状态被并发改动（如已在队列/下载中），静默跳过但留痕
-                    log.debug("跳过下载 %s：条目状态不允许提交（可能已在队列）", hash_key)
-                    return
-                ok = await self._qbit.add_magnet(item.magnet, item.category, item.save_path or "")
-                if ok:
-                    await self._downloads.submitted(hash_key)
-                else:
-                    await self._downloads.failed(
-                        hash_key, self._qbit.last_error or "下载器返回失败"
-                    )
-            except Exception as e:
+        # 跨越 classified → pending → submitting 的事件 await，防止并发重试重复认领。
+        self._submitting_hashes.add(hash_key)
+        try:
+            async with semaphore:
                 try:
-                    await self._downloads.failed(hash_key, str(e))
-                except Exception as inner_e:
-                    log.error("download failure lifecycle 失败 %s: %s", hash_key, inner_e)
+                    if not await self._classification.started(hash_key):
+                        return
+                    result: dict | None = None
+
+                    def on_result(index: int, value: dict) -> None:
+                        nonlocal result
+                        if index == 0 and result is None:
+                            result = value
+
+                    await self._classifier.classify_stream_batch(
+                        [{"index": 0, "name": item.name}], on_result=on_result
+                    )
+                    category = result.get("category") if result is not None else None
+                    if not isinstance(category, str) or not category.strip():
+                        raise ValueError("提交前分类结果缺少 category")
+                    classified = await self._classification.classified(hash_key, result)
+                    if classified is None:
+                        raise ValueError("提交前分类结果未能保存")
+                except (Exception, asyncio.CancelledError) as exc:
+                    await self._classification.failed(hash_key, f"提交前分类失败：{exc}")
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    return
+
+                try:
+                    if not await self._downloads.submitting(hash_key):
+                        return
+                    ok = await self._qbit.add_magnet(
+                        classified.magnet, classified.category, classified.save_path or ""
+                    )
+                    if ok:
+                        await self._downloads.submitted(hash_key)
+                    else:
+                        await self._downloads.failed(
+                            hash_key,
+                            self._qbit.last_error or "下载器返回失败",
+                            expected_statuses={TaskStatus.adding},
+                        )
+                except (Exception, asyncio.CancelledError) as exc:
+                    await self._downloads.failed(
+                        hash_key,
+                        str(exc) or "下载被取消",
+                        expected_statuses={TaskStatus.adding},
+                    )
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+        finally:
+            self._submitting_hashes.discard(hash_key)
 
     async def reclassify(self, hashes: List[str]):
         hashes = list(dict.fromkeys(hashes))

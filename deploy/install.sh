@@ -345,9 +345,9 @@ ENV_HEAD
   printf 'API_KEY=%s\n' "$API_KEY"
   printf '\n# 存储：容器内 /data ← %s（/vol3，持久）\n' "$DATA"
   keep_or STORE_BACKEND 'STORE_BACKEND=sqlite'
-  printf '\n# 取页：公开页 HTTP 优先；1080p/720p 也收\n'
+  printf '\n# 取页：公开页 HTTP 优先；只收 4K（2160p/4K/UHD）；旧空值由代码回落到 4K\n'
   keep_or CRAWLER_HTTP_FIRST 'CRAWLER_HTTP_FIRST=true'
-  keep_or CRAWLER_ALLOWED_RESOLUTIONS 'CRAWLER_ALLOWED_RESOLUTIONS='
+  keep_or CRAWLER_ALLOWED_RESOLUTIONS 'CRAWLER_ALLOWED_RESOLUTIONS=2160p,4k,uhd'
   printf 'CRAWLER_ALLOW_FAKE_IP=%s\n' "$ALLOW_FAKE_IP"
   keep_or CRAWLER_MAX_DEPTH 'CRAWLER_MAX_DEPTH=2'
   keep_or CRAWLER_TIMEOUT 'CRAWLER_TIMEOUT=30'
@@ -364,6 +364,11 @@ ENV_HEAD
   EXTRA_KEYS=""
   while IFS= read -r key; do
     [ -n "$key" ] || continue
+    # 旧版键（2026-11 清理）：QBIT_* 与 CRAWLER_CONCURRENCY 已从 Settings 移除；
+    # 写回会触发 extra=forbid 启动失败。
+    case "$key" in
+      QBIT_*|CRAWLER_CONCURRENCY) continue ;;
+    esac
     case " API_KEY STORE_BACKEND CRAWLER_HTTP_FIRST CRAWLER_ALLOWED_RESOLUTIONS CRAWLER_ALLOW_FAKE_IP CRAWLER_MAX_DEPTH CRAWLER_TIMEOUT CRAWLER_PER_HOST_CONCURRENCY LOG_FILE LOG_LEVEL ARIA2_RPC_URL ARIA2_SAVE_PATH ARIA2_SECRET SERVICE_HOST SERVICE_PORT STORE_DB_PATH ENV_FILE " in
       *" $key "*) continue ;;
     esac

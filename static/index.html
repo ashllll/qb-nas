@@ -175,6 +175,34 @@
             </div>
           </section>
           <section class="section">
+            <h2 class="section-heading">种子导入</h2>
+            <div class="form-stack">
+              <label for="torrentFile">选择 .torrent 文件（最多 4 MiB）</label>
+              <input
+                id="torrentFile"
+                type="file"
+                accept=".torrent,application/x-bittorrent"
+              />
+              <label for="torrentUrl">或输入种子直链</label>
+              <input
+                id="torrentUrl"
+                type="url"
+                placeholder="https://example.com/file.torrent"
+              />
+              <p>
+                解析种子后自动分类并提交下载中心，不下载种子文件本身。文件与链接二选一。
+              </p>
+              <button
+                class="button primary full"
+                id="torrentBtn"
+                type="button"
+                onclick="importTorrent()"
+              >
+                <i data-lucide="download"></i><span>导入并下载</span>
+              </button>
+            </div>
+          </section>
+          <section class="section">
             <h2 class="section-heading">任务概览</h2>
             <div class="stats-grid">
               <button
@@ -311,10 +339,20 @@
             <i data-lucide="trash-2"></i><span>清空</span>
           </button>
         </div>
-        <div class="status-filter-chip" id="statusFilterChip" hidden
-             role="button" tabindex="0"
-             onclick="setStatusFilter('all')"
-             onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setStatusFilter('all'); }"></div>
+        <div
+          class="status-filter-chip"
+          id="statusFilterChip"
+          hidden
+          role="button"
+          tabindex="0"
+          onclick="setStatusFilter('all')"
+          onkeydown="
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              setStatusFilter('all');
+            }
+          "
+        ></div>
         <nav class="filter-tabs" aria-label="资源分类">
           <button
             class="filter-tab active"
@@ -510,7 +548,8 @@
           <section class="section">
             <div class="field-stack">
               <div>
-                <label class="field-label" for="cfgHost">Aria2 桥接 RPC 地址</label
+                <label class="field-label" for="cfgHost"
+                  >Aria2 桥接 RPC 地址</label
                 ><input
                   class="input"
                   id="cfgHost"
@@ -519,7 +558,8 @@
                 />
               </div>
               <div>
-                <label class="field-label" for="cfgPath">NAS 下载目录（可选）</label
+                <label class="field-label" for="cfgPath"
+                  >NAS 下载目录（可选）</label
                 ><input
                   class="input"
                   id="cfgPath"
@@ -547,7 +587,9 @@
               </button>
             </div>
             <div class="connection-result" id="cfgResult">
-              <span id="cfgResultText">尚未测试连接（密钥仅保存在服务端，不会回显）</span>
+              <span id="cfgResultText"
+                >尚未测试连接（密钥仅保存在服务端，不会回显）</span
+              >
               <span class="connection-hint" id="cfgHint" hidden></span>
             </div>
           </section>
@@ -556,8 +598,8 @@
             <p class="auth-state" id="authState">正在确认访问状态…</p>
             <p class="security-note connection-hint" id="authHint" hidden></p>
             <p class="security-note">
-              浏览器不保存任何密钥；API Key 只保存在 NAS 的 config/.env，供 Mac 代理等
-              程序调用，页面上不需要填写。清空这类危险操作仍需二次确认。
+              浏览器不保存任何密钥；API Key 只保存在 NAS 的 config/.env，供 Mac
+              代理等 程序调用，页面上不需要填写。清空这类危险操作仍需二次确认。
             </p>
           </section>
           <section class="section">
@@ -626,8 +668,12 @@
           只删这里的记录：下载中心里已有的任务不会被删除，也不会被暂停。
         </p>
         <label class="dialog-check">
-          <input class="checkbox" type="checkbox" id="clearConfirmCheck"
-                 onchange="syncClearConfirm()" />
+          <input
+            class="checkbox"
+            type="checkbox"
+            id="clearConfirmCheck"
+            onchange="syncClearConfirm()"
+          />
           <span>我明白这会清空上面列出的全部记录，且不可撤销</span>
         </label>
         <p class="dialog-error" id="clearError" hidden></p>
@@ -636,8 +682,13 @@
         <button class="button" type="button" onclick="closeClearDialog()">
           取消
         </button>
-        <button class="button danger" type="button" id="clearConfirmBtn"
-                onclick="clearAll()" disabled>
+        <button
+          class="button danger"
+          type="button"
+          id="clearConfirmBtn"
+          onclick="clearAll()"
+          disabled
+        >
           清空全部
         </button>
       </div>

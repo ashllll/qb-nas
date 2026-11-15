@@ -87,9 +87,9 @@ def parse_magnet(raw_raw: str) -> Optional[dict]:
         return None
 
     # 只从查询参数里取 dn/xl：之前在整串里 search，文件名的 "xl=" 子串也会被当成大小。
-    dn_raw = _query_param(decoded, "dn")
+    dn_raw = _query_param(raw, "dn")
     name = dn_raw if dn_raw else f"Unknown_{btih[:8]}"
-    size = _query_param(decoded, "xl") or _query_param(decoded, "size") or None
+    size = _query_param(raw, "xl") or _query_param(raw, "size") or None
 
     return {
         "hash": btih,

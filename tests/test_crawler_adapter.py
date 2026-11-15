@@ -83,9 +83,13 @@ def test_crawler_falls_back_to_settings_when_no_config_given():
 
     assert crawler._config.timeout == reference.timeout
     assert crawler._config.max_depth == reference.max_depth
-    assert crawler._config.allowed_resolutions == ()
+    assert crawler._config.allowed_resolutions == ("2160p", "4k", "uhd")
 
 
-def test_default_config_collects_every_resolution():
-    """默认不做分辨率过滤：1080p/720p 也是有效资源（产品要求「多条全收」）。"""
-    assert CrawlerConfig().allowed_resolutions == ()
+def test_explicit_empty_resolutions_disables_filtering():
+    assert CrawlerConfig(allowed_resolutions=()).allowed_resolutions == ()
+
+
+def test_default_config_keeps_only_4k():
+    """默认只收 4K（2160p/4K/UHD）；空元组可在代码里显式关闭。"""
+    assert CrawlerConfig().allowed_resolutions == ("2160p", "4k", "uhd")

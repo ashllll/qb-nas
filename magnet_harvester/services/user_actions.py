@@ -10,6 +10,7 @@ from magnet_harvester.pipeline import PipelineProtocol
 from magnet_harvester.store import ItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from magnet_harvester.utils.bg_tasks import BGTaskManager
+from magnet_harvester.utils.infohash import normalize_infohash
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ class UserActionExecutor:
 
         # 预检：与 DownloadTransitions.submitting 的前置条件一致（pending/error → adding），
         # 避免「已提交 N 个」与实际受理数不符、被跳过的条目毫无反馈
+        hashes = list(dict.fromkeys(normalize_infohash(h) or h for h in hashes))
         eligible: list[str] = []
         skipped = 0
         stored = await self._store.get_many(hashes)

@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var store: QueueStore!
     private var client: APIClient!
     private var core: AgentCore!
+    private var notifications: AgentNotifications!
     private var statusItem: NSStatusItem!
 
     private var settingsWindow: NSWindow?
@@ -28,6 +29,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         core.onCapture = { [weak self] item in self?.flashCapture(item) }
 
         handOffToInstalledCopyIfNeeded()
+        notifications = AgentNotifications()
+        notifications.onOpenDestination = { [weak self] destination in
+            switch destination {
+            case "settings": self?.showSettings()
+            case "center": self?.openCenter()
+            default: break
+            }
+        }
+        notifications.onError = { [weak self] message in self?.log.warn(message) }
+        core.onNotice = { [weak self] notice in self?.notifications.send(notice) }
+        notifications.refresh()
         repairLoginItemIfNeeded()
         setUpStatusItem()
         core.start()
@@ -96,6 +108,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        let notificationItem = NSMenuItem(title: notifications.statusText, action: nil, keyEquivalent: "")
+        let notificationMenu = NSMenu()
+        notificationMenu.autoenablesItems = false
+        notificationItem.submenu = notificationMenu
+        menu.addItem(notificationItem)
+        populateNotificationMenu(notificationMenu)
+        notifications.refresh { [weak self, weak notificationItem, weak notificationMenu] in
+            guard let self, let notificationMenu else { return }
+            notificationItem?.title = self.notifications.statusText
+            self.populateNotificationMenu(notificationMenu)
+        }
+        menu.addItem(.separator())
         let sections = MenuBuilder.build(snapshot: snapshot,
                                          launchAtLogin: LaunchAgent.isInstalled() && LaunchAgent.isLoaded(),
                                          installed: Installer.isInstalled)
@@ -108,6 +132,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
     }
+
+    private func populateNotificationMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let allow = NSMenuItem(title: "允许系统通知", action: #selector(allowNotifications), keyEquivalent: "")
+        allow.target = self
+        allow.isEnabled = notifications.canRequestAuthorization
+        menu.addItem(allow)
+        let test = NSMenuItem(title: "发送测试通知", action: #selector(sendTestNotification), keyEquivalent: "")
+        test.target = self
+        test.isEnabled = !notifications.testing
+        menu.addItem(test)
+        let settings = NSMenuItem(title: "打开通知系统设置…", action: #selector(openNotificationSettings), keyEquivalent: "")
+        settings.target = self
+        menu.addItem(settings)
+        if !notifications.lastResult.isEmpty {
+            menu.addItem(.separator())
+            let result = NSMenuItem(title: notifications.lastResult, action: nil, keyEquivalent: "")
+            result.isEnabled = false
+            menu.addItem(result)
+        }
+    }
+
+    @objc private func allowNotifications() { notifications.requestAuthorization() }
+
+    @objc private func sendTestNotification() {
+        showSettings()
+        notifications.sendTest()
+    }
+
+    @objc private func openNotificationSettings() { notifications.openSystemSettings() }
 
     private func menuItem(for row: MenuRow) -> NSMenuItem {
         let item = NSMenuItem(title: row.title,
@@ -145,7 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .retryNow:
             core.retryNow()
         case .openNAS:
-            if let url = settings.baseURL { NSWorkspace.shared.open(url) }
+            openCenter()
         case .openSettings:
             showSettings()
         case .toggleLoginItem:
@@ -183,7 +237,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 窗口
 
+    private func openCenter() {
+        guard let url = AgentNotifications.validatedCenterURL(settings.baseURL) else {
+            showSimpleAlert(title: "无法打开 NAS 页面", message: "请在代理设置中填写有效的 HTTP(S) 地址，不要在地址中包含用户名或密码。")
+            return
+        }
+        if !NSWorkspace.shared.open(url) {
+            showSimpleAlert(title: "无法打开 NAS 页面", message: "系统未能打开浏览器，请检查默认浏览器设置。")
+        }
+    }
+
     private func showSettings() {
+        notifications.refresh()
         if settingsWindow == nil {
             let model = SettingsModel(settings: settings,
                                       launchAtLogin: LaunchAgent.isInstalled() && LaunchAgent.isLoaded(),
@@ -202,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return false
                 }
             }
-            let hosting = NSHostingController(rootView: SettingsView(model: model))
+            let hosting = NSHostingController(rootView: SettingsView(model: model, notifications: notifications))
             let window = NSWindow(contentViewController: hosting)
             window.title = "QBNAS 剪贴板代理 · 设置"
             window.styleMask = [.titled, .closable]

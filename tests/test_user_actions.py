@@ -295,6 +295,39 @@ def test_download_all_unsubmittable_returns_skipped_without_spawning():
     assert pipeline.download_calls == []
 
 
+def test_download_normalizes_hash_aliases_and_deduplicates_before_precheck():
+    store = AsyncItemStore(InMemoryItemStore())
+    bus = MessageBus()
+    pipeline = RecordingDownloadPipeline()
+    task_manager = FakeTaskManager()
+    executor = UserActionExecutor(
+        store=store,
+        pipeline=pipeline,
+        task_manager=task_manager,
+        discovery=DiscoveryTransitions(store, bus),
+        classification=ClassificationTransitions(store, bus),
+    )
+    hash_key = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+
+    async def run():
+        await store.add(
+            MagnetItem(
+                hash=hash_key,
+                name="Synthetic nature documentary",
+                magnet=f"magnet:?xt=urn:btih:{hash_key}",
+                status=TaskStatus.error,
+            )
+        )
+        result = await executor.download([hash_key.lower(), hash_key, "MISSING"])
+        await task_manager.drain()
+        return result
+
+    result = asyncio.run(run())
+
+    assert result == {"status": "started", "count": 1, "skipped": 1}
+    assert pipeline.download_calls == [[hash_key]]
+
+
 if __name__ == "__main__":
     test_start_crawl_clamps_depth_to_pipeline_max()
     test_start_crawl_preserves_depth_within_pipeline_max()

@@ -1,6 +1,6 @@
 """采集中心入口 API（Mac → NAS）。
 
-- ``POST /api/v1/ingest``：Mac 上报一条磁力或网址，幂等（event_id），默认只入库不下载。
+- ``POST /api/v1/ingest``：Mac 上报磁力或网址，幂等（event_id），解析分类后自动提交下载。
 - ``GET  /api/v1/health``：菜单栏看在线（不需要 key，不含任何凭据信息）。
 - ``GET  /api/v1/status``：最近条目/任务/最后收到时间，给菜单栏和页面看「最近结果」。
 - ``GET  /api/v1/jobs``、``GET /api/v1/jobs/{id}``、``POST /api/v1/jobs/{id}/retry``：
@@ -12,13 +12,14 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from magnet_harvester.config import settings
 from magnet_harvester.context.app_context import AppContext, get_context
 from magnet_harvester.models import IngestRequest
 from magnet_harvester.services.probe import CachedProbe
 from magnet_harvester.utils.auth import require_api_key
+from magnet_harvester.utils.torrent import MAX_TORRENT_BYTES
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +77,36 @@ def _crawler_ready(ctx: AppContext) -> bool:
 
 def _store_backend_label() -> str:
     return settings.STORE_BACKEND
+
+
+@router.post("/api/v1/ingest/torrent", dependencies=[Depends(require_api_key)])
+async def ingest_torrent(
+    request: Request,
+    url: str | None = Query(default=None, max_length=8192),
+    auto_download: bool = False,
+    ctx: AppContext = Depends(get_context),
+) -> dict:
+    """上传原始 torrent 字节或指定种子 URL；显式选择后提交到下载中心。"""
+    service = _ingest_service(ctx)
+    actions = ctx.app_services.action_executor
+    if auto_download and actions is None:
+        raise HTTPException(status_code=503, detail="下载服务未就绪")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_TORRENT_BYTES:
+            raise HTTPException(status_code=413, detail="种子文件超过 4 MiB 限制")
+        data.extend(chunk)
+    if url is not None and data:
+        raise HTTPException(status_code=422, detail="种子文件和种子链接只能选择一种")
+    if url is not None:
+        result = await service.ingest_torrent_url(url, source="ui")
+    else:
+        result = await service.ingest_torrent_bytes(bytes(data), source="ui")
+    if not result.get("ok"):
+        raise HTTPException(status_code=422, detail=result.get("reason") or "种子不可用")
+    if auto_download and actions is not None:
+        result["download"] = await actions.download([result["item_id"]])
+    return result
 
 
 @router.post("/api/v1/ingest")

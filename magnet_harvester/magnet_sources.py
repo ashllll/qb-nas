@@ -7,20 +7,20 @@ from typing import List
 from magnet_harvester.magnet_parser import extract_from_text, normalize_infohash
 
 
+def is_resolution_allowed(name: str, allowed: tuple = ()) -> bool:
+    """标题是否带允许的清晰度标识；``allowed`` 为空表示不过滤。"""
+    allowed_lower = {a.lower() for a in allowed if a}
+    return not allowed_lower or any(a in (name or "").lower() for a in allowed_lower)
+
+
 def filter_resolution_items(items: List[dict], allowed: tuple = ()) -> List[dict]:
     """按配置的分辨率关键字过滤；``allowed`` 为空表示不过滤（多条全收）。
 
-    没有 dn 的磁力无法判断分辨率，保留它；否则一条正常的「只有 hash」的磁力
-    会因为名字叫 Unknown_xxx 被静默丢掉。
+    只保留标题含任一关键字的磁力；没有 dn 的磁力无法确认是 4K，过滤开启时丢弃。
     """
-    allowed_lower = {a.lower() for a in allowed if a}
-    if not allowed_lower:
+    if not allowed:
         return items
-    return [
-        it
-        for it in items
-        if not it.get("has_dn") or any(ar in it.get("name", "").lower() for ar in allowed_lower)
-    ]
+    return [it for it in items if is_resolution_allowed(it.get("name", ""), allowed)]
 
 
 def _normalise_items(items: List[dict], *, source_url: str, detail_url: str) -> List[dict]:

@@ -18,14 +18,16 @@ from magnet_harvester.bus import MessageBus
 from magnet_harvester.classifier.local_classifier import LocalClassifier
 from magnet_harvester.jobs import JobStore
 from magnet_harvester.models import IngestKind, IngestRequest
+from magnet_harvester.pipeline import HarvestPipeline
 from magnet_harvester.services.ingest import IngestService
 from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
+from tests.test_ingest_service import RecordingDownloader
 
 HEX_A = "1111111111111111111111111111111111111111"
 HEX_B = "2222222222222222222222222222222222222222"
-MAGNET_A = f"magnet:?xt=urn:btih:{HEX_A}&dn=A"
-MAGNET_B = f"magnet:?xt=urn:btih:{HEX_B}&dn=B"
+MAGNET_A = f"magnet:?xt=urn:btih:{HEX_A}&dn=A.2160p"
+MAGNET_B = f"magnet:?xt=urn:btih:{HEX_B}&dn=B.2160p"
 
 
 class SlowStore(AsyncItemStore):
@@ -47,11 +49,14 @@ def build(tmp_path, store=None):
     store = store or AsyncItemStore(InMemoryItemStore())
     bus = MessageBus()
     jobs = JobStore(tmp_path / "jobs.db")
+    classifier = LocalClassifier()
+    crawler = NoopCrawler()
     service = IngestService(
         store=store,
         jobs=jobs,
-        classifier=LocalClassifier(),
-        crawler=NoopCrawler(),
+        classifier=classifier,
+        crawler=crawler,
+        pipeline=HarvestPipeline(crawler, classifier, RecordingDownloader(), store, bus),
         bus=bus,
         discovery=DiscoveryTransitions(store=store, bus=bus),
         classification=ClassificationTransitions(store=store, bus=bus),

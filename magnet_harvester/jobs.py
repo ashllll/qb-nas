@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
+from magnet_harvester.utils.infohash import normalize_infohash
 from magnet_harvester.utils.timeutil import iso_utc, utc_now
 
 log = logging.getLogger(__name__)
@@ -110,6 +111,23 @@ class CrawlJob:
     started_at: str = ""
     finished_at: str = ""
     updated_at: str = ""
+    submitted_hashes: List[str] = field(default_factory=list)
+    # 历史任务没有回执；中断可能发生在下载成功与回执落盘之间。
+    submission_unknown: bool = True
+
+    @property
+    def submitted(self) -> int:
+        """曾观察到已提交状态的唯一条目数，不代表本次新增或文件下载完成。"""
+        return len(set(self.submitted_hashes))
+
+    @property
+    def submission_summary(self) -> str:
+        text = f"{self.summary}；已确认提交下载 {self.submitted} 条"
+        if self.submission_unknown:
+            text += "（历史或中断记录不完整，其余提交结果未知）"
+        if self.errors and self.status == JobStatus.done:
+            text += f"；有 {len(self.errors)} 条抓取错误，结果可能不完整"
+        return text
 
     @property
     def reason_label(self) -> str:
@@ -152,6 +170,9 @@ class CrawlJob:
             "message": self.message,
             "found": self.found,
             "added": self.added,
+            "submitted": self.submitted,
+            "submission_unknown": self.submission_unknown,
+            "submission_summary": self.submission_summary,
             "duplicates": self.duplicates,
             "pages": self.pages,
             "browser_used": self.browser_used,
@@ -218,6 +239,8 @@ _JOB_COLUMNS = (
     "started_at",
     "finished_at",
     "updated_at",
+    "submitted_hashes",
+    "submission_unknown",
 )
 
 
@@ -300,6 +323,11 @@ class JobStore:
                 )
                 """
             )
+            columns = {row[1] for row in db.execute("PRAGMA table_info(crawl_jobs)")}
+            if "submitted_hashes" not in columns:
+                db.execute("ALTER TABLE crawl_jobs ADD COLUMN submitted_hashes TEXT DEFAULT '[]'")
+            if "submission_unknown" not in columns:
+                db.execute("ALTER TABLE crawl_jobs ADD COLUMN submission_unknown INTEGER DEFAULT 1")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_crawl_jobs_created ON crawl_jobs(created_at DESC)"
             )
@@ -360,8 +388,8 @@ class JobStore:
             rows = db.execute(sql, params).fetchall()
         return [job for row in rows if (job := self._job_from_row(row)) is not None]
 
-    def find_active_by_url(self, url: str) -> Optional[CrawlJob]:
-        """同一个网址已有排队/进行中的任务时复用它，避免重复抓取。
+    def find_active_by_url(self, url: str, *, source: Optional[str] = None) -> Optional[CrawlJob]:
+        """复用同网址（可指定来源）的排队/进行中任务，避免重复抓取。
 
         比较归一化后的网址：/a 与 /a/、大小写主机名、默认端口都算同一个。
         """
@@ -373,7 +401,11 @@ class JobStore:
             ).fetchall()
         for row in rows:
             job = self._job_from_row(row)
-            if job is not None and _canonical_url(job.url) == target:
+            if (
+                job is not None
+                and (source is None or job.source == source)
+                and _canonical_url(job.url) == target
+            ):
                 return job
         return None
 
@@ -403,6 +435,10 @@ class JobStore:
                     )
                     resumed.append(job.job_id)
                     continue
+                # 强杀时可能还没记下最后一条回执；已确认的保留，缺失的绝不猜测。
+                db.execute(
+                    "UPDATE crawl_jobs SET submission_unknown=1 WHERE job_id=?", (job.job_id,)
+                )
                 if job.attempts >= max_attempts:
                     db.execute(
                         "UPDATE crawl_jobs SET status=?, reason=?, message=?, finished_at=?, "
@@ -571,6 +607,10 @@ class JobStore:
             coerced["errors"] = json.dumps(coerced["errors"], ensure_ascii=False)
         if "browser_used" in coerced:
             coerced["browser_used"] = 1 if coerced["browser_used"] else 0
+        if "submitted_hashes" in coerced:
+            coerced["submitted_hashes"] = json.dumps(coerced["submitted_hashes"])
+        if "submission_unknown" in coerced:
+            coerced["submission_unknown"] = int(coerced["submission_unknown"])
         return coerced
 
     @classmethod
@@ -597,6 +637,8 @@ class JobStore:
             "started_at": job.started_at,
             "finished_at": job.finished_at,
             "updated_at": job.updated_at,
+            "submitted_hashes": json.dumps(job.submitted_hashes),
+            "submission_unknown": int(job.submission_unknown),
         }
 
     @classmethod
@@ -607,7 +649,19 @@ class JobStore:
             errors = json.loads(row["errors"] or "[]")
         except (TypeError, ValueError):
             errors = []
+        submission_unknown = row["submission_unknown"] != 0
+        try:
+            hashes = json.loads(row["submitted_hashes"])
+            if not isinstance(hashes, list) or any(
+                not isinstance(value, str) or normalize_infohash(value) != value for value in hashes
+            ):
+                raise ValueError("无效的提交回执")
+        except (TypeError, ValueError):
+            hashes = []
+            submission_unknown = True
         return CrawlJob(
+            submitted_hashes=list(dict.fromkeys(hashes)),
+            submission_unknown=submission_unknown,
             job_id=row["job_id"],
             url=row["url"],
             batch_id=row["batch_id"] or "",
@@ -659,8 +713,10 @@ class AsyncJobStore:
     async def list(self, limit: int = 20, status: Optional[str] = None) -> List[CrawlJob]:
         return await self._invoke(self._backend.list, limit=limit, status=status)
 
-    async def find_active_by_url(self, url: str) -> Optional[CrawlJob]:
-        return await self._invoke(self._backend.find_active_by_url, url)
+    async def find_active_by_url(
+        self, url: str, *, source: Optional[str] = None
+    ) -> Optional[CrawlJob]:
+        return await self._invoke(self._backend.find_active_by_url, url, source=source)
 
     async def claim_resumable(self, max_attempts: int = 2) -> List[str]:
         return await self._invoke(self._backend.claim_resumable, max_attempts=max_attempts)

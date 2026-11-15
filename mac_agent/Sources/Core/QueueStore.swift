@@ -17,11 +17,22 @@ struct ResultRecord: Codable, Equatable {
     let detail: String        // 短摘要：哈希前缀、域名、条目数、原因
 }
 
+struct TrackedJob: Codable, Equatable {
+    let id: String
+    let server: String
+    var nextCheckAt: Double = 0
+    var attempts: Int = 0
+
+    var key: String { Classifier.sha256(server + "|" + id) }
+}
+
 private struct PersistedState: Codable {
     var version: Int = 1
     var entries: [QueueEntry] = []
     var history: [String: Double] = [:]   // 去重键 -> 最近一次收下的时间
     var results: [ResultRecord] = []
+    // Optional 保证旧队列原样读取，不因新字段缺失把待发条目丢掉。
+    var jobs: [TrackedJob]?
 }
 
 /// 队列只保存匹配到的 magnet / 网址，不保存剪贴板全文。
@@ -31,6 +42,8 @@ final class QueueStore {
     private(set) var entries: [QueueEntry] = []
     private var history: [String: Double] = [:]
     private(set) var results: [ResultRecord] = []
+    private(set) var jobs: [TrackedJob] = []
+    private(set) var persistenceFailed = false
 
     /// 同一个东西在这么短时间内重复复制，不再重复上报。
     var dedupeWindow: TimeInterval = 300
@@ -91,10 +104,40 @@ final class QueueStore {
         entries.filter { $0.nextAttemptAt <= now }.min(by: { $0.nextAttemptAt < $1.nextAttemptAt })
     }
 
-    func markSent(_ id: String, result: ResultRecord) {
+    @discardableResult
+    func markSent(_ id: String, result: ResultRecord, tracking job: TrackedJob? = nil) -> Bool {
+        let previous = (entries, results, jobs)
+        if let job, !jobs.contains(where: { $0.key == job.key }) { jobs.append(job) }
         entries.removeAll { $0.id == id }
         append(result)
+        guard save() else {
+            (entries, results, jobs) = previous
+            return false
+        }
+        return true
+    }
+
+    func nextJob(server: String, now: Double) -> TrackedJob? {
+        jobs.filter { $0.server == server && $0.nextCheckAt <= now }.min { $0.nextCheckAt < $1.nextCheckAt }
+    }
+
+    func deferJob(_ key: String, until: Double, failed: Bool) {
+        guard let index = jobs.firstIndex(where: { $0.key == key }) else { return }
+        jobs[index].nextCheckAt = until
+        jobs[index].attempts = failed ? jobs[index].attempts + 1 : 0
         save()
+    }
+
+    @discardableResult
+    func finishJob(_ key: String, result: ResultRecord) -> Bool {
+        let previous = (jobs, results)
+        jobs.removeAll { $0.key == key }
+        append(result)
+        guard save() else {
+            (jobs, results) = previous
+            return false
+        }
+        return true
     }
 
     func markFailed(_ id: String, error: String, now: Double, retryIn: TimeInterval) {
@@ -108,6 +151,7 @@ final class QueueStore {
     /// 让一整个队列立刻可以重试（用户点“现在重试”）。
     func kickAll(now: Double) {
         for idx in entries.indices { entries[idx].nextAttemptAt = now }
+        for idx in jobs.indices { jobs[idx].nextCheckAt = now }
         save()
     }
 
@@ -135,13 +179,22 @@ final class QueueStore {
         entries = state.entries
         history = state.history
         results = state.results
+        jobs = state.jobs ?? []
     }
 
-    func save() {
-        let state = PersistedState(version: 1, entries: entries, history: history, results: results)
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: fileURL, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    @discardableResult
+    func save() -> Bool {
+        let state = PersistedState(version: 1, entries: entries, history: history, results: results, jobs: jobs)
+        do {
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: fileURL, options: [.atomic])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            persistenceFailed = false
+            return true
+        } catch {
+            persistenceFailed = true
+            return false
+        }
     }
 
     // 仅测试用：确认历史里有什么。

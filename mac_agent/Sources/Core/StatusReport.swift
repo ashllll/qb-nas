@@ -5,7 +5,7 @@ enum StatusReport {
     nonisolated(unsafe) private static var lastSignature: String = ""
 
     static func write(snapshot: AgentSnapshot, settings: Settings) {
-        let signature = "\(snapshot.online)|\(snapshot.paused)|\(snapshot.queueCount)|\(snapshot.keyConfigured)|\(snapshot.keyRejected)|\(snapshot.lastError ?? "")|\(snapshot.results.count)|\(snapshot.lastSentAt ?? 0)|\(snapshot.baseURL)"
+        let signature = "\(snapshot.online)|\(snapshot.paused)|\(snapshot.queueCount)|\(snapshot.trackedJobCount)|\(snapshot.keyConfigured)|\(snapshot.keyRejected)|\(snapshot.lastError ?? "")|\(snapshot.results.count)|\(snapshot.lastSentAt ?? 0)|\(snapshot.baseURL)"
         if signature == lastSignature { return }
         lastSignature = signature
         let dir = settings.supportDir
@@ -23,6 +23,7 @@ enum StatusReport {
             "key_rejected": snapshot.keyRejected,
             "key_source": settings.keySourceDescription,
             "queue_count": snapshot.queueCount,
+            "tracked_job_count": snapshot.trackedJobCount,
             "base_url": snapshot.baseURL,
             "last_health_at": snapshot.lastHealthAt ?? 0,
             "last_sent_at": snapshot.lastSentAt ?? 0,

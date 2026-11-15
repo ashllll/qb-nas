@@ -121,7 +121,7 @@ class DiscoveryTransitions(_TransitionBase):
 class ClassificationTransitions(_TransitionBase):
     """分类域：分类生命周期相关的状态转换。"""
 
-    async def started(self, hash_key: str):
+    async def started(self, hash_key: str) -> bool:
         """进入分类中。
 
         只允许从 pending/error 进入：分类与「用户点下载」「qB 状态同步」是并发的，
@@ -134,10 +134,11 @@ class ClassificationTransitions(_TransitionBase):
             error_msg=None,
         )
         if item is None:
-            return
+            return False
         await self._emit_item_changed(item)
+        return True
 
-    async def classified(self, hash_key: str, result: dict):
+    async def classified(self, hash_key: str, result: dict) -> MagnetItem | None:
         category = result.get("category", "其他")
         item = await self._store.update_if_status(
             hash_key,
@@ -167,6 +168,7 @@ class ClassificationTransitions(_TransitionBase):
             )
         )
         await self._emit_item_changed(item)
+        return item
 
     async def failed(self, hash_key: str, error_msg: str):
         """分类失败时回退状态到 pending，以便后续重试。"""
@@ -267,11 +269,10 @@ class DownloadTransitions(_TransitionBase):
             item = await self._store.get(hash_key)
             if item is None:
                 return False
-            # 前置状态检查：只允许从 pending 或 error 状态转换到 adding
-            if item.status not in {TaskStatus.pending, TaskStatus.error}:
-                return False
-            updated = await self._store.update(
+            # 分类与同步也会改状态，读取后的迁移仍必须原子校验。
+            updated = await self._store.update_if_status(
                 hash_key,
+                {TaskStatus.pending, TaskStatus.error},
                 status=TaskStatus.adding,
                 progress=0.0,
                 torrent_state="submitting",
@@ -298,11 +299,17 @@ class DownloadTransitions(_TransitionBase):
         await self._emit_item_changed(item)
         await self._emit_download_result(item, previous_status=TaskStatus.adding)
 
-    async def failed(self, hash_key: str, error_msg: str):
-        # 原子条件写入：只允许从非终态转换到 error，已成功的种子不能被错误标记
+    async def failed(
+        self,
+        hash_key: str,
+        error_msg: str,
+        *,
+        expected_statuses: set[TaskStatus] | frozenset[TaskStatus] = _FAILABLE_STATUSES,
+    ):
+        # 提交失败可收窄到 adding，避免覆盖同步器已推进的活跃状态。
         item = await self._store.update_if_status(
             hash_key,
-            _FAILABLE_STATUSES,
+            expected_statuses,
             status=TaskStatus.error,
             error_msg=error_msg,
         )

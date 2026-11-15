@@ -60,7 +60,10 @@ struct Settings {
 
     /// 来源优先级：显式环境变量（测试/应急）> 钥匙串。
     var apiKey: String? {
-        if let override = environment["QBNAS_API_KEY"], !override.isEmpty { return override }
+        if let override = environment["QBNAS_API_KEY"], !override.isEmpty {
+            let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
         return Keychain.read()
     }
 

@@ -112,13 +112,24 @@ final class SettingsModel: ObservableObject {
 
     func openNASPage() {
         var urlString = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !urlString.lowercased().hasPrefix("http") { urlString = "http://" + urlString }
-        if let url = URL(string: urlString) { NSWorkspace.shared.open(url) }
+        if !urlString.lowercased().hasPrefix("http://") && !urlString.lowercased().hasPrefix("https://") {
+            urlString = "http://" + urlString
+        }
+        guard let url = AgentNotifications.validatedCenterURL(URL(string: urlString)) else {
+            message = "请输入有效的 HTTP(S) 地址，不要在地址中包含用户名或密码。"
+            messageIsError = true
+            return
+        }
+        if !NSWorkspace.shared.open(url) {
+            message = "系统未能打开浏览器，请检查默认浏览器设置。"
+            messageIsError = true
+        }
     }
 }
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+    var notifications: AgentNotifications? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -172,6 +183,11 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let notifications {
+                Divider()
+                NotificationSettingsView(notifications: notifications)
+            }
+
             Spacer(minLength: 0)
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "lock.shield")
@@ -189,6 +205,32 @@ struct SettingsView: View {
                 .truncationMode(.middle)
         }
         .padding(20)
-        .frame(width: 460, height: 430)
+        .frame(width: 460, height: notifications == nil ? 430 : 600)
+    }
+}
+
+private struct NotificationSettingsView: View {
+    @ObservedObject var notifications: AgentNotifications
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(notifications.statusText)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("允许系统通知") { notifications.requestAuthorization() }
+                    .disabled(!notifications.canRequestAuthorization)
+                Button(notifications.testing ? "正在提交…" : "发送测试通知") { notifications.sendTest() }
+                    .disabled(notifications.testing)
+                Button("通知系统设置…") { notifications.openSystemSettings() }
+            }
+            Text(notifications.lastResult.isEmpty
+                 ? "默认无声；测试不读取剪贴板。系统仍可能因专注模式或通知样式而不显示横幅。"
+                 : notifications.lastResult)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { notifications.refresh() }
     }
 }

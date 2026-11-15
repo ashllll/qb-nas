@@ -19,14 +19,16 @@ from magnet_harvester.context.app_context import (
 )
 from magnet_harvester.jobs import CrawlJob, JobStatus, JobStore
 from magnet_harvester.models import TaskStatus
+from magnet_harvester.pipeline import HarvestPipeline
 from magnet_harvester.services.ingest import IngestService
 from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from tests.fixtures import asgi_client
+from tests.test_ingest_service import RecordingDownloader
 
 HEX = "0123456789ABCDEF0123456789ABCDEF01234567"
 HEX_B32 = base64.b32encode(bytes.fromhex(HEX)).decode()
-MAGNET = f"magnet:?xt=urn:btih:{HEX}&dn=Example.2024.1080p"
+MAGNET = f"magnet:?xt=urn:btih:{HEX}&dn=Example.2024.2160p"
 ROOT_URL = "https://example.com/torrents/search/4/sexart"
 API_KEY = "test-key"
 
@@ -44,7 +46,7 @@ class FakeCrawler:
             yield event
 
 
-class FakeQbit:
+class FakeQbit(RecordingDownloader):
     async def ping(self):
         return False
 
@@ -66,11 +68,16 @@ def make_app(tmp_path, *, crawler=None, api_key=API_KEY):
     store = AsyncItemStore(InMemoryItemStore())
     bus = MessageBus()
     jobs = JobStore(tmp_path / "center.db")
+    classifier = LocalClassifier()
+    crawler = crawler or FakeCrawler()
+    downloader = FakeQbit()
+    pipeline = HarvestPipeline(crawler, classifier, downloader, store, bus)
     ingest = IngestService(
         store=store,
         jobs=jobs,
-        classifier=LocalClassifier(),
-        crawler=crawler or FakeCrawler(),
+        classifier=classifier,
+        crawler=crawler,
+        pipeline=pipeline,
         bus=bus,
         discovery=DiscoveryTransitions(store=store, bus=bus),
         classification=ClassificationTransitions(store=store, bus=bus),
@@ -79,10 +86,10 @@ def make_app(tmp_path, *, crawler=None, api_key=API_KEY):
         core=CoreServices(
             store=store,
             bus=bus,
-            pipeline=None,
-            crawler=crawler or FakeCrawler(),
-            classifier=LocalClassifier(),
-            qbit=FakeQbit(),
+            pipeline=pipeline,
+            crawler=crawler,
+            classifier=classifier,
+            qbit=downloader,
         ),
         app_services=AppServices(ingest=ingest),
         runtime=RuntimeState(api_key=api_key),
@@ -121,7 +128,10 @@ def test_magnet_ingest_returns_item_id_and_is_idempotent(tmp_path):
         first = post_ingest(client, "magnet", MAGNET)
         replay = post_ingest(client, "magnet", MAGNET)
         same_hash = post_ingest(
-            client, "magnet", f"magnet:?xt=urn:btih:{HEX_B32}", event_id="evt-2"
+            client,
+            "magnet",
+            f"magnet:?xt=urn:btih:{HEX_B32}&dn=Example.2024.2160p",
+            event_id="evt-2",
         )
 
     assert first.status_code == 200
@@ -131,6 +141,21 @@ def test_magnet_ingest_returns_item_id_and_is_idempotent(tmp_path):
     assert replay.json()["status"] == "duplicate"
     assert same_hash.json()["status"] == "duplicate"
     assert same_hash.json()["item_id"] == HEX
+
+
+def test_failed_mac_download_returns_503_and_same_event_retries(tmp_path):
+    app, ctx = make_app(tmp_path)
+    ctx.core.qbit.success = False
+    with asgi_client(app) as client:
+        failed = post_ingest(client, "magnet", MAGNET)
+        assert failed.status_code == 503
+        ctx.core.qbit.success = True
+        retry = post_ingest(client, "magnet", MAGNET)
+        replay = post_ingest(client, "magnet", MAGNET)
+    assert retry.status_code == 200
+    assert retry.json()["ok"] is True
+    assert replay.json()["status"] == "duplicate"
+    assert len(ctx.core.qbit.calls) == 2
 
 
 def test_url_ingest_rejects_unsafe_target_with_reason(tmp_path):
@@ -155,7 +180,7 @@ def test_status_and_jobs_after_job_finishes(tmp_path):
                 "type": "found",
                 "item": {
                     "hash": HEX,
-                    "name": "Batch.2024.1080p",
+                    "name": "Batch.2024.2160p",
                     "magnet": MAGNET,
                     "detail_url": f"{ROOT_URL}/torrents/details/1",
                 },
@@ -181,7 +206,7 @@ def test_status_and_jobs_after_job_finishes(tmp_path):
     assert status["job_counts"]["done"] == 1
     assert status["recent_items"][0]["hash"] == HEX
     assert status["recent_items"][0]["detail_url"] == f"{ROOT_URL}/torrents/details/1"
-    assert status["recent_items"][0]["status"] == TaskStatus.pending.value
+    assert status["recent_items"][0]["status"] == TaskStatus.queued.value
     assert jobs["counts"]["done"] == 1
     assert single["job_id"] == started["job_id"]
 
@@ -191,12 +216,15 @@ def test_url_ingest_without_executor_reports_error_not_accepted(tmp_path):
 
     with asgi_client(app) as client:
         resp = post_ingest(client, "url", ROOT_URL)
+        replay = post_ingest(client, "url", ROOT_URL)
 
     body = resp.json()
     assert resp.status_code == 200
     assert body["ok"] is False
     assert body["status"] == "error"
     assert "后台执行器" in body["reason"]
+    assert replay.json()["ok"] is False
+    assert replay.json()["status"] == "error"
 
 
 def test_page_crawl_maps_executor_failure_to_503(tmp_path):

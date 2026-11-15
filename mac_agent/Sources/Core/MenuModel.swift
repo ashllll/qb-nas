@@ -60,6 +60,7 @@ enum MenuBuilder {
             rows.append(.info("\(address) · 待发 \(s.queueCount) 条"))
             rows.append(.info("连上以后自动补发，先复制不影响"))
         }
+        if s.trackedJobCount > 0 { rows.append(.info("跟踪网页任务 \(s.trackedJobCount) 个（重启后继续）")) }
         if s.keyRejected || !s.keyConfigured {
             rows.append(.item("设置 API Key…", .openSettings))
         }

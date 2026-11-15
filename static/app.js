@@ -41,7 +41,14 @@ let wsHello = null;
    （trusted / readonly / unknown）。所有徽章、圆点、按钮、保存并测试都读
    这一份：局域网内 trusted = 直接可用；严格模式 readonly = 只读 + 人话；
    接口/网络失败才是真正的红，缺钥匙不再是一种「故障」。 */
-let auth = { probe: "idle", mode: null, trusted: false, write: null, keyState: "unknown", reason: "" };
+let auth = {
+  probe: "idle",
+  mode: null,
+  trusted: false,
+  write: null,
+  keyState: "unknown",
+  reason: "",
+};
 let statusSnapshotOk = null; // null=还没读过；false=这次没读到（≠没有上报）
 let lastAuthCode = "";
 let itemsRequestSeq = 0;
@@ -338,7 +345,10 @@ function handleMsg(msg) {
       // 旧事件延迟到达时不得覆盖较新的状态（以 seenAt 版本表为准，数值比较）
       const latest = itemState.seenAt.get(msg.hash);
       const incoming = itemState.versionOf(msg);
-      const stale = Number.isFinite(latest) && Number.isFinite(incoming) && incoming < latest;
+      const stale =
+        Number.isFinite(latest) &&
+        Number.isFinite(incoming) &&
+        incoming < latest;
       if (existing && !stale) {
         existing.category = msg.category;
         existing.status = "pending";
@@ -370,7 +380,10 @@ function handleMsg(msg) {
       // 旧事件延迟到达时不得覆盖较新的状态（以 seenAt 版本表为准，数值比较）
       const latest = itemState.seenAt.get(msg.hash);
       const incoming = itemState.versionOf(msg);
-      const stale = Number.isFinite(latest) && Number.isFinite(incoming) && incoming < latest;
+      const stale =
+        Number.isFinite(latest) &&
+        Number.isFinite(incoming) &&
+        incoming < latest;
       if (item && !stale) {
         item.status = msg.status;
         if (msg.error_msg !== undefined) item.error_msg = msg.error_msg;
@@ -389,7 +402,9 @@ function handleMsg(msg) {
       resetPage();
       renderTable();
       addLog(
-        Number(msg.count) > 0 ? `资源库已清空（${msg.count} 条）` : "资源库已清空",
+        Number(msg.count) > 0
+          ? `资源库已清空（${msg.count} 条）`
+          : "资源库已清空",
         "warn"
       );
       break;
@@ -403,7 +418,11 @@ function handleMsg(msg) {
           ? msg.msg
           : msg.message || msg.error || "爬取失败";
       reportError(
-        { message: crawlErr, hint: msg.hint || "", code: msg.code || "crawl_error" },
+        {
+          message: crawlErr,
+          hint: msg.hint || "",
+          code: msg.code || "crawl_error",
+        },
         { context: "采集失败", key: "ws:crawl_error" }
       );
       break;
@@ -432,9 +451,7 @@ async function loadConfig() {
     const hostInput = document.getElementById("cfgHost");
     hostInput.value = data.aria2_rpc_url || "";
     // 没配置时给「例如」而不是一个像真地址的占位符，避免用户以为配置丢了。
-    hostInput.placeholder = data.aria2_rpc_url
-      ? ""
-      : "http://NAS:6800/jsonrpc";
+    hostInput.placeholder = data.aria2_rpc_url ? "" : "http://NAS:6800/jsonrpc";
     document.getElementById("cfgPath").value = data.aria2_save_path || "";
     const passwordInput = document.getElementById("cfgPass");
     passwordInput.value = "";
@@ -545,7 +562,9 @@ async function startCrawl() {
     const parsed = new URL(url);
     if (!["http:", "https:"].includes(parsed.protocol)) throw new Error();
   } catch {
-    toast("请输入有效的 HTTP 或 HTTPS 网址", "error", { key: "crawl:url-invalid" });
+    toast("请输入有效的 HTTP 或 HTTPS 网址", "error", {
+      key: "crawl:url-invalid",
+    });
     document.getElementById("urlInput").focus();
     return;
   }
@@ -561,7 +580,10 @@ async function startCrawl() {
         depth: Number(document.getElementById("depthSelect").value),
       }),
     });
-    addLog(`采集任务已排队 · ${shortUrl(url)}`, "info");
+    addLog(
+      `${data?.item_id ? "种子已导入资源库" : "采集任务已排队"} · ${shortUrl(url)}`,
+      "info"
+    );
     if (data && data.reason) addLog(`任务提示：${data.reason}`, "warn");
     document.getElementById("urlInput").value = "";
     // 进度与结果通过 job_updated 实时回推，按钮在这里即可复位。
@@ -570,6 +592,48 @@ async function startCrawl() {
     reportError(error, { context: "提交采集任务失败", key: "crawl:start" });
   } finally {
     setCrawling(false);
+  }
+}
+
+async function importTorrent() {
+  const fileInput = document.getElementById("torrentFile");
+  const urlInput = document.getElementById("torrentUrl");
+  const file = fileInput.files[0];
+  const url = urlInput.value.trim();
+  if (Boolean(file) === Boolean(url)) {
+    toast("请选择一个种子文件，或填写一条种子直链", "error");
+    return;
+  }
+  if (file && file.size > 4 * 1024 * 1024) {
+    toast("种子文件超过 4 MiB 限制", "error");
+    return;
+  }
+  if (url && !urlInput.reportValidity()) return;
+  if (!(await ensureWriteAuth("导入并下载"))) return;
+  const button = document.getElementById("torrentBtn");
+  setButtonBusy(button, true, "导入中");
+  try {
+    const query = new URLSearchParams({ auto_download: "true" });
+    if (url) query.set("url", url);
+    const result = await apiClient.fetch(`/api/v1/ingest/torrent?${query}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-bittorrent" },
+      timeoutMs: 60000,
+      body: file || undefined,
+    });
+    const started = result.download && result.download.count > 0;
+    const message = started
+      ? "种子已导入，下载处理中；分类与下载中心受理结果请查看列表"
+      : "种子已在资源库；下载已跳过，请查看任务状态";
+    addLog(message, started ? "info" : "warn");
+    toast(message, started ? "success" : "error");
+    fileInput.value = "";
+    urlInput.value = "";
+    checkStatus();
+  } catch (error) {
+    reportError(error, { context: "导入种子失败", key: "torrent:import" });
+  } finally {
+    setButtonBusy(button, false);
   }
 }
 
@@ -622,7 +686,10 @@ async function reclassifySelected() {
     });
     addLog(`已提交 ${hashes.length} 个分类任务`, "info");
   } catch (error) {
-    reportError(error, { context: "提交重新分类失败", key: "reclassify:selected" });
+    reportError(error, {
+      context: "提交重新分类失败",
+      key: "reclassify:selected",
+    });
   } finally {
     setButtonBusy(button, false);
   }
@@ -718,7 +785,8 @@ function statusTone(status) {
   if (status === "paused") return "paused";
   if (status === "error") return "failed";
   if (status === "skipped") return "muted";
-  if (status === "pending" || status === "classifying" || !status) return "idle";
+  if (status === "pending" || status === "classifying" || !status)
+    return "idle";
   if (["adding", "queued", "downloading"].includes(status)) return "running";
   return "muted";
 }
@@ -732,7 +800,8 @@ function statusLabel(status) {
 function resultSentence(item) {
   const status = item.status || "pending";
   const category = item.category || "";
-  if (status === "pending") return category ? `已分类到「${category}」` : "待你点选";
+  if (status === "pending")
+    return category ? `已分类到「${category}」` : "待你点选";
   if (status === "classifying") return "正在分类";
   if (status === "adding") return "正在提交下载中心";
   if (status === "queued") return "已提交下载中心，排队中";
@@ -1071,7 +1140,8 @@ function logDownloadState(item, msg) {
   else if (msg.status === "success") addLog(`下载完成 · ${name}`, "found");
   else if (msg.status === "error")
     if (msg.error_msg) addLog(`下载失败 · ${name} · ${msg.error_msg}`, "error");
-    else addLog(`下载中心状态异常，请在下载中心中检查该任务 · ${name}`, "warning");
+    else
+      addLog(`下载中心状态异常，请在下载中心中检查该任务 · ${name}`, "warning");
 }
 
 function setButtonBusy(button, busy, label = "") {
@@ -1174,8 +1244,7 @@ function setCrawlerState(text, state = "unknown") {
   const dot = document.getElementById("crawlerDetailDot");
   const label = document.getElementById("crawlerDetail");
   if (dot) {
-    dot.className =
-      `dot ${state === "online" ? "online" : state === "offline" ? "offline" : "idle"}`;
+    dot.className = `dot ${state === "online" ? "online" : state === "offline" ? "offline" : "idle"}`;
   }
   if (label) label.textContent = text;
 }
@@ -1221,7 +1290,8 @@ function setQbitState(state, detail = "", hint = "") {
   // 只有「没授权所以没问过」是中性的；接口/网络失败是真实故障，照旧点红。
   dot.className = `dot ${online ? "online" : readonly ? "idle" : "offline"}`;
   // 原因可能很长（aiohttp 原文）：标题里截断，完整值放 title，别把状态栏撑破
-  const short = detail && detail.length > 42 ? `${detail.slice(0, 42)}…` : detail;
+  const short =
+    detail && detail.length > 42 ? `${detail.slice(0, 42)}…` : detail;
   label.textContent = short ? `${text} · ${short}` : text;
   label.title = detail || hint || text;
   const configDot = document.getElementById("configDot");
@@ -1283,7 +1353,9 @@ function batchSentence(job) {
     return added ? `正在找磁力 · 已收到 ${added} 条…` : "正在找磁力…";
   if (status === "queued") return "任务排队中";
   if (status === "error" || status === "failed")
-    return job && job.reason_label ? `抓取失败：${job.reason_label}` : "抓取失败";
+    return job && job.reason_label
+      ? `抓取失败：${job.reason_label}`
+      : "抓取失败";
   return added ? `已收到 ${added} 条` : "没有找到磁力";
 }
 
@@ -1304,7 +1376,8 @@ function renderBatchBar() {
   const status = job.status || "queued";
   bar.hidden = false;
   bar.dataset.status = status;
-  document.getElementById("batchDot").className = `batch-dot ${jobTone(status)}`;
+  document.getElementById("batchDot").className =
+    `batch-dot ${jobTone(status)}`;
   const text = document.getElementById("batchText");
   text.textContent = batchSentence(job);
   text.title = job.summary || "";
@@ -1529,7 +1602,10 @@ function receiveIngestEvent(msg) {
     event,
     ...ingest.events.filter((item) => item.event_id !== event.event_id),
   ].slice(0, 12);
-  if (!ingest.lastEventAt || timeOf(event.created_at) >= timeOf(ingest.lastEventAt))
+  if (
+    !ingest.lastEventAt ||
+    timeOf(event.created_at) >= timeOf(ingest.lastEventAt)
+  )
     ingest.lastEventAt = event.created_at;
   fieldPulse(0.35);
   renderMacStatus();
@@ -1711,7 +1787,11 @@ function toast(message, type = "", { key = "", hint = "" } = {}) {
   node.setAttribute("role", type === "error" ? "alert" : "status");
   const icon = document.createElement("i");
   icon.dataset.lucide =
-    type === "error" ? "circle-alert" : type === "success" ? "circle-check" : "info";
+    type === "error"
+      ? "circle-alert"
+      : type === "success"
+        ? "circle-check"
+        : "info";
   const body = document.createElement("div");
   body.className = "toast-body";
   const text = document.createElement("span");
@@ -1759,7 +1839,10 @@ function reportError(error, { context = "", key = "" } = {}) {
 function handleNetworkFailure(error) {
   // 网络失败由发起请求的那一处统一提示（一次动作一条）；
   // 这里只把状态灯改为"连不上 NAS"，并写一条去重后的活动记录。
-  addLog(`连不上 NAS：${error && error.message ? error.message : "网络不可达"}`, "error");
+  addLog(
+    `连不上 NAS：${error && error.message ? error.message : "网络不可达"}`,
+    "error"
+  );
   setQbitState("unknown", "连不上 NAS");
 }
 
@@ -1780,8 +1863,7 @@ const AUTH_COPY = {
   readonly: {
     text: "这台设备当前只读 · NAS 要求 API Key",
     cls: "muted",
-    hint:
-      "只读浏览不受影响；下载、保存配置、清空这些写操作不会发送。API Key 只给 Mac 代理等程序使用，页面上不需要填写。",
+    hint: "只读浏览不受影响；下载、保存配置、清空这些写操作不会发送。API Key 只给 Mac 代理等程序使用，页面上不需要填写。",
   },
   unknown: {
     text: "无法确认访问状态（服务端没有回答 /api/auth）",
@@ -1844,7 +1926,8 @@ function setRealtimeReadOnly() {
 function syncRealtimeChannel() {
   const mode = authMode();
   // unknown/checking 也先连：服务端会按同一套授权决定放不放行。
-  const allowed = mode === "trusted" || mode === "unknown" || mode === "checking";
+  const allowed =
+    mode === "trusted" || mode === "unknown" || mode === "checking";
   if (allowed) {
     if (!ws) {
       wsReconnectAttempt = 0;
@@ -1874,9 +1957,15 @@ async function loadAuthState() {
     if (seq !== authProbeSeq) return authMode();
     // write 是服务端的明确结论；mode/required 是给旧响应兜底的。
     const legacyWritable = data && data.required === false;
-    auth.mode = typeof data.mode === "string" ? data.mode : legacyWritable ? "trusted" : "strict";
+    auth.mode =
+      typeof data.mode === "string"
+        ? data.mode
+        : legacyWritable
+          ? "trusted"
+          : "strict";
     auth.write = typeof data.write === "boolean" ? data.write : legacyWritable;
-    auth.trusted = typeof data.trusted === "boolean" ? data.trusted : auth.write === true;
+    auth.trusted =
+      typeof data.trusted === "boolean" ? data.trusted : auth.write === true;
     auth.keyState = typeof data.key === "string" ? data.key : "unknown";
     auth.reason = typeof data.reason === "string" ? data.reason : "";
     auth.probe = "ok";
@@ -1904,7 +1993,10 @@ function notifyAuthBlocked(actionLabel = "") {
   const title = "只读模式：这个操作没有执行";
   const hint =
     "这台设备没有写权限（NAS 要求 API Key）。只读浏览不受影响；要写操作请在局域网内直接打开 NAS 页面。";
-  addLog(`${actionLabel ? `${actionLabel}没有执行：` : ""}${title}。${hint}`, "warn");
+  addLog(
+    `${actionLabel ? `${actionLabel}没有执行：` : ""}${title}。${hint}`,
+    "warn"
+  );
   toast(title, "info", { key: "auth:readonly", hint });
   setMobileView("config");
 }
