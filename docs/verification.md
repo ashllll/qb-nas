@@ -221,7 +221,7 @@ Mac 上报解析、分类后自动提交；普通 Web 导入默认只入库。�
 仍按该来源处理。排队、下载中、暂停及已完成条目不重复提交；手动 Web 入库的待处理项
 在之后收到 Mac 上报时可自动提交。异步网页受理不等于整页完成，任务错误须在中心重试。
 
-已在用户授权后安装 `/Users/llll/Applications/NAS 剪贴板代理.app`，并通过现有
+已在用户授权后安装 `~/Applications/NAS 剪贴板代理.app`，并通过现有
 `LaunchAgent.install` 注册 `com.qbnas.macagent` 登录项。`launchctl` 显示进程运行，
 配置包含 RunAtLoad 与失败后重启。API Key 通过现有 Keychain helper 写入登录钥匙串，
 未放进 plist、参数或日志；代理状态显示 `online=true`、`paused=false`、
