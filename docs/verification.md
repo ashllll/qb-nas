@@ -298,3 +298,21 @@ ruff check／format 检查、JavaScript 语法检查及 `git diff --check` 通�
 - 未做任务进行中强杀代理再恢复的实机验证；重启续跑与终态不重放由 79 项 Swift 自测覆盖。
 - 跟踪任务按「上报时使用的中心地址」绑定；更换地址后旧任务不会被继续跟踪，也不会自动清理。
 - 验收期间两次用 `pbcopy` 写入公开网址，覆盖了用户当时的剪贴板内容；未读取或恢复原内容。
+
+## Tracker 自动刷新
+
+设置面板的「Tracker 自动更新」提供开关、缓存条数、最近成功时间、下次刷新时间、错误状态与「立即刷新」。初始默认开启，可通过 `TRACKER_AUTO_UPDATE=false` 更改初始值；界面保存的开关优先于该初始值。
+
+- 固定使用 ngosang `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt` 与 `https://cf.trackerslist.com/all.txt` 两个 HTTPS 公共源，不接受自定义源或跟随重定向。启动先读取本地缓存，过期/无缓存时后台刷新，此后每 24 小时尝试一次；手动刷新后重新计算下次时间。
+- 两源并发、各自最多 30 秒，响应各限 256 KiB；按源顺序合并去重，最多保留 200 条、单条最多 2048 字符。只接受 udp/http/https；cf 源中的 wss（WebTorrent）与当前下载桥接协议不兼容，明确过滤，不作为可用 Tracker。单源失败仍提交另一源结果，`last_error` 明确标注部分失败及失败源；全部失败才回退上次缓存。
+- 缓存位于 `STORE_DB_PATH` 同目录同文件名的 `*.trackers.json`，包含开关与最后成功列表，原子写入。部署时应持久化该目录。全部源失败或写盘失败保留旧列表；持久化开始后即使请求取消，仍完成磁盘、内存与调度唤醒的完整提交，再传播取消。异常缓存（含极端时间溢出）非致命且不会部分应用；没有缓存时照常使用原始磁力提交。
+- 仅新 `aria2.addUri` 追加缺失的 `tr`，保留原查询参数及已有 Tracker；不修改已有任务，也不调用桥接 `changeGlobalOption`。关闭后缓存保留，但停止自动刷新与追加；仍可手动刷新缓存。
+- API：`GET /api/trackers` 查询；`PUT /api/trackers`（`{"enabled":true}`）保存；`POST /api/trackers/refresh` 刷新。写操作沿用现有鉴权。状态保留 `source` 字符串（ngosang）兼容旧前端，新增 `sources` 列出两个固定源。刷新返回状态中的 `last_error` 区分部分失败与全部失败/缓存回退，HTTP 200 不代表源刷新成功。
+- 本地自动测试：`python -m pytest tests/test_trackers.py tests/test_tracker_frontend.py -q`。前端函数测试不替代浏览器布局验收；生产验收需独立核验源连通与 NAS 新任务 Tracker 行为，不能用旧任务作修改验证。
+
+### Tracker 状态一致性回归
+
+- 保存请求超时/断连后，页面以 GET 回读确认真实状态；回读也失败时开关显示不确定且禁用，可用「读取状态」恢复，不自动重复写入。
+- 写盘期间取消（包括重复取消）须等磁盘、内存与调度状态完成同一提交后传播；网络阶段取消不提交；提交子任务被强制取消时不得忙循环。
+- 异常缓存时间（包括 9999 年日期溢出）必须降级，并保持校验前状态，不得阻断启动。
+- 对应自动回归位于 `tests/test_trackers.py` 与 `tests/test_tracker_frontend.py`；验收应同时覆盖正常响应、响应丢失、回读失败、两源去重/单源超时/全失败回退。

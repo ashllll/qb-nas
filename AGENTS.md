@@ -1,8 +1,8 @@
 # Magnet Harvester — AGENTS.md
 
-Magnet Harvester is a FastAPI-based async service that crawls web pages for `magnet:` links, classifies them with local rule chains, and submits selected items to an aria2 bridge (下载中心) for NAS downloading. It also provides a single-page Web UI, WebSocket real-time push, Mac Agent ingest, and Agent tool interfaces.
+FastAPI 异步磁力采集服务：网页抓取 → 本地规则分类 → aria2 桥接（NAS 下载中心）；提供单页 Web UI、WebSocket 推送、Mac Agent ingest 与 Agent 工具接口。
 
-**Current version: v3.0.0**
+版本 v3.0.0
 
 ## Project
 
@@ -56,55 +56,38 @@ npm run check                      # npm 入口：lock + lint + coverage（不�
 
 ## Configuration
 
-All settings in `.env` (see `.env.example`). Key categories:
+配置项以 `.env.example` / `config.py` 为准；原配置表与测试覆盖细目见[配置参考](/Users/llll/.proma/agent-workspaces/qb-nas/memory/configuration-reference.md)。
 
-| Variable                         | Default                 | Description                                             |
-| -------------------------------- | ----------------------- | ------------------------------------------------------- |
-| `ARIA2_RPC_URL` / `ARIA2_SECRET` | 空（先配置）            | aria2 桥接 JSON-RPC 地址与密钥                          |
-| `ARIA2_SAVE_PATH`                | 空                      | NAS 下载根目录；留空用桥接默认目录                      |
-| `ARIA2_SYNC_INTERVAL`            | `2.0`                   | 下载中心状态轮询间隔（秒）                              |
-| `SERVICE_HOST` / `SERVICE_PORT`  | `127.0.0.1` / `8899`    | Service listen address                                  |
-| `AUTH_MODE`                      | `trusted`               | `trusted`（局域网直接读写）/ `strict`（写必须带 key）   |
-| `API_KEY`                        | `""` (empty = disabled) | 程序通道 `X-API-Key`（Mac 代理）；strict 写接口要求     |
-| `TRUSTED_HOSTS`                  | `""`                    | 反代/域名访问时额外允许的 Host（逗号分隔）              |
-| `ALLOW_INSECURE_WRITE_API`       | `false`                 | strict 下允许无 key 写（仅本地开发）                    |
-| `CORS_ALLOWED_ORIGINS`           | `""` (disabled)         | Comma-separated CORS origins                            |
-| `CRAWLER_*`                      | See `.env.example`      | 超时、深度、每站并发、清晰度过滤、页面处理              |
-| `FS_BASE_PATH`                   | `""`                    | Local FS root for dir creation (optional)               |
-| `MIN_DISK_SPACE_GB`              | `10.0`                  | Disk warning threshold                                  |
-| `SITE_COOKIES`                   | `{}`                    | JSON `{"domain": "cookie-string"}` for cookie injection |
-
-**Security posture**: 默认 `AUTH_MODE=trusted`——局域网内读写直接放行，非 loopback 且无 `API_KEY` 只告警不拒绝启动。`AUTH_MODE=strict` 时写接口必须带正确 `X-API-Key`（未配置 key 则 fail-closed 401），且非 loopback 无 key 也无 `ALLOW_INSECURE_WRITE_API` 时拒绝启动。`/ws` 在 strict 下用握手后第一帧认证，key 不进 URL。
+**安全**: 默认 `AUTH_MODE=trusted`——局域网内读写直接放行，非 loopback 且无 `API_KEY` 只告警不拒绝启动。`AUTH_MODE=strict` 时写接口必须带正确 `X-API-Key`（未配置 key 则 fail-closed 401），且非 loopback 无 key 也无 `ALLOW_INSECURE_WRITE_API` 时拒绝启动。`/ws` 在 strict 下用握手后第一帧认证，key 不进 URL。
 
 ## Conventions
 
-- **Python 3.11**: Use `from __future__ import annotations` in every file
-- **Formatting**: ruff, line length 100 — run `ruff format` before committing
-- **Types**: New code must have type annotations; Protocols for adapter seams
-- **Async**: API, crawler, WebSocket, bg tasks are async; sync ops via `asyncio.to_thread`
-- **DI**: Services receive dependencies via constructors; `AppContext` is the sole runtime container — no module-level mutable globals
-- **Background tasks**: Use `BGTaskManager.create()`, never bare `asyncio.create_task`
-- **Events**: State changes go through `MessageBus.emit()`; `WSBroadcaster` handles push — don't write directly to WebSocket. Every payload carries `updated_at` as UTC-aware ISO (`utils/timeutil.utc_now()`); never mix naive/local time into stored or API data.
-- **Error logging**: Use `ErrorHandler` for structured errors; log critical exceptions with traceback
+- **Python 3.11**: 每个文件启用 `from __future__ import annotations`
+- **Formatting**: ruff 行宽 100，提交前运行 `ruff format`
+- **Types**: 新代码必须有类型标注，适配边界用 Protocol
+- **Async**: API/爬虫/WebSocket/后台任务用异步；同步操作经 `asyncio.to_thread`
+- **DI**: 构造函数注入；唯一容器 `AppContext`；禁止模块级可变全局
+- **后台任务**: 使用 `BGTaskManager.create()`，禁用裸 `asyncio.create_task`
+- **Events**: 状态变更经 `MessageBus.emit()` → `WSBroadcaster`，不得直接写 WebSocket。payload 的 `updated_at` 用 `utils/timeutil.utc_now()`（UTC-aware ISO），存储/API 不混用 naive/本地时间。
+- **错误日志**: 结构化错误用 `ErrorHandler`；关键异常记录 traceback
 - **Code search**: 结构查询用 `grep` / `read`；本仓库不依赖代码图工具。
-- **Comments**: Chinese preferred for comments, logs, error messages; docs mainly in Chinese
+- **Comments**: 注释、日志、错误与文档优先中文
 
 ## Testing
 
 - **Framework**: pytest + pytest-asyncio (`asyncio_mode = auto` in `pyproject.toml`)
-- **Test doubles**: `InMemoryItemStore` for store, `NullBus` for bus, manual `AppContext` for DI
-- **Coverage**: URL 校验/SSRF、aria2 桥接与其复用的路径/状态辅助模块、爬虫调度与单页抓取、分类规则链、状态转换/事件、API 鉴权/路由、WebSocket 广播与反压、Mac Agent ingest、存储查询；具体数量以 CI 的 pytest 输出为准
+- **Test doubles**: 存储用 `InMemoryItemStore`，总线用 `NullBus`，手动装配 `AppContext`
 - **生产链路验证**: 自动化测试（pytest 全绿）≠ 生产验收。真实站点/下载中心/NAS 链路验证用 `scripts/smoke_production.py`（可选，见 `docs/verification.md`），两者不可互相替代
 - **机器闸门**: `scripts/preflight.sh` 跑 `uv lock --check` + `ruff check` + `ruff format --check` + `pytest --cov`（覆盖率门槛 79%）；CI 还构建 Docker 镜像并对 mac_agent 跑 Swift 自测
 
-## Key design decisions
+## 设计约束
 
-- **Single assembly point**: `main.py` lifespan calls `build_runtime()` — all wiring in one place (see ADR-0001)
-- **Phase protocols**: `CrawlPhase`, `ClassifyPhase`, `DownloadPhase` protocols enable hot-swappable implementations
-- **Hot-swap downloader config**: `QBitRuntime.replace_aria2_config()` validates, persists, and swaps the client atomically
-- **SSRF protection**: `url_validator` blocks loopback, link-local, multicast, RFC 1918 addresses at seed/discovered URLs; HTTP redirects are followed manually (`follow_redirects=False`) and each hop is admitted before the next request; browser subrequests are re-checked per request by `page.route`
+- **集中装配**: `main.py` lifespan → `build_runtime()` 集中装配（ADR-0001）
+- **阶段协议**: `CrawlPhase` / `ClassifyPhase` / `DownloadPhase` Protocol 支持实现热替换
+- **配置热替换**: `QBitRuntime.replace_aria2_config()` 原子校验、持久化、替换客户端
+- **SSRF**: 种子/发现 URL 经 `url_validator` 拦截 loopback、link-local、multicast、RFC1918；HTTP 禁自动重定向（`follow_redirects=False`），逐跳准入；浏览器子请求经 `page.route` 逐次复查
 - **DNS TOCTOU 残差**: `admit` 的解析结果没有钉到实际连接，HTTP/浏览器路径均存在 rebinding 窗口；当前接受并记录在 `docs/specs/2026-11-12-dns-toctou-residual.md`
-- **No external AI**: Classification is 100% local rules — no API calls to any external service
+- **本地分类**: 分类完全用本地规则，不调用外部 AI 服务
 
 ## Agent docs
 
@@ -117,6 +100,8 @@ All settings in `.env` (see `.env.example`). Key categories:
 
 提交、推送、关闭 issue 只在当前任务明确授权时执行；未授权先问。
 
-## Notes
+## 记忆维护
 
-<!-- Quick-add space for per-session notes -->
+全局偏好见 [user_profile.md](/Users/llll/.proma/memory/user_profile.md)；项目专题见 [MEMORY.md](/Users/llll/.proma/agent-workspaces/qb-nas/memory/MEMORY.md)。地图只留全局护栏（≤4000 非空白字），细节下沉主题并同步索引；按证据更新，过期内容可恢复归档。
+
+Tracker 只在新磁力提交时追加 `tr`，不得调用桥接的 `changeGlobalOption`（仅返回 OK），不得改已有下载任务。

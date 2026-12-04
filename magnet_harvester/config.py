@@ -186,6 +186,7 @@ class Settings(BaseSettings):
     ARIA2_SECRET: str = ""
     ARIA2_SAVE_PATH: str = ""
     ARIA2_SYNC_INTERVAL: float = 2.0
+    TRACKER_AUTO_UPDATE: bool = True
 
     SERVICE_HOST: str = "127.0.0.1"
     SERVICE_PORT: int = 8899

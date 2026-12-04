@@ -9,6 +9,8 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, StrictBool
+from magnet_harvester.services.trackers import TrackerService
 
 from magnet_harvester.config import settings
 from magnet_harvester.context.app_context import (
@@ -465,3 +467,35 @@ async def get_categories(ctx: AppContext = Depends(get_context)):
         in_use = {}
     extra = {name for name in in_use if name and name != "未分类"}
     return {"categories": sorted(VALID_CATEGORIES | extra)}
+
+
+class TrackerUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool
+
+
+def _trackers(ctx: AppContext) -> TrackerService:
+    if ctx.app_services.trackers is None:
+        raise HTTPException(status_code=503, detail="Tracker 服务尚未启动")
+    return ctx.app_services.trackers
+
+
+@router.get("/api/trackers")
+async def get_trackers(ctx: AppContext = Depends(get_context)):
+    return _trackers(ctx).status()
+
+
+@router.put("/api/trackers")
+async def update_trackers(
+    data: TrackerUpdate, ctx: AppContext = Depends(get_context), _=Depends(require_api_key)
+):
+    try:
+        return await _trackers(ctx).set_enabled(data.enabled)
+    except OSError as exc:
+        log.exception("Tracker 设置持久化失败")
+        raise HTTPException(status_code=500, detail="Tracker 设置保存失败") from exc
+
+
+@router.post("/api/trackers/refresh")
+async def refresh_trackers(ctx: AppContext = Depends(get_context), _=Depends(require_api_key)):
+    return await _trackers(ctx).refresh()

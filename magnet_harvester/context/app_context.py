@@ -14,6 +14,7 @@ from fastapi import Request
 from magnet_harvester.config import Aria2Config, Settings, settings as default_settings
 
 if TYPE_CHECKING:
+    from magnet_harvester.services.trackers import TrackerService
     from magnet_harvester.store import ItemStore
     from magnet_harvester.bus import MessageBus
     from magnet_harvester.pipeline import HarvestPipeline
@@ -162,6 +163,7 @@ class AppServices:
     item_queries: ItemQueryLike | None = None
     ingest: IngestServiceLike | None = None
     broadcaster: BroadcasterLike | None = None
+    trackers: TrackerService | None = None
 
 
 @dataclass

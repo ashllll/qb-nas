@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+
+from magnet_harvester.services.trackers import TrackerService
 
 from magnet_harvester.api.websocket import WSBroadcaster
 from magnet_harvester.bus import MessageBus
@@ -49,6 +53,10 @@ class AppRuntime:
     sync_loop: QBitSyncLoop
 
     async def start(self):
+        trackers = self.ctx.app_services.trackers
+        if trackers is not None:
+            await trackers.load()
+            trackers.start(self.ctx.runtime.bg_manager)
         # 爬虫和同步循环独立启动，互不阻塞
         try:
             await self.ctx.core.crawler.start()
@@ -248,6 +256,11 @@ def build_runtime() -> AppRuntime:
     Uses modular sub-builders for readability and testability.
     """
     site_auth, crawler, qbit, classifier, store, bus, bg_manager = _build_core()
+    trackers = TrackerService(
+        Path(settings.STORE_DB_PATH).with_suffix(".trackers.json"),
+        enabled=settings.TRACKER_AUTO_UPDATE,
+    )
+    qbit.trackers = trackers
     discovery, classification, downloads, queries = _build_data_layer(store, bus)
     error_handler = ErrorHandler()
     pipeline = _build_pipeline(
@@ -295,6 +308,7 @@ def build_runtime() -> AppRuntime:
             item_queries=queries,
             ingest=ingest,
             broadcaster=broadcaster,
+            trackers=trackers,
         ),
         runtime=RuntimeState(
             api_key=settings.API_KEY,
@@ -310,6 +324,6 @@ def build_runtime() -> AppRuntime:
     ctx.runtime.qbit_runtime = QBitRuntime.from_context(
         ctx,
         settings=settings,
-        client_factory=Aria2BridgeClient,
+        client_factory=partial(Aria2BridgeClient, trackers=trackers),
     )
     return AppRuntime(ctx=ctx, sync_loop=sync_loop)

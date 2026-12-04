@@ -1051,7 +1051,8 @@ svg {
 .batch-bar[data-status="done"] {
   box-shadow: inset 2px 0 0 0 var(--success);
 }
-.batch-bar[data-status="error"], .batch-bar[data-status="failed"] {
+.batch-bar[data-status="error"],
+.batch-bar[data-status="failed"] {
   box-shadow: inset 2px 0 0 0 var(--danger);
 }
 .batch-dot {
@@ -1693,4 +1694,12 @@ svg {
 }
 .dialog-error[hidden] {
   display: none;
+}
+
+#trackerStatus {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+#trackerSource {
+  overflow-wrap: anywhere;
 }

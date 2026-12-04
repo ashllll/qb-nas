@@ -446,6 +446,7 @@ function handleMsg(msg) {
 }
 
 async function loadConfig() {
+  loadTrackerSettings();
   try {
     const data = await apiClient.fetch("/api/config");
     const hostInput = document.getElementById("cfgHost");
@@ -474,6 +475,99 @@ async function loadConfig() {
       reportError(error, { context: "读取连接设置失败", key: "config:load" });
       setConfigResult(error.message, "error", error.hint || "");
     }
+  }
+}
+
+function renderTrackerSettings(data) {
+  trackerSettingsKnown = true;
+  const input = document.getElementById("trackerEnabled");
+  input.indeterminate = false;
+  input.checked = data.enabled;
+  const time = (value) => (value ? new Date(value).toLocaleString() : "暂无");
+  const state = data.enabled ? "已开启" : "已关闭";
+  document.getElementById("trackerStatus").textContent =
+    `${state} · 缓存 ${data.count} 条\n最近成功：${time(data.last_success)}\n下次刷新：${time(data.next_refresh)}` +
+    (data.last_error ? `\n更新提示：${data.last_error}` : "");
+  const sources = Array.isArray(data.sources) ? data.sources : [data.source];
+  document.getElementById("trackerSource").textContent =
+    `来源：${sources.join("；")}`;
+}
+
+let trackerSettingsKnown = false;
+
+function trackerBusy(busy) {
+  document.getElementById("trackerEnabled").disabled =
+    busy || !trackerSettingsKnown;
+  document.getElementById("refreshTrackersBtn").disabled = busy;
+  document.getElementById("reloadTrackersBtn").disabled = busy;
+}
+
+async function readTrackerSettings(message = "") {
+  try {
+    renderTrackerSettings(await apiClient.fetch("/api/trackers"));
+    if (message)
+      document.getElementById("trackerStatus").textContent +=
+        `\n${message}；已重新读取服务端状态。`;
+  } catch (error) {
+    trackerSettingsKnown = false;
+    const input = document.getElementById("trackerEnabled");
+    input.indeterminate = true;
+    document.getElementById("trackerStatus").textContent =
+      `${message ? message + "；" : ""}当前状态未确认：${error.message}。请点击「读取状态」核对，不要据此判断保存失败或重试写入。`;
+  }
+}
+
+async function loadTrackerSettings() {
+  trackerBusy(true);
+  try {
+    await readTrackerSettings();
+  } finally {
+    trackerBusy(false);
+  }
+}
+
+async function saveTrackerSettings() {
+  const input = document.getElementById("trackerEnabled");
+  const enabled = input.checked;
+  trackerBusy(true);
+  try {
+    if (!(await ensureWriteAuth("保存 Tracker 设置"))) {
+      input.checked = !enabled;
+      return;
+    }
+    renderTrackerSettings(
+      await apiClient.fetch("/api/trackers", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+        timeoutMs: 60000,
+      })
+    );
+  } catch (error) {
+    // 超时/断连不能证明服务端没有提交，先回读；回读也失败则明确标为未知。
+    await readTrackerSettings(`保存请求未正常返回：${error.message}`);
+  } finally {
+    trackerBusy(false);
+  }
+}
+
+async function refreshTrackers() {
+  trackerBusy(true);
+  const button = document.getElementById("refreshTrackersBtn");
+  setButtonBusy(button, true, "刷新中");
+  try {
+    if (!(await ensureWriteAuth("刷新 Tracker"))) return;
+    renderTrackerSettings(
+      await apiClient.fetch("/api/trackers/refresh", {
+        method: "POST",
+        timeoutMs: 60000,
+      })
+    );
+  } catch (error) {
+    await readTrackerSettings(`刷新请求未正常返回：${error.message}`);
+  } finally {
+    setButtonBusy(button, false);
+    trackerBusy(false);
   }
 }
 

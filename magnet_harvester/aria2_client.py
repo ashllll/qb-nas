@@ -21,6 +21,7 @@ from magnet_harvester.utils.bg_tasks import BGTaskManager
 
 if TYPE_CHECKING:
     from magnet_harvester.config import Aria2Config
+    from magnet_harvester.services.trackers import TrackerService
 
 
 class Aria2RPCError(RuntimeError):
@@ -34,8 +35,9 @@ class Aria2NotSentError(RuntimeError):
 class Aria2BridgeClient:
     submission_timeout = 120.0
 
-    def __init__(self, config: Aria2Config) -> None:
+    def __init__(self, config: Aria2Config, *, trackers: TrackerService | None = None) -> None:
         self.config = config
+        self.trackers = trackers
         self.stats = QBittorrentStats()
         self._client: httpx.AsyncClient | None = None
         self._db: sqlite3.Connection | None = None
@@ -205,7 +207,8 @@ class Aria2BridgeClient:
                         "INSERT INTO aria2_bindings(endpoint, hash) VALUES (?, ?)", identity
                     )
                     try:
-                        gid = await self._rpc("aria2.addUri", [[magnet], {"dir": directory}])
+                        uri = self.trackers.augment(magnet) if self.trackers else magnet
+                        gid = await self._rpc("aria2.addUri", [[uri], {"dir": directory}])
                     except (Aria2RPCError, Aria2NotSentError) as exc:
                         # 只放行明确未发送或在调用下载中心之前被拒绝的请求。
                         if isinstance(exc, Aria2NotSentError) or str(exc) == "Token 验证失败":

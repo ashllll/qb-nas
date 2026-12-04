@@ -593,6 +593,54 @@
               <span class="connection-hint" id="cfgHint" hidden></span>
             </div>
           </section>
+          <section class="section" aria-labelledby="trackerHeading">
+            <h2 class="section-heading" id="trackerHeading">
+              Tracker 自动更新
+            </h2>
+            <div class="field-stack">
+              <label class="option-row" for="trackerEnabled">
+                <span class="option-copy"
+                  ><strong>每日刷新公共 Tracker</strong
+                  ><span>仅为新磁力任务追加 tr 参数</span></span
+                >
+                <input
+                  type="checkbox"
+                  id="trackerEnabled"
+                  disabled
+                  onchange="saveTrackerSettings()"
+                />
+              </label>
+              <p class="security-note">
+                刷新失败时沿用最后一次成功的缓存；不会修改已有下载任务。关闭后保留缓存，但不再自动刷新或追加。
+              </p>
+              <p
+                class="connection-result"
+                id="trackerStatus"
+                role="status"
+                aria-live="polite"
+              >
+                正在读取 Tracker 状态…
+              </p>
+              <p class="connection-hint" id="trackerSource"></p>
+              <button
+                class="button full"
+                id="reloadTrackersBtn"
+                type="button"
+                onclick="loadTrackerSettings()"
+              >
+                读取状态
+              </button>
+              <button
+                class="button full"
+                id="refreshTrackersBtn"
+                type="button"
+                disabled
+                onclick="refreshTrackers()"
+              >
+                立即刷新
+              </button>
+            </div>
+          </section>
           <section class="section">
             <h2 class="section-heading">访问安全</h2>
             <p class="auth-state" id="authState">正在确认访问状态…</p>
