@@ -37,14 +37,14 @@ else
   rsync -a --exclude '.git/' --exclude '.venv/' --exclude 'node_modules/' --exclude '__pycache__/' \
     --exclude '.pytest_cache/' --exclude '.ruff_cache/' --exclude 'tests/' --exclude 'mac_agent/' \
     --exclude 'docs/' --exclude 'doc/' --exclude '.env' --exclude '.env.*' --exclude 'data/' \
-    --exclude 'logs/' --exclude 'qb-nas/' --exclude '.agents/' --exclude '.planning/' \
+    --exclude 'logs/' --exclude 'qb-nas/' --exclude 'deploy/导入包/' --exclude '.agents/' --exclude '.planning/' \
     "$APP_ROOT/" "$B/app/"
 fi
 cp "$SELF_DIR/docker/Dockerfile" "$B/app/Dockerfile"
 cp "$APP_ROOT/.dockerignore" "$B/app/.dockerignore"
 
 echo "▶ 生成预构建 compose（绑定局域网 ${BIND_IP}:${HOST_PORT}）"
-python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/compose.prebuilt.yaml.tpl" "$B/compose.yaml" \
+python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/compose.prebuilt.yaml.tpl" "$B/compose.yaml" \
   "PROJECT=qb-nas" \
   "IMAGE=qb-nas-center:local" \
   "CONTAINER=qb-nas-center" \
@@ -54,7 +54,7 @@ python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/compose.prebuilt.yaml.tpl" "$B/
   "BIND_IP=$BIND_IP" \
   "HOST_PORT=$HOST_PORT"
 
-python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/docker/compose.nobuild.yaml" "$B/compose.nobuild.yaml" \
+python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.yaml" "$B/compose.nobuild.yaml" \
   "PREFIX=/vol3/1000/qb-nas" \
   "APP=/vol3/1000/qb-nas/app" \
   "CONFIG_DIR=/vol3/1000/qb-nas/config" \
@@ -65,7 +65,7 @@ python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/docker/compose.nobuild.yaml" "$
   "PROJECT=qb-nas" \
   "CONTAINER=qb-nas-center"
 
-cat > "$B/config/.env.template" <<'ENVT'
+cat > "$B/config/.env.template" <<ENVT
 # 配置唯一事实源：/vol3/1000/qb-nas/config/.env（600）
 # 界面写它、容器读它；SERVICE_HOST/SERVICE_PORT/STORE_DB_PATH 由 compose 钉死，不在这里。
 API_KEY=在这里填一个随机串（至少 24 位，例如 openssl rand -hex 24 的结果）
@@ -75,13 +75,13 @@ CRAWLER_ALLOWED_RESOLUTIONS=2160p,4k,uhd
 CRAWLER_MAX_DEPTH=2
 CRAWLER_TIMEOUT=30
 CRAWLER_PER_HOST_CONCURRENCY=4
-# 局域网 DNS 走 mihomo/Clash fake-IP（域名→198.18.x.x）时必须为 1，
+# 局域网 DNS 走 mihomo/Clash fake-IP（域名→198.18.0.0/15）时必须为 1，
 # 否则所有公开网址都会被判「不安全」。没有 fake-IP 就填 0。
 CRAWLER_ALLOW_FAKE_IP=1
 LOG_FILE=
 LOG_LEVEL=INFO
 # 飞牛下载中心 Aria2 桥接：密钥仅保存在服务端
-ARIA2_RPC_URL=http://192.168.20.193:6800/jsonrpc
+ARIA2_RPC_URL=http://${BIND_IP}:6800/jsonrpc
 ARIA2_SECRET=
 ARIA2_SAVE_PATH=
 ENVT
@@ -98,7 +98,7 @@ cat > "$B/导入说明.md" <<'DOC'
    - 有 `qb-nas-center-image.tar`：先在「镜像 → 导入」里导入它（linux/amd64 架构）；
    - 「项目 / Compose」→ 新建项目，名称 `qb-nas`，粘贴 `compose.yaml`（预构建版，无 `build:` 段）；
    - 若只能用官方 python 镜像：先 `mkdir -p /vol3/1000/qb-nas/venv`（属主 llll），再用 `compose.nobuild.yaml`。
-4. 启动后访问 `http://<NAS-LAN-IP>:8899/api/health`，返回 `{"ok":true,...}` 就成。
+4. 启动后访问 `http://<NAS-LAN-IP>:8899/api/health`（返回 `{"healthy":true,...}`）或 `/api/v1/health`（返回 `{"ok":true,...}`）就成。
 DOC
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then

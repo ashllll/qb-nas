@@ -55,10 +55,12 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# 显式创建与 NAS 宿主机对齐的 1000:1001 账户，避免 /etc/passwd 缺项导致 getpass/Playwright 失败
+# 显式创建与 NAS 宿主机对齐的 1000:1001 账户及默认可写数据目录，避免裸跑镜像时 SQLite 写入失败
 RUN set -eux; \
     groupadd -g 1001 app; \
-    useradd -u 1000 -g 1001 -m -s /usr/sbin/nologin app
+    useradd -u 1000 -g 1001 -m -s /usr/sbin/nologin app; \
+    mkdir -p /app/data; \
+    chown 1000:1001 /app/data
 
 COPY --from=builder --chown=1000:1001 /app/.venv /app/.venv
 COPY --chown=1000:1001 magnet_harvester ./magnet_harvester

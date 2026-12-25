@@ -45,20 +45,27 @@ jobs:
       - name: uv lock --check
         run: uv lock --check
 
+      - name: Verify requirements.txt matches uv.lock
+        run: |
+          uv export --frozen --no-dev --no-emit-project --no-hashes --format requirements-txt -o requirements.txt
+          git diff --exit-code requirements.txt
+
       - name: ruff check
-        run: .venv/bin/ruff check magnet_harvester tests
+        run: .venv/bin/ruff check magnet_harvester tests run.py scripts deploy/lib_env.py
 
       - name: ruff format --check
-        run: .venv/bin/ruff format --check magnet_harvester tests
+        run: .venv/bin/ruff format --check magnet_harvester tests run.py scripts deploy/lib_env.py
 
       - name: pip-audit (dependency vulnerability scan)
-        # orjson (scrapling 传递依赖) 上游尚无修复版本，显式豁免无修复版通告并保留其他漏洞阻断
-        run: >
-          uvx pip-audit --no-deps --disable-pip -r requirements.txt
-          --ignore-vuln PYSEC-2026-4403
-          --ignore-vuln PYSEC-2026-4404
-          --ignore-vuln PYSEC-2026-4405
-          --ignore-vuln PYSEC-2026-4406
+        # orjson (scrapling 传递依赖) 上游尚无修复版本，显式豁免无修复版通告并保留其他漏洞阻断；
+        # 同步导出 --extra browser 以覆盖 Playwright 依赖链。
+        run: |
+          uv export --frozen --no-dev --extra browser --no-emit-project --no-hashes --format requirements-txt -o /tmp/requirements-browser.txt
+          uvx pip-audit==2.10.1 --no-deps --disable-pip -r /tmp/requirements-browser.txt \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
       - name: ShellCheck deploy & workflow scripts
         run: |
@@ -67,6 +74,8 @@ jobs:
             deploy/uninstall.sh \
             deploy/verify.sh \
             deploy/打包-导入包.sh \
+            deploy/*.command \
+            .husky/pre-commit \
             scripts/preflight.sh \
             scripts/worktree.sh \
             mac_agent/build.sh
@@ -80,7 +89,6 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -136,7 +144,7 @@ jobs:
           print('WITH_BROWSER=1 ok:', importlib.metadata.version('magnet-harvester'))
           "
 
-      - name: Publish multi-arch image to GHCR on main push
+      - name: Verify multi-arch build (amd64/arm64) on main push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
         with:

@@ -72,12 +72,12 @@ body=$(curl -fsS --max-time 6 "$BASE_URL/api/health" 2>/dev/null || true)
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "$BASE_URL/" 2>/dev/null || echo 000)
 [ "$code" = "200" ] && ok "Web UI / 返回 200" || bad "Web UI / 返回 $code"
 
-# 5. API Key 鉴权契约：查 /api/auth 与受保护写接口（而非公开只读接口 /api/items）
+# 5. API Key 鉴权契约：查 /api/auth 与受保护写接口（兼容 trusted 与 strict 双模式契约）
 KEY=$(read_env_key API_KEY)
 if [ -n "$KEY" ]; then
   auth_valid=$(curl -fsS --max-time 5 -H "X-API-Key: $KEY" "$BASE_URL/api/auth" 2>/dev/null || true)
-  if printf '%s' "$auth_valid" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("key")=="valid" and d.get("write") is True else 1)' 2>/dev/null; then
-    ok "GET /api/auth（带 X-API-Key）返回 key=valid 且 write=true"
+  if printf '%s' "$auth_valid" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d.get("mode"); k=d.get("key"); ok=d.get("write") is True and ((m=="trusted" and k=="not_required") or (m=="strict" and k=="valid")); sys.exit(0 if ok else 1)' 2>/dev/null; then
+    ok "GET /api/auth（带 X-API-Key）返回 write=true（mode/key 契约匹配）"
   else
     bad "GET /api/auth（带 X-API-Key）校验失败：$auth_valid"
   fi

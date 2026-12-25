@@ -36,7 +36,7 @@ run_py() {
   if [[ -n "$PYTHON" ]]; then
     "$PYTHON" "$@"
   else
-    uv run --locked python "$@"
+    uv run --extra dev --extra browser --locked python "$@"
   fi
 }
 
@@ -48,16 +48,16 @@ run_ruff() {
   elif [[ -n "$PYTHON" ]]; then
     "$PYTHON" -m ruff "$@"
   else
-    uv run --locked ruff "$@"
+    uv run --extra dev --extra browser --locked ruff "$@"
   fi
 }
 
 step() { printf '\n==> %s\n' "$1"; }
 
-TARGETS=(magnet_harvester tests)
+TARGETS=(magnet_harvester tests run.py scripts deploy/lib_env.py)
 
 if [[ "$MODE" == staged ]]; then
-  STAGED="$(git diff --cached --name-only --diff-filter=ACM -- magnet_harvester tests)"
+  STAGED="$(git diff --cached --name-only --diff-filter=ACM -- magnet_harvester tests run.py scripts deploy/lib_env.py)"
   TARGETS=()
   while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -66,7 +66,7 @@ if [[ "$MODE" == staged ]]; then
     esac
   done <<< "$STAGED"
   if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    echo "no staged Python files under magnet_harvester/ or tests/"
+    echo "no staged Python files"
     exit 0
   fi
 fi
