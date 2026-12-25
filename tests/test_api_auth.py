@@ -182,3 +182,29 @@ class TestAPIKeyAuth:
             headers={"X-API-Key": "café-key".encode("latin-1")},
         )
         assert r.status_code == 401  # 当前实现: 500（TypeError 未捕获）
+
+    def test_auth_fail_limiter_works_across_event_loops_and_resets(self, monkeypatch):
+        """跨多个独立 event loop 触发认证失败不应出现 asyncio.Lock 绑定冲突，且限流与重置生效。"""
+        from limits import RateLimitItemPerMinute
+
+        from magnet_harvester.utils import auth as auth_mod
+
+        monkeypatch.setattr(settings, "AUTH_MODE", "strict")
+        monkeypatch.setattr(settings, "ALLOW_INSECURE_WRITE_API", False)
+        monkeypatch.setattr(auth_mod, "_AUTH_FAIL_LIMIT", RateLimitItemPerMinute(2))
+        monkeypatch.setattr(assembly_module, "MagnetCrawler", _FakeCrawler)
+        monkeypatch.setattr(assembly_module, "Aria2BridgeClient", _FakeQbit)
+        monkeypatch.setattr(assembly_module, "QBitSyncLoop", _FakeSyncLoop)
+        monkeypatch.setattr(assembly_module, "WSBroadcaster", _FakeBroadcaster)
+
+        statuses = []
+        for _ in range(3):
+            with asgi_client(app) as c:
+                c.app.state.ctx.runtime.api_key = "test-secret-key-123"
+                statuses.append(c.get("/api/config").status_code)
+        assert statuses == [401, 401, 429]
+
+        auth_mod.reset_auth_rate_limiter()
+        with asgi_client(app) as c:
+            c.app.state.ctx.runtime.api_key = "test-secret-key-123"
+            assert c.get("/api/config").status_code == 401

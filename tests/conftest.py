@@ -10,3 +10,15 @@ import os
 from pathlib import Path
 
 os.environ["ENV_FILE"] = str(Path(__file__).with_name("_no_env_for_tests"))
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_auth_rate_limiter():
+    """隔离各测试的认证失败限流计数，防止跨用例共享窗口。"""
+    from magnet_harvester.utils.auth import reset_auth_rate_limiter
+
+    reset_auth_rate_limiter()
+    yield
+    reset_auth_rate_limiter()

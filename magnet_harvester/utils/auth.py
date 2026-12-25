@@ -18,8 +18,8 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, status
 from limits import RateLimitItemPerMinute
-from limits.aio.storage import MemoryStorage
-from limits.aio.strategies import MovingWindowRateLimiter
+from limits.storage import MemoryStorage
+from limits.strategies import MovingWindowRateLimiter
 
 from magnet_harvester.config import read_secret, settings
 
@@ -40,9 +40,7 @@ _auth_fail_limiter = MovingWindowRateLimiter(_auth_fail_storage)
 
 def reset_auth_rate_limiter() -> None:
     """测试辅助：清空内存中的认证失败限流窗口。"""
-    global _auth_fail_storage, _auth_fail_limiter
-    _auth_fail_storage = MemoryStorage()
-    _auth_fail_limiter = MovingWindowRateLimiter(_auth_fail_storage)
+    _auth_fail_storage.reset()
 
 
 def auth_mode_of(value: object) -> str:
@@ -375,7 +373,7 @@ async def require_api_key(request: Request) -> None:
         )
 
     # 仅对失败密钥尝试计数限流（limits 滑动窗口），避免 Docker NAT 误杀正常请求
-    allowed = await _auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(request))
+    allowed = _auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(request))
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
