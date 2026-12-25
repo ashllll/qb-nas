@@ -24,7 +24,7 @@ Use the glossary's vocabulary when a domain concept exists in `CONTEXT.md`. For 
 
 - Magnet item
 - Crawl pipeline
-- qB lifecycle
+- Download lifecycle
 - Classification helper rules
 - Local classification
 - Download state sync

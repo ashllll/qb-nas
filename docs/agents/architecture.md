@@ -35,19 +35,23 @@
 | `site_walker.py`   | 多页 BFS、每站节奏、去重、SPA 壳页升级                                                                                         |
 | `page_fetch.py`    | 单页抓取、HTTP/浏览器路径、SSRF 准入、每站限速与重试                                                                           |
 | `jobs.py`          | `JobStore` / `AsyncJobStore` — 采集任务、事件、恢复与清理                                                                      |
+| `db.py`            | `SQLiteDatabase` — 统一 SQLAlchemy 2.x Async + aiosqlite 引擎容器与写锁串行化                                                   |
 | `aria2_client.py`  | fnOS Aria2 桥接提交、GID 持久化与状态同步                                                                                      |
+| `paths.py`         | `APP_ROOT` / `resolve_app_path()` 单一路径解析                                                                                 |
+| `version.py`       | 单源版本解析（`importlib.metadata` → `pyproject.toml`）                                                                        |
+| `crawl_cli.py`     | 独立取页 CLI 入口                                                                                                              |
 | `magnet_parser.py` | 磁力链接提取（正则 + Base64）                                                                                                  |
 | `pipeline.py`      | `HarvestPipeline` — 采集 → 分类 → 下载编排                                                                                     |
 | `store.py`         | `ItemStore` protocol + `InMemoryItemStore` / `SQLiteItemStore`（索引、keyset 分页、`get_many`）                                |
 | `bus.py`           | `MessageBus` 事件系统；`NullBus` 用于测试                                                                                      |
 | `transitions.py`   | `DiscoveryTransitions` / `ClassificationTransitions` / `DownloadTransitions` — 状态变更 + 事件                                 |
-| `errors.py`        | `ErrorHandler` — 去重的结构化错误聚合                                                                                          |
-| `classifier/`      | 本地规则链（KeywordRule → StudioRule → FallbackRule）                                                                          |
+| `errors.py`        | `ErrorHandler` — 去重的结构化错误聚合（含凭据脱敏）                                                                            |
+| `classifier/`      | 本地规则链（KeywordRule → StudioRule → FallbackRule）与 `limits.py` 输入裁剪                                                   |
 | `qbit_client/`     | aria2 链路复用的状态映射（`mapper.py`）、路径安全（`paths.py`）与统计（`stats.py`）                                            |
-| `services/`        | `QBitSyncLoop`、`UserActionExecutor`、`ItemQueryExecutor`、`ObservabilitySnapshot`、`IngestService`、`SiteAuth`、`SystemStats` |
+| `services/`        | `QBitSyncLoop`、`UserActionExecutor`、`ItemQueryExecutor`、`ObservabilitySnapshot`、`IngestService`、`SiteAuth`、`SystemStats`、`TrackerService` |
 | `context/`         | `AppContext` 依赖容器 + `QBitRuntime` 热替换适配器                                                                             |
-| `api/`             | REST 路由、WebSocket 广播器、静态页路由                                                                                        |
-| `utils/`           | `url_validator`（SSRF）、`auth`、`bg_tasks`、`serializers`、`timeutil`、`infohash`                                             |
+| `api/`             | REST 路由、WebSocket 广播器、静态页路由、安全中间件与统一错误契约                                                              |
+| `utils/`           | `url_validator`（SSRF）、`auth`、`bg_tasks`、`serializers`、`timeutil`、`infohash`、`atomic_io`、`torrent`                     |
 
 ## Classification rule chain
 
@@ -79,17 +83,17 @@ qb-nas/
 ├── static/                             # 无构建步骤的单页 UI
 ├── mac_agent/                          # macOS 菜单栏剪贴板代理（Swift）
 ├── deploy/                             # install.sh / verify.sh / uninstall.sh / Dockerfile
-├── doc/  docs/                         # 历史规格、ADR、验收记录、架构资产
+├── docs/                               # 历史规格、ADR、验收记录、架构资产
 ├── scripts/                            # preflight.sh、worktree.sh、smoke_production.py、bench_crawl_parse.py
 ├── magnet_harvester/
-│   ├── main.py  assembly.py  config.py  models.py  errors.py  logger.py
-│   ├── crawler.py  site_walker.py  page_fetch.py  dynamic_page.py  magnet_sources.py
-│   ├── jobs.py  pipeline.py  transitions.py  store.py  bus.py  magnet_parser.py
+│   ├── main.py  assembly.py  config.py  models.py  errors.py  logger.py  db.py  paths.py  version.py
+│   ├── crawler.py  site_walker.py  page_fetch.py  dynamic_page.py  magnet_sources.py  crawl_cli.py
+│   ├── aria2_client.py  jobs.py  pipeline.py  transitions.py  store.py  bus.py  magnet_parser.py
 │   ├── api/ routes.py  ingest_routes.py  websocket.py  pages.py  security.py  error_contract.py
-│   ├── classifier/ local_classifier.py  rule.py  keyword_recognizer.py  studio_recognizer.py  fallback.py
+│   ├── classifier/ local_classifier.py  rule.py  keyword_recognizer.py  studio_recognizer.py  fallback.py  limits.py
 │   ├── qbit_client/ mapper.py  paths.py  stats.py
-│   ├── services/ ingest.py  qbit_sync.py  site_auth.py  observability.py  user_actions.py  item_queries.py  stats.py  probe.py
+│   ├── services/ ingest.py  qbit_sync.py  site_auth.py  observability.py  user_actions.py  item_queries.py  stats.py  probe.py  trackers.py
 │   ├── context/app_context.py
-│   └── utils/ auth.py  url_validator.py  serializers.py  bg_tasks.py  timeutil.py  infohash.py
+│   └── utils/ auth.py  url_validator.py  serializers.py  bg_tasks.py  timeutil.py  infohash.py  atomic_io.py  torrent.py
 └── tests/                              # pytest + pytest-asyncio；具体数量以 CI 输出为准
 ```
