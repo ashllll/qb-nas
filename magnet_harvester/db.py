@@ -92,7 +92,8 @@ class SQLiteDatabase:
         self._async_write_lock: asyncio.Lock | None = None
         self._async_init_lock: asyncio.Lock | None = None
         self._wal_configured = False
-        self._initialized_schemas: set[str] = set()
+        self._sync_initialized_schemas: set[str] = set()
+        self._async_initialized_schemas: set[str] = set()
 
     @property
     def is_memory(self) -> bool:
@@ -107,6 +108,8 @@ class SQLiteDatabase:
             self._async_loop = loop
             self._async_write_lock = asyncio.Lock()
             self._async_init_lock = asyncio.Lock()
+            if self._is_memory:
+                self._async_initialized_schemas.clear()
             if old_engine is not None:
                 try:
                     old_engine.sync_engine.dispose()
@@ -186,11 +189,22 @@ class SQLiteDatabase:
                 conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             self._wal_configured = True
 
-    def mark_schema_initialized(self, name: str) -> None:
-        self._initialized_schemas.add(name)
+    def mark_schema_initialized(self, name: str, *, mode: str = "both") -> None:
+        """记录 schema 已初始化；:memory: 模式下 sync/async 引擎独立，严格隔离各自标记。"""
+        if not self._is_memory or mode == "both":
+            self._sync_initialized_schemas.add(name)
+            self._async_initialized_schemas.add(name)
+        elif mode == "sync":
+            self._sync_initialized_schemas.add(name)
+        elif mode == "async":
+            self._async_initialized_schemas.add(name)
+        else:
+            raise ValueError(f"未知 schema 模式: {mode}")
 
-    def is_schema_initialized(self, name: str) -> bool:
-        return name in self._initialized_schemas
+    def is_schema_initialized(self, name: str, *, mode: str = "async") -> bool:
+        if mode == "sync":
+            return name in self._sync_initialized_schemas
+        return name in self._async_initialized_schemas
 
     @asynccontextmanager
     async def read_tx(self) -> AsyncIterator[AsyncConnection]:
@@ -243,6 +257,8 @@ class SQLiteDatabase:
         engine = self._async_engine
         self._async_engine = None
         self._async_loop = None
+        if self._is_memory:
+            self._async_initialized_schemas.clear()
         if engine is not None:
             await engine.dispose()
         self.dispose_sync()
@@ -251,5 +267,7 @@ class SQLiteDatabase:
         with self._init_lock:
             engine = self._sync_engine
             self._sync_engine = None
+            if self._is_memory:
+                self._sync_initialized_schemas.clear()
         if engine is not None:
             engine.dispose()

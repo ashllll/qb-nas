@@ -200,3 +200,50 @@ def test_ws_auth_failure_never_logs_the_key(app_ctx, caplog):
         code, _ = _connect_expect_close(client, "/ws", payload={"type": "auth", "api_key": BAD_KEY})
     assert code == 4401
     assert SECRET not in caplog.text
+
+
+def test_ws_strict_auth_failure_rate_limited(app_ctx, monkeypatch):
+    """BE-5: /ws 连续鉴权失败复用滑动窗口限流，超限返回 4429 auth_rate_limited。"""
+    from limits import RateLimitItemPerMinute
+
+    from magnet_harvester.utils import auth as auth_mod
+
+    monkeypatch.setattr(auth_mod, "_AUTH_FAIL_LIMIT", RateLimitItemPerMinute(3))
+    auth_mod.reset_auth_rate_limiter()
+    try:
+        app, ctx = app_ctx
+        ctx.runtime.api_key = SECRET
+        client = TestClient(app)
+
+        for _ in range(3):
+            code, reason = _connect_expect_close(
+                client, "/ws", payload={"type": "auth", "api_key": BAD_KEY}
+            )
+            assert code == 4401
+            assert reason == "api_key_invalid"
+
+        code, reason = _connect_expect_close(
+            client, "/ws", payload={"type": "auth", "api_key": BAD_KEY}
+        )
+        assert code == 4429
+        assert reason == "auth_rate_limited"
+    finally:
+        auth_mod.reset_auth_rate_limiter()
+
+
+def test_ws_preauth_connection_cap_enforced_before_accept(app_ctx):
+    """BE-5: 超过 max_connections 时，握手/认证前即拒绝新连接，不进入 8s 首帧等待。"""
+    app, ctx = app_ctx
+    ctx.runtime.api_key = SECRET
+    broadcaster = ctx.app_services.broadcaster
+    broadcaster._max_connections = 1
+
+    # 模拟已有 1 个预认证连接占用槽位
+    assert broadcaster.try_acquire_preauth() is True
+    try:
+        client = TestClient(app)
+        code, reason = _connect_expect_close(client, "/ws")
+        assert code == 1013
+        assert reason == "too many connections"
+    finally:
+        broadcaster.release_preauth()

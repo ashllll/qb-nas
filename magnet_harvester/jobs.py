@@ -335,10 +335,10 @@ class JobStore:
             conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS idx_crawl_jobs_status ON crawl_jobs(status)"
             )
-        self._db.mark_schema_initialized(_SCHEMA_KEY)
+        self._db.mark_schema_initialized(_SCHEMA_KEY, mode="sync")
 
     async def ensure_schema(self) -> None:
-        if self._db.is_schema_initialized(_SCHEMA_KEY):
+        if self._db.is_schema_initialized(_SCHEMA_KEY, mode="async"):
             return
         async with self._db.write_tx() as conn:
             await conn.exec_driver_sql(self._create_jobs_sql())
@@ -359,7 +359,7 @@ class JobStore:
             await conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS idx_crawl_jobs_status ON crawl_jobs(status)"
             )
-        self._db.mark_schema_initialized(_SCHEMA_KEY)
+        self._db.mark_schema_initialized(_SCHEMA_KEY, mode="async")
 
     # ── 原生异步接口（SQLAlchemy 2.x Core Async）──────────────
 

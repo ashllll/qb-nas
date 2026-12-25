@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import secrets
 from typing import Any
 
@@ -23,6 +22,8 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from magnet_harvester.logger import redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -74,13 +75,6 @@ _STATUS_META: dict[int, tuple[str, str]] = {
     ),
 }
 
-# 用户/日志里都不许出现的凭据形态
-_SECRET_PATTERNS = (
-    re.compile(r"(api_key=)[^&\s\"']+", re.IGNORECASE),
-    re.compile(r"(x-api-key\s*[:=]\s*)[^\s,;\"']+", re.IGNORECASE),
-    re.compile(r"(authorization\s*[:=]\s*)[^\s,;\"']+", re.IGNORECASE),
-)
-
 _LEGACY_401_DETAILS = {
     "invalid or missing api key",
     "unauthorized",
@@ -90,10 +84,7 @@ _LEGACY_401_DETAILS = {
 
 def redact(text: str) -> str:
     """去掉错误消息里可能出现的凭据，其余原样保留（原因不能被一起删掉）。"""
-    result = str(text or "")
-    for pattern in _SECRET_PATTERNS:
-        result = pattern.sub(r"\1***", result)
-    return result
+    return redact_secrets(str(text or ""))
 
 
 def _meta(status_code: int) -> tuple[str, str]:

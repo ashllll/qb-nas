@@ -335,14 +335,20 @@ def cross_origin_payload() -> dict[str, str]:
     return {
         "detail": "跨源请求被拒绝",
         "code": "cross_origin_blocked",
-        "hint": "写操作只能从 NAS 页面本身发起。程序调用请直接请求 API（不带浏览器 Origin）。",
+        "hint": "写操作只能从 NAS 页面本身发起。程序调用请直接请求 API（不带浏览器 Origin）；"
+        "若通过 HTTPS 反向代理访问，请在 config/.env 配置 TRUSTED_PROXY_IPS 或 CORS_ALLOWED_ORIGINS。",
     }
 
 
-def _rate_limit_key(request: Request) -> str:
-    client = getattr(request, "client", None)
+def _rate_limit_key(connection: object) -> str:
+    client = getattr(connection, "client", None)
     host = getattr(client, "host", None) or "unknown"
     return f"auth_fail:{host}"
+
+
+def check_auth_fail_rate_limit(connection: object) -> bool:
+    """记录一次失败的认证尝试；返回 False 表示已触发每分钟上限（防暴力爆破）。"""
+    return bool(_auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(connection)))
 
 
 async def require_api_key(request: Request) -> None:
@@ -375,8 +381,7 @@ async def require_api_key(request: Request) -> None:
         )
 
     # 仅对失败密钥尝试计数限流（limits 同步内存滑动窗口，线程安全且不绑定特定事件循环）
-    allowed = _auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(request))
-    if not allowed:
+    if not check_auth_fail_rate_limit(request):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={

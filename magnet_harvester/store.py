@@ -173,12 +173,16 @@ def _prefix_range_clause(prefix: str) -> tuple[str, dict[str, Any]]:
     clauses: list[str] = []
     params: dict[str, Any] = {}
     for idx, p in enumerate(variants):
-        hi = p[:-1] + chr(ord(p[-1]) + 1)
         lo_k = f"lo_{idx}"
-        hi_k = f"hi_{idx}"
-        clauses.append(f"(hash >= :{lo_k} AND hash < :{hi_k})")
         params[lo_k] = p
-        params[hi_k] = hi
+        last_cp = ord(p[-1])
+        if last_cp >= 0x10FFFF:
+            clauses.append(f"(hash >= :{lo_k})")
+        else:
+            hi = p[:-1] + chr(last_cp + 1)
+            hi_k = f"hi_{idx}"
+            clauses.append(f"(hash >= :{lo_k} AND hash < :{hi_k})")
+            params[hi_k] = hi
     return "(" + " OR ".join(clauses) + ")", params
 
 
@@ -981,6 +985,19 @@ class SQLiteItemStore:
         ddl = f"CREATE INDEX IF NOT EXISTS idx_magnet_items_sync ON magnet_items(hash) {desired}"
         return desired, ddl
 
+    @staticmethod
+    def _normalize_naive_timestamps_sql(column: str) -> str:
+        """幂等补齐历史遗留 naive UTC 时间戳的 +00:00 后缀，防止 newest 游标字典序死循环。"""
+        return (
+            f"UPDATE magnet_items "
+            f"SET {column} = REPLACE(SUBSTR({column}, 1, 11), ' ', 'T') || SUBSTR({column}, 12) || '+00:00' "
+            f"WHERE {column} IS NOT NULL AND LENGTH({column}) >= 19 "
+            f"AND SUBSTR({column}, 11, 1) IN ('T', ' ') "
+            f"AND INSTR(SUBSTR({column}, 12), '+') = 0 "
+            f"AND INSTR(SUBSTR({column}, 12), '-') = 0 "
+            f"AND INSTR(UPPER(SUBSTR({column}, 12)), 'Z') = 0"
+        )
+
     def _init_db_sync(self) -> None:
         with self._db.sync_write_tx() as conn:
             conn.exec_driver_sql(self._create_table_sql())
@@ -1011,10 +1028,12 @@ class SQLiteItemStore:
             if existing_idx is not None and desired not in (existing_idx[0] or ""):
                 conn.exec_driver_sql("DROP INDEX idx_magnet_items_sync")
             conn.exec_driver_sql(sync_ddl)
-        self._db.mark_schema_initialized(_SCHEMA_KEY)
+            conn.exec_driver_sql(self._normalize_naive_timestamps_sql("created_at"))
+            conn.exec_driver_sql(self._normalize_naive_timestamps_sql("updated_at"))
+        self._db.mark_schema_initialized(_SCHEMA_KEY, mode="sync")
 
     async def ensure_schema(self) -> None:
-        if self._db.is_schema_initialized(_SCHEMA_KEY):
+        if self._db.is_schema_initialized(_SCHEMA_KEY, mode="async"):
             return
         async with self._db.write_tx() as conn:
             await conn.exec_driver_sql(self._create_table_sql())
@@ -1046,7 +1065,9 @@ class SQLiteItemStore:
             if existing_idx is not None and desired not in (existing_idx[0] or ""):
                 await conn.exec_driver_sql("DROP INDEX idx_magnet_items_sync")
             await conn.exec_driver_sql(sync_ddl)
-        self._db.mark_schema_initialized(_SCHEMA_KEY)
+            await conn.exec_driver_sql(self._normalize_naive_timestamps_sql("created_at"))
+            await conn.exec_driver_sql(self._normalize_naive_timestamps_sql("updated_at"))
+        self._db.mark_schema_initialized(_SCHEMA_KEY, mode="async")
 
     # ── 行 ↔ 对象 ────────────────────────────
 

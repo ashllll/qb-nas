@@ -98,14 +98,14 @@ class Aria2BridgeClient:
 
     async def _ensure_schema(self) -> SQLiteDatabase:
         db = self._ensure_db()
-        if not db.is_schema_initialized(_SCHEMA_KEY):
+        if not db.is_schema_initialized(_SCHEMA_KEY, mode="async"):
             async with db.write_tx() as conn:
                 await conn.exec_driver_sql(
                     "CREATE TABLE IF NOT EXISTS aria2_bindings ("
                     "endpoint TEXT NOT NULL, hash TEXT NOT NULL, gid TEXT, "
                     "complete INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(endpoint, hash))"
                 )
-            db.mark_schema_initialized(_SCHEMA_KEY)
+            db.mark_schema_initialized(_SCHEMA_KEY, mode="async")
         return db
 
     async def _read_query(self, sql: str, params: dict[str, Any]) -> list[tuple]:
@@ -253,6 +253,8 @@ class Aria2BridgeClient:
         normalized = normalize_infohash(hash_key)
         if not normalized:
             return False
+        if self.config.rpc_url and self.config.secret:
+            self.config.validate()
         async with self._submit_lock:
             matched = await self._write_query(
                 "DELETE FROM aria2_bindings WHERE endpoint=:ep AND hash=:h AND gid IS NULL RETURNING hash",
@@ -391,7 +393,8 @@ class Aria2BridgeClient:
         )
         snapshot: dict = {}
         removed: set[str] = set()
-        completed: list[tuple[str, str]] = []
+        newly_removed: list[tuple[str, str]] = []
+        newly_completed: list[tuple[str, str]] = []
         tasks: dict[str, dict] = {}
 
         needed_gids = {gid for _, gid, terminal in rows if terminal == 0}
@@ -419,12 +422,16 @@ class Aria2BridgeClient:
                 if str(exc) != f"GID#{gid} is not found":
                     raise
                 removed.add(hash_key)
+                if terminal != 2:
+                    newly_removed.append((hash_key, gid))
                 continue
             if not isinstance(task, dict) or task.get("gid") != gid:
                 raise RuntimeError("fnOS 返回的任务身份不匹配")
             state = task.get("status")
             if state == "removed":
                 removed.add(hash_key)
+                if terminal != 2:
+                    newly_removed.append((hash_key, gid))
                 continue
             if state not in statuses:
                 raise RuntimeError("fnOS 返回未知任务状态")
@@ -446,25 +453,34 @@ class Aria2BridgeClient:
                     else None,
                 }
             }
-            if state == "complete":
-                completed.append((hash_key, gid))
-        for hash_key, gid, _ in rows:
-            if hash_key in removed:
-                matched = await self._write_query(
-                    "UPDATE aria2_bindings SET complete=2 "
-                    "WHERE endpoint=:ep AND hash=:h AND gid=:gid RETURNING hash",
-                    {"ep": self.config.rpc_url, "h": hash_key, "gid": gid},
-                )
-                if not matched:
-                    removed.discard(hash_key)
-        for hash_key, gid in completed:
-            matched = await self._write_query(
-                "UPDATE aria2_bindings SET complete=1 "
-                "WHERE endpoint=:ep AND hash=:h AND gid=:gid RETURNING hash",
-                {"ep": self.config.rpc_url, "h": hash_key, "gid": gid},
-            )
-            if not matched:
-                snapshot.pop(hash_key, None)
+            if state == "complete" and terminal != 1:
+                newly_completed.append((hash_key, gid))
+
+        # 仅持久化本轮真正发生终态跃迁的行，并在单一写事务中批量提交，
+        # 彻底消除对历史已完成/已删除任务的每 2s 重复 SQLite 写放大。
+        if newly_removed or newly_completed:
+            db = await self._ensure_schema()
+            async with db.write_tx() as conn:
+                for hash_key, gid in newly_removed:
+                    res = await conn.execute(
+                        text(
+                            "UPDATE aria2_bindings SET complete=2 "
+                            "WHERE endpoint=:ep AND hash=:h AND gid=:gid RETURNING hash"
+                        ),
+                        {"ep": self.config.rpc_url, "h": hash_key, "gid": gid},
+                    )
+                    if not res.fetchall():
+                        removed.discard(hash_key)
+                for hash_key, gid in newly_completed:
+                    res = await conn.execute(
+                        text(
+                            "UPDATE aria2_bindings SET complete=1 "
+                            "WHERE endpoint=:ep AND hash=:h AND gid=:gid RETURNING hash"
+                        ),
+                        {"ep": self.config.rpc_url, "h": hash_key, "gid": gid},
+                    )
+                    if not res.fetchall():
+                        snapshot.pop(hash_key, None)
         return snapshot, removed
 
     def get_stats(self) -> dict:

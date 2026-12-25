@@ -409,3 +409,87 @@ def test_add_raises_instead_of_silently_dropping_on_write_failure(tmp_path):
 
     with pytest.raises((sqlite3.OperationalError, SAOperationalError)):
         store.add(item)
+
+
+async def test_in_memory_db_async_store_and_jobs_initialize_schema():
+    """BE-2: SQLiteDatabase(':memory:') 同步初始化后，async 连接仍能自动建表不报 no such table。"""
+    from magnet_harvester.db import SQLiteDatabase
+    from magnet_harvester.jobs import AsyncJobStore, JobStore
+
+    db = SQLiteDatabase(":memory:")
+    store = SQLiteItemStore(":memory:", db=db)
+    jobs = AsyncJobStore(JobStore(":memory:", db=db))
+
+    assert await store.a_count() == 0
+    item = MagnetItem(
+        hash="E" * 40,
+        name="InMemory Async Item",
+        magnet=f"magnet:?xt=urn:btih:{'E' * 40}",
+        category="电影",
+    )
+    assert await store.a_add(item) is True
+    assert await store.a_count() == 1
+    assert (await store.a_stats()).by_category["电影"] == 1
+    assert await jobs.list() == []
+    await db.dispose()
+
+
+async def test_legacy_naive_timestamps_migrated_and_newest_pagination_terminates(tmp_path):
+    """BE-4: 旧库 naive 时间戳迁移为 +00:00，order='newest' 游标分页不重复、不死循环。"""
+    import sqlite3
+
+    db_file = tmp_path / "legacy.db"
+    # 先用 store 建表，再直接注入旧格式 naive 时间戳行
+    store1 = SQLiteItemStore(db_file)
+    await store1._db.dispose()
+
+    con = sqlite3.connect(db_file)
+    try:
+        for idx, h in enumerate(("1" * 40, "2" * 40, "3" * 40)):
+            con.execute(
+                """
+                INSERT INTO magnet_items
+                    (hash, name, magnet, status, progress, created_at, updated_at)
+                VALUES (?, ?, ?, 'pending', 0.0, ?, ?)
+                """,
+                (
+                    h,
+                    f"Legacy {idx}",
+                    f"magnet:?xt=urn:btih:{h}",
+                    f"2026-11-01T08:13:3{idx}.123456",
+                    f"2026-11-01T08:13:3{idx}.123456",
+                ),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+    # 重新打开触发迁移，并验证异步游标分页严格推进且无重复
+    store2 = SQLiteItemStore(db_file)
+    seen: list[str] = []
+    cursor = None
+    for _ in range(10):
+        _, page, next_cursor, _ = await store2.a_query_items_page(
+            order="newest", limit=1, cursor=cursor
+        )
+        for item in page:
+            assert item.updated_at.tzinfo is not None
+            assert item.updated_at.isoformat().endswith("+00:00")
+            assert item.hash not in seen
+            seen.append(item.hash)
+        if not next_cursor:
+            break
+        cursor = next_cursor
+    assert len(seen) == 3
+    assert set(seen) == {"1" * 40, "2" * 40, "3" * 40}
+    await store2._db.dispose()
+
+
+def test_prefix_range_clause_handles_max_unicode_codepoint():
+    """BE-18: 最大 Unicode 码点前缀不会触发 chr(0x110000) ValueError。"""
+    from magnet_harvester.store import _prefix_range_clause
+
+    clause, params = _prefix_range_clause("\U0010ffff")
+    assert "hash >= :lo_0" in clause
+    assert "hi_0" not in params
+    assert params["lo_0"] == "\U0010ffff"

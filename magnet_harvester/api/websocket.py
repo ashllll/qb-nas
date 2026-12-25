@@ -17,7 +17,11 @@ from starlette.websockets import WebSocketState
 
 from magnet_harvester.bus import Event, MessageBus
 from magnet_harvester.store import ItemStore
-from magnet_harvester.utils.auth import expected_api_key, resolve_auth
+from magnet_harvester.utils.auth import (
+    check_auth_fail_rate_limit,
+    expected_api_key,
+    resolve_auth,
+)
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 from magnet_harvester.utils.serializers import item_payload
 
@@ -68,7 +72,19 @@ class WSBroadcaster:
         self._task_manager = task_manager
         self._clients: dict[WebSocket, _Client] = {}
         self._active_ws: set[WebSocket] = set()
+        self._preauth_count: int = 0
         bus.subscribe(None, self._on_event)
+
+    def try_acquire_preauth(self) -> bool:
+        """在认证握手前预占连接槽位，避免未认证连接泛洪占满协程/FD。"""
+        if len(self._clients) + self._preauth_count >= self._max_connections:
+            return False
+        self._preauth_count += 1
+        return True
+
+    def release_preauth(self) -> None:
+        if self._preauth_count > 0:
+            self._preauth_count -= 1
 
     def add(self, ws: WebSocket):
         """把已建好的连接登记为在线客户端，并启动独立发送协程。"""
@@ -110,6 +126,7 @@ class WSBroadcaster:
             try:
                 BGTaskManager.spawn(
                     self._close_ws(ws, 1001, "server shutting down"),
+                    task_manager=self._task_manager,
                     name="ws-shutdown-close",
                 )
             except RuntimeError:
@@ -118,9 +135,13 @@ class WSBroadcaster:
     async def aclose(self) -> None:
         """优雅关服异步入口：先关闭全部 WebSocket 连接再清理订阅。"""
         self._bus.unsubscribe(None, self._on_event)
-        sockets = list(self._clients)
+        clients = list(self._clients.values())
+        sockets = [client.ws for client in clients]
+        senders = [client.sender for client in clients if client.sender is not None]
         for ws in sockets:
             self.remove(ws)
+        if senders:
+            await asyncio.gather(*senders, return_exceptions=True)
         if sockets:
             await asyncio.gather(
                 *(self._close_ws(ws, 1001, "server shutting down") for ws in sockets),
@@ -326,7 +347,8 @@ class WSBroadcaster:
                     if isinstance(state, WebSocketState) and state != WebSocketState.CONNECTED:
                         failed = True
                         break
-                    await asyncio.wait_for(client.ws.send_text(data), timeout=_SEND_TIMEOUT)
+                    async with asyncio.timeout(_SEND_TIMEOUT):
+                        await client.ws.send_text(data)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -351,7 +373,11 @@ class WSBroadcaster:
         self._detach(client)
         if client.sender is not None:
             client.sender.cancel()
-        BGTaskManager.spawn(self._close_ws(client.ws, _CLOSE_SLOW, reason), name="ws-close-slow")
+        BGTaskManager.spawn(
+            self._close_ws(client.ws, _CLOSE_SLOW, reason),
+            task_manager=self._task_manager,
+            name="ws-close-slow",
+        )
 
     @staticmethod
     async def _close_ws(ws: WebSocket, code: int, reason: str) -> None:
@@ -368,7 +394,10 @@ class WSBroadcaster:
         """
         if not already_accepted:
             await ws.accept()
-        if len(self._clients) >= self._max_connections and ws not in self._clients:
+        if (
+            len(self._clients) + self._preauth_count >= self._max_connections
+            and ws not in self._clients
+        ):
             log.warning("WebSocket 连接数达到上限（%d），拒绝新连接", self._max_connections)
             await self._close_ws(ws, _CLOSE_SLOW, "too many connections")
             return
@@ -394,7 +423,7 @@ class WSBroadcaster:
                 except asyncio.TimeoutError:
                     # 5 分钟无消息 → 僵尸连接，主动关闭
                     log.info("WebSocket 空闲超时（5 分钟），关闭连接")
-                    await ws.close(code=1000, reason="idle timeout")
+                    await self._close_ws(ws, 1000, "idle timeout")
                     break
                 except WebSocketDisconnect:
                     break
@@ -408,7 +437,18 @@ class WSBroadcaster:
         except WebSocketDisconnect:
             pass
         finally:
-            self.remove(ws)
+            client = self._clients.pop(ws, None)
+            self._active_ws.discard(ws)
+            if client is not None and client.sender is not None:
+                client.sender.cancel()
+                current = asyncio.current_task()
+                try:
+                    await client.sender
+                except asyncio.CancelledError:
+                    if current is not None and current.cancelling():
+                        raise
+                except Exception:
+                    pass
 
     async def handle_client_message(self, ws: WebSocket, raw: str) -> None:
         """Handle lightweight client control messages."""
@@ -572,54 +612,81 @@ async def websocket_endpoint(ws: WebSocket):
             log.debug("ws.close 失败（连接可能已断开）", exc_info=True)
         return
 
-    expected = expected_api_key(ws)
-    # 必须先 accept：握手阶段直接 close 会被浏览器当成 1006/403，
-    # 界面就分不清「没带 key」「key 不对」「服务端没配 key」。
-    await ws.accept()
-    if not auth.ws_allowed:
-        reason = "auth_not_configured" if auth.reason == "no_key_configured" else auth.reason
-        log.warning("WebSocket 连接被拒绝（fail-closed）：%s", reason)
-        try:
-            await ws.close(code=4401, reason=reason)
-        except Exception:
-            log.debug("ws.close 失败（连接可能已断开）", exc_info=True)
-        return
-    if auth.ws_requires_key and not auth.trusted:
-        frame_key, _frame_type = await _first_frame_api_key(ws)
-        # 是否"带过 key"决定原因是 api_key_invalid 还是 api_key_missing
-        supplied_any = bool(frame_key)
-        if not _key_matches(frame_key, expected):
-            reason = "api_key_invalid" if supplied_any else "api_key_missing"
-            # 只记原因，绝不记 key
-            log.warning("WebSocket 鉴权失败：%s", reason)
+    app_services = getattr(ctx, "app_services", None)
+    broadcaster = getattr(app_services, "broadcaster", None)
+    preauth_acquired = False
+    try_acquire = getattr(broadcaster, "try_acquire_preauth", None)
+    release_preauth = getattr(broadcaster, "release_preauth", None)
+    if callable(try_acquire):
+        if not try_acquire():
+            log.warning("WebSocket 连接数达到上限，握手前拒绝新连接")
+            try:
+                await ws.close(code=_CLOSE_SLOW, reason="too many connections")
+            except Exception:
+                log.debug("ws.close 失败（连接可能已断开）", exc_info=True)
+            return
+        preauth_acquired = True
+
+    try:
+        expected = expected_api_key(ws)
+        # 必须先 accept：握手阶段直接 close 会被浏览器当成 1006/403，
+        # 界面就分不清「没带 key」「key 不对」「服务端没配 key」。
+        await ws.accept()
+        if not auth.ws_allowed:
+            reason = "auth_not_configured" if auth.reason == "no_key_configured" else auth.reason
+            log.warning("WebSocket 连接被拒绝（fail-closed）：%s", reason)
             try:
                 await ws.close(code=4401, reason=reason)
             except Exception:
                 log.debug("ws.close 失败（连接可能已断开）", exc_info=True)
             return
-    # 明确告诉界面这个连接要不要 key（不含凭据）；trusted 下即使服务端配了
-    # API_KEY，页面也不需要它，所以 auth_required 跟随 auth.required。
-    try:
-        await ws.send_text(
-            json.dumps(
-                {
-                    "type": "hello",
-                    "auth_required": auth.required,
-                    "mode": auth.mode,
-                },
-                ensure_ascii=False,
-            )
-        )
-    except Exception:
-        log.debug("hello 发送失败（连接可能已断开）", exc_info=True)
-        return
-    app_services = getattr(ctx, "app_services", None)
-    broadcaster = getattr(app_services, "broadcaster", None)
-    if broadcaster:
-        await broadcaster.handle_connection(ws, already_accepted=True)
-    else:
-        log.error("WebSocket 连接被拒绝：broadcaster 未初始化")
+        if auth.ws_requires_key and not auth.trusted:
+            frame_key, _frame_type = await _first_frame_api_key(ws)
+            # 是否"带过 key"决定原因是 api_key_invalid 还是 api_key_missing
+            supplied_any = bool(frame_key)
+            if not _key_matches(frame_key, expected):
+                if not check_auth_fail_rate_limit(ws):
+                    log.warning("WebSocket 鉴权失败次数过多，触发限流")
+                    try:
+                        await ws.close(code=4429, reason="auth_rate_limited")
+                    except Exception:
+                        log.debug("ws.close 失败（连接可能已断开）", exc_info=True)
+                    return
+                reason = "api_key_invalid" if supplied_any else "api_key_missing"
+                # 只记原因，绝不记 key
+                log.warning("WebSocket 鉴权失败：%s", reason)
+                try:
+                    await ws.close(code=4401, reason=reason)
+                except Exception:
+                    log.debug("ws.close 失败（连接可能已断开）", exc_info=True)
+                return
+        # 明确告诉界面这个连接要不要 key（不含凭据）；trusted 下即使服务端配了
+        # API_KEY，页面也不需要它，所以 auth_required 跟随 auth.required。
         try:
-            await ws.close(code=1011, reason="broadcaster not ready")
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "auth_required": auth.required,
+                        "mode": auth.mode,
+                    },
+                    ensure_ascii=False,
+                )
+            )
         except Exception:
-            log.debug("ws.close 失败（连接可能已断开）", exc_info=True)
+            log.debug("hello 发送失败（连接可能已断开）", exc_info=True)
+            return
+        if broadcaster:
+            if preauth_acquired and callable(release_preauth):
+                release_preauth()
+                preauth_acquired = False
+            await broadcaster.handle_connection(ws, already_accepted=True)
+        else:
+            log.error("WebSocket 连接被拒绝：broadcaster 未初始化")
+            try:
+                await ws.close(code=1011, reason="broadcaster not ready")
+            except Exception:
+                log.debug("ws.close 失败（连接可能已断开）", exc_info=True)
+    finally:
+        if preauth_acquired and callable(release_preauth):
+            release_preauth()
