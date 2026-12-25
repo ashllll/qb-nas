@@ -150,20 +150,28 @@
           </section>
           <section class="section">
             <h2 class="section-heading">种子导入</h2>
-            <div class="form-stack">
-              <label for="torrentFile">选择 .torrent 文件（最多 4 MiB）</label>
-              <input
-                id="torrentFile"
-                type="file"
-                accept=".torrent,application/x-bittorrent"
-              />
-              <label for="torrentUrl">或输入种子直链</label>
-              <input
-                id="torrentUrl"
-                type="url"
-                placeholder="https://example.com/file.torrent"
-              />
-              <p>
+            <div class="field-stack">
+              <div>
+                <label class="field-label" for="torrentFile"
+                  >选择 .torrent 文件（最多 4 MiB）</label
+                >
+                <input
+                  class="input"
+                  id="torrentFile"
+                  type="file"
+                  accept=".torrent,application/x-bittorrent"
+                />
+              </div>
+              <div>
+                <label class="field-label" for="torrentUrl">或输入种子直链</label>
+                <input
+                  class="input"
+                  id="torrentUrl"
+                  type="url"
+                  placeholder="https://example.com/file.torrent"
+                />
+              </div>
+              <p class="security-note">
                 解析种子后自动分类并提交下载中心，不下载种子文件本身。文件与链接二选一。
               </p>
               <button

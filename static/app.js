@@ -30,6 +30,8 @@ let nextCursor = null;
 let serverTotal = null;
 let serverCounts = null;
 let serverPaged = false;
+let serverFiltered = false;
+let itemsLoading = false;
 const apiClient = new MagnetApiClient({
   onUnauthorized: (error) => handleUnauthorized(error),
   onNetworkError: (error) => handleNetworkFailure(error),
@@ -76,6 +78,7 @@ const ingest = {
   batchJobId: "", // 批次提示条正在展示的任务
   batchDismissed: false,
   crawlActive: false, // 进度条是否正在跟随采集任务
+  activeJobIds: new Set(), // 本轮正在跟踪的活跃任务 ID（避免历史失败任务污染进度条收尾）
 };
 let itemsRefreshTimer = null;
 
@@ -225,6 +228,8 @@ function connectWS() {
 
   const onOpen = () => {
     if (ws !== sock) return;
+    clearTimeout(wsReconnectBackoffTimer);
+    wsReconnectBackoffTimer = null;
     wsLastMessageAt = Date.now();
     wsAuthed = false;
     // 浏览器 WebSocket API 无法自定义请求头：先发一帧认证，Key 不落在 URL/日志里。
@@ -253,6 +258,8 @@ function connectWS() {
   const onClose = (event) => {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
+    clearTimeout(wsReconnectBackoffTimer);
+    wsReconnectBackoffTimer = null;
     wsAuthed = false;
     if (ws !== sock) return; // 旧连接的关闭事件不许改新连接的状态
     const code = Number(event?.code || 0);
@@ -319,6 +326,7 @@ function setWsState(state, label) {
    并在外部连续超时指数退避后触发 reconnect（规避 partysocket reconnect 重置 _retryCount）。 */
 function watchWs() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (wsReconnectBackoffTimer !== null) return;
   if (Date.now() - wsLastMessageAt <= 75000) return;
   const sock = ws;
   clearInterval(heartbeatTimer);
@@ -328,8 +336,8 @@ function watchWs() {
   setWsState("checking", "重连中");
   addLog("实时通道 75 秒无响应，重新连接", "warn");
   const delay = Math.min(30000, 1000 * Math.pow(2, wsHeartbeatMisses - 1));
-  clearTimeout(wsReconnectBackoffTimer);
   wsReconnectBackoffTimer = setTimeout(() => {
+    wsReconnectBackoffTimer = null;
     if (ws !== sock) return;
     try {
       if (typeof sock.reconnect === "function") {
@@ -371,9 +379,10 @@ function handleMsg(msg) {
         checkStatus({ force: true });
         scheduleItemsRefresh(0);
       } else {
-        if (!serverPaged) {
+        if (!serverPaged && !serverFiltered) {
           serverTotal = null;
           serverCounts = null;
+          serverFiltered = false;
           nextCursor = null;
           cursorStack = [null];
           itemState.reset(msg.items || [], { keepSelection: true });
@@ -386,7 +395,7 @@ function handleMsg(msg) {
       break;
     }
     case "init_page":
-      if (!serverPaged) {
+      if (!serverPaged && !serverFiltered) {
         itemState.upsertMany(msg.items || []);
         scheduleRenderTable();
       }
@@ -413,26 +422,43 @@ function handleMsg(msg) {
       break;
     case "magnet_found":
       fieldPulse(0.8);
-      if (msg.item && itemState.upsert(msg.item)) {
-        scheduleRenderTable();
-        addLog(`发现 ${msg.item.name}`, "found");
-        if (serverPaged) scheduleItemsRefresh(300);
+      if (msg.item) {
+        if (serverPaged || serverFiltered) {
+          addLog(`发现 ${msg.item.name}`, "found");
+          scheduleItemsRefresh(300);
+        } else if (itemState.upsert(msg.item)) {
+          scheduleRenderTable();
+          addLog(`发现 ${msg.item.name}`, "found");
+        }
       }
       setProgress(Math.min(90, 10 + items.size));
       break;
     case "store_changed":
-      if (msg.item && itemState.upsert(msg.item)) {
-        scheduleRenderTable();
-        if (serverPaged) scheduleItemsRefresh(300);
+      if (msg.item) {
+        if (serverPaged || serverFiltered) {
+          const prev = items.get(msg.item.hash);
+          const membershipChanged =
+            !prev ||
+            prev.status !== msg.item.status ||
+            prev.category !== msg.item.category;
+          if (prev && itemState.upsert(msg.item)) {
+            scheduleRenderTable();
+          }
+          if (membershipChanged) {
+            scheduleItemsRefresh(500);
+          }
+        } else if (itemState.upsert(msg.item)) {
+          scheduleRenderTable();
+        }
       }
       break;
     case "item_removed":
       if (msg.hash) {
         const removed = itemState.remove(msg.hash);
-        if (removed || serverPaged) {
+        if (removed || serverPaged || serverFiltered) {
           scheduleRenderTable();
           addLog("资源记录已删除（下载中心队列未动）", "info");
-          if (serverPaged) scheduleItemsRefresh(300);
+          if (serverPaged || serverFiltered) scheduleItemsRefresh(300);
         }
       }
       break;
@@ -502,8 +528,8 @@ function handleMsg(msg) {
     case "items_cleared":
       serverTotal = 0;
       serverCounts = null;
-      nextCursor = null;
-      cursorStack = [null];
+      serverPaged = false;
+      serverFiltered = false;
       itemState.clear();
       resetPage();
       renderTable();
@@ -620,6 +646,11 @@ function chunkArray(list, size = BATCH_SIZE) {
 const trackerController =
   window.MagnetTrackerUI &&
   window.MagnetTrackerUI.createTrackerController({
+    apiClient,
+    ensureWriteAuth,
+    setButtonBusy,
+    reportError,
+    addLog,
     isReadOnly: () => authMode() === "readonly",
   });
 
@@ -673,6 +704,13 @@ async function saveConfig() {
           password ? "连接成功，配置已保存" : "连接成功，已保留原密钥",
           "success"
         );
+        if (password) {
+          const passwordInput = document.getElementById("cfgPass");
+          if (passwordInput) {
+            passwordInput.value = "";
+            passwordInput.placeholder = "已保存密钥，留空保持不变";
+          }
+        }
         lastAuthCode = "";
         toast("飞牛下载中心配置已保存", "success", { key: "config:save" });
         loadAuthState();
@@ -942,8 +980,16 @@ async function reclassifySelected() {
   );
 }
 
+function hasActiveFilter() {
+  return Boolean(
+    (itemState.category && itemState.category !== "all") ||
+      (itemState.statusFilter && itemState.statusFilter !== "all") ||
+      itemState.query
+  );
+}
+
 function activeCounts() {
-  if (serverPaged && serverCounts) return serverCounts;
+  if ((serverPaged || serverFiltered) && serverCounts) return serverCounts;
   return itemState.counts();
 }
 
@@ -1008,9 +1054,10 @@ async function clearAll() {
     await apiClient.fetch("/api/items?scope=all", { method: "DELETE" });
     serverTotal = 0;
     serverCounts = null;
-    nextCursor = null;
-    cursorStack = [null];
+    serverPaged = false;
+    serverFiltered = false;
     itemState.clear();
+    resetPage();
     renderTable();
     closeClearDialog();
     toast(`已清空 ${total} 条资源记录`, "success", { key: "clear:done" });
@@ -1135,31 +1182,39 @@ function renderPagination(total) {
   if (pager.hidden) return;
   document.getElementById("pageInfo").textContent =
     `第 ${currentPage} / ${pages} 页 · 共 ${total} 条`;
-  document.getElementById("prevPageBtn").disabled = currentPage <= 1;
-  document.getElementById("nextPageBtn").disabled = serverPaged
-    ? !nextCursor
-    : currentPage >= pages;
+  document.getElementById("prevPageBtn").disabled =
+    itemsLoading || currentPage <= 1;
+  document.getElementById("nextPageBtn").disabled =
+    itemsLoading || (serverPaged ? !nextCursor : currentPage >= pages);
 }
 
-function goToPage(page) {
+async function goToPage(page) {
   if (serverPaged) {
-    if (page === currentPage) return;
+    if (itemsLoading || page === currentPage) return;
+    const prevPage = currentPage;
+    const prevStack = cursorStack.slice();
+    let targetCursor = null;
     if (page < currentPage && currentPage > 1) {
       currentPage -= 1;
-      const prevCursor = cursorStack[currentPage - 1] ?? null;
-      loadItems({ cursor: prevCursor });
-      const shell = document.querySelector(".table-shell");
-      if (shell) shell.scrollTop = 0;
-      return;
-    }
-    if (page > currentPage && nextCursor) {
-      const targetCursor = nextCursor;
+      targetCursor = cursorStack[currentPage - 1] ?? null;
+    } else if (page > currentPage && nextCursor) {
+      targetCursor = nextCursor;
       currentPage += 1;
       cursorStack[currentPage - 1] = targetCursor;
-      loadItems({ cursor: targetCursor });
-      const shell = document.querySelector(".table-shell");
-      if (shell) shell.scrollTop = 0;
+    } else {
+      return;
     }
+    const ok = await loadItems({ cursor: targetCursor });
+    if (!ok) {
+      currentPage = prevPage;
+      cursorStack = prevStack;
+      renderPagination(
+        Number.isFinite(serverTotal) ? serverTotal : visibleItems().length
+      );
+      return;
+    }
+    const shell = document.querySelector(".table-shell");
+    if (shell) shell.scrollTop = 0;
     return;
   }
   const next = Math.min(Math.max(1, page), pageCountOf(visibleItems().length));
@@ -1372,7 +1427,7 @@ function setStatusFilter(bucket) {
     );
   });
   renderTable();
-  if (serverPaged) loadItems({ cursor: null });
+  if (serverPaged || serverFiltered) loadItems({ cursor: null });
 }
 
 function setFilter(category) {
@@ -1384,7 +1439,7 @@ function setFilter(category) {
       tab.classList.toggle("active", tab.dataset.cat === category)
     );
   renderTable();
-  if (serverPaged) loadItems({ cursor: null });
+  if (serverPaged || serverFiltered) loadItems({ cursor: null });
 }
 
 async function loadCategories() {
@@ -1479,16 +1534,6 @@ function updateCounts(precomputedRows = null) {
           : ` · 仅看${STATUS_FILTER_LABELS[itemState.statusFilter] || itemState.statusFilter}`
       }`
     : "等待新任务";
-}
-
-function esc(value) {
-  // 0 是有意义的计数，不能被当成空字符串吞掉
-  return String(value === 0 ? "0" : value || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 /* 省略中段：保留主机与路径两头，中间用 …（title 里仍放完整网址） */
@@ -1662,10 +1707,13 @@ function scheduleProgressReset(delayMs = 900) {
    进度条必须由任务状态收尾，否则会停在 magnet_found 抬到的位置走不完。 */
 function syncCrawlProgress() {
   const jobs = [...ingest.jobs.values()];
-  const running = jobs.some(
+  const runningJobs = jobs.filter(
     (job) => job.status === "queued" || job.status === "running"
   );
-  if (running) {
+  if (runningJobs.length > 0) {
+    runningJobs.forEach((job) => {
+      if (job.job_id) ingest.activeJobIds.add(job.job_id);
+    });
     if (ingest.crawlActive) return;
     ingest.crawlActive = true;
     setProgress(10);
@@ -1673,7 +1721,14 @@ function syncCrawlProgress() {
   }
   if (!ingest.crawlActive) return;
   ingest.crawlActive = false;
-  const failed = jobs.some(
+  const trackedIds = [...ingest.activeJobIds];
+  ingest.activeJobIds.clear();
+  const checkedJobs = trackedIds.length
+    ? trackedIds.map((id) => ingest.jobs.get(id)).filter(Boolean)
+    : latestJob()
+      ? [latestJob()]
+      : [];
+  const failed = checkedJobs.some(
     (job) => job.status === "failed" || job.status === "error"
   );
   if (failed) {
@@ -1963,6 +2018,7 @@ function renderJobs() {
     frag.appendChild(createJobRowElement(job));
   }
   jobsBody.replaceChildren(frag);
+  applyAuthControls();
 }
 
 async function retryJob(jobId, button = null) {
@@ -2006,7 +2062,7 @@ async function retryJob(jobId, button = null) {
 
 function retryLatestJob() {
   const job = latestJob();
-  if (job) retryJob(job.job_id);
+  if (job) retryJob(job.job_id, document.getElementById("batchRetry"));
 }
 
 function dismissBatch() {
@@ -2042,7 +2098,10 @@ function ingestStatusMeta(status) {
 }
 
 function ingestKindLabel(kind) {
-  return kind === "magnet" ? "磁力" : kind === "url" ? "网址" : "上报";
+  if (kind === "magnet") return "磁力";
+  if (kind === "url") return "网址";
+  if (kind === "torrent_url") return "种子";
+  return "上报";
 }
 
 function createMacEventElement(event) {
@@ -2253,6 +2312,7 @@ async function loadItems({ cursor = undefined } = {}) {
   const seq = ++itemsRequestSeq;
   const activeCursor =
     cursor !== undefined ? cursor : (cursorStack[currentPage - 1] ?? null);
+  const isFiltered = hasActiveFilter();
   const params = new URLSearchParams({
     order: "newest",
     limit: String(PAGE_SIZE),
@@ -2269,37 +2329,60 @@ async function loadItems({ cursor = undefined } = {}) {
   if (activeCursor) {
     params.set("cursor", activeCursor);
   }
+  itemsLoading = true;
+  renderPagination(
+    serverPaged && Number.isFinite(serverTotal)
+      ? serverTotal
+      : visibleItems().length
+  );
   try {
     const data = await apiClient.fetch(`/api/items?${params.toString()}`, {
       reportNetworkError: false,
     });
-    if (seq !== itemsRequestSeq) return; // 并发刷新：只认最后一次
+    if (seq !== itemsRequestSeq) return false; // 并发刷新：只认最后一次
     const list = Array.isArray(data.items) ? data.items : null;
-    if (!list) return;
+    if (!list) return false;
     const total = Number.isFinite(Number(data.total))
       ? Number(data.total)
       : list.length;
+    const countsObj =
+      data.counts && typeof data.counts === "object" ? data.counts : null;
+    const unfilteredTotal =
+      countsObj && Number.isFinite(Number(countsObj.all))
+        ? Number(countsObj.all)
+        : null;
     nextCursor = typeof data.next_cursor === "string" ? data.next_cursor : null;
     serverTotal = total;
-    serverCounts =
-      data.counts && typeof data.counts === "object" ? data.counts : null;
-    serverPaged = Boolean(nextCursor) || total > list.length || currentPage > 1;
+    serverCounts = countsObj;
+    serverFiltered = isFiltered;
+    serverPaged =
+      Boolean(nextCursor) ||
+      total > list.length ||
+      currentPage > 1 ||
+      (unfilteredTotal !== null && unfilteredTotal > PAGE_SIZE) ||
+      (isFiltered && serverPaged);
     // 服务端返回当前页视图，保留用户跨页选区
     itemState.setPage(list);
-    renderTable();
+    return true;
   } catch (error) {
-    if (seq !== itemsRequestSeq) return;
-    if (error && error.status === 401) return; // 鉴权问题统一由 handleAuthFailure 说明
+    if (seq !== itemsRequestSeq) return false;
+    if (error && error.status === 401) return false; // 鉴权问题统一由 handleAuthFailure 说明
     if (error && error.status === 422 && activeCursor) {
       // 游标失效时自动回退第 1 页重拉
       resetPage();
-      loadItems({ cursor: null });
-      return;
+      itemsLoading = false;
+      return loadItems({ cursor: null });
     }
     addLog(
       `资源库刷新失败：${error.message}${error.hint ? `（${error.hint}）` : ""}`,
       "error"
     );
+    return false;
+  } finally {
+    if (seq === itemsRequestSeq) {
+      itemsLoading = false;
+      renderTable();
+    }
   }
 }
 
@@ -2472,7 +2555,15 @@ function canWriteNow() {
 
 function applyAuthControls() {
   const readonly = authMode() === "readonly";
-  const readonlyTitle = readonly ? "这台设备当前只读：NAS 要求 API Key" : "";
+  const readonlyTitle = "这台设备当前只读：NAS 要求 API Key";
+  const applyButton = (btn, inFlightKey) => {
+    if (!btn) return;
+    if (btn.dataset.origTitle === undefined) {
+      btn.dataset.origTitle = btn.title || "";
+    }
+    btn.disabled = readonly || (inFlightKey ? writeActionsInFlight.has(inFlightKey) : false);
+    btn.title = readonly ? readonlyTitle : btn.dataset.origTitle;
+  };
   const writeButtons = [
     ["saveConfigBtn", "save-config"],
     ["crawlBtn", "start-crawl"],
@@ -2481,17 +2572,26 @@ function applyAuthControls() {
     ["clearBtn", "clear-all"],
   ];
   for (const [id, key] of writeButtons) {
-    const btn = document.getElementById(id);
-    if (!btn) continue;
-    btn.disabled = readonly || writeActionsInFlight.has(key);
-    if (readonlyTitle) btn.title = readonlyTitle;
+    applyButton(document.getElementById(id), key);
   }
+  const latest = latestJob();
+  applyButton(
+    document.getElementById("batchRetry"),
+    latest && latest.job_id ? `retry:${latest.job_id}` : ""
+  );
+  document.querySelectorAll("[data-retry-job]").forEach((btn) => {
+    applyButton(btn, btn.dataset.retryJob ? `retry:${btn.dataset.retryJob}` : "");
+  });
   const dlBtn = document.getElementById("dlBtn");
   if (dlBtn) {
+    if (dlBtn.dataset.origTitle === undefined) {
+      dlBtn.dataset.origTitle = dlBtn.title || "";
+    }
     dlBtn.disabled =
       readonly ||
       selected.size === 0 ||
       writeActionsInFlight.has("download-selected");
+    dlBtn.title = readonly ? readonlyTitle : dlBtn.dataset.origTitle;
   }
   if (trackerController) trackerController.syncControls();
 }
@@ -2581,11 +2681,6 @@ async function loadAuthState() {
   return authMode();
 }
 
-function refreshAuthState() {
-  lastAuthCode = "";
-  loadAuthState();
-}
-
 /* 只读设备发起写操作时：说清「被什么挡住、只读不影响什么」，不冒充故障 */
 function notifyAuthBlocked(actionLabel = "") {
   if (lastAuthCode === "readonly") return;
@@ -2635,7 +2730,7 @@ document.getElementById("searchInput").addEventListener("input", (event) => {
   itemState.setQuery(event.target.value);
   resetPage();
   renderTable();
-  if (serverPaged) {
+  if (serverPaged || serverFiltered) {
     clearTimeout(searchFetchTimer);
     searchFetchTimer = setTimeout(() => {
       loadItems({ cursor: null });

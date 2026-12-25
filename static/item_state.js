@@ -54,14 +54,19 @@
           this.removedAt.delete(oldest);
         }
       }
+      let skipped = 0;
       while (this.seenAt.size > MAX_SEEN_AT) {
         const oldest = this.seenAt.keys().next().value;
         if (oldest === undefined) break;
         if (this.items.has(oldest)) {
-          // 保留当前可见页内的版本记录，避免把正在展示的条目淘汰掉
+          // 保留当前可见页内的原始服务端版本时间戳（绝不覆写为本地 Date.now()），
+          // 移至 Map 尾部继续淘汰后续不可见条目，避免阻塞整个淘汰循环。
+          const prevTs = this.seenAt.get(oldest);
           this.seenAt.delete(oldest);
-          this.seenAt.set(oldest, Date.now());
-          break;
+          this.seenAt.set(oldest, prevTs);
+          skipped += 1;
+          if (skipped > this.items.size) break;
+          continue;
         }
         this.seenAt.delete(oldest);
       }

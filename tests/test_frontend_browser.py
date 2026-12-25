@@ -489,3 +489,251 @@ async def test_frontend_api_timeout_is_reported_as_timeout(static_server_url):
             "message": "NAS 响应超时",
         }
         await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_frontend_tracker_panel_loads_and_refreshes_in_real_browser(static_server_url):
+    """回归 FE-1 (P0)：真实浏览器下 app.js 必须向 trackerController 注入 apiClient。"""
+    calls: list[tuple[str, str]] = []
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.add_init_script(
+            """
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) { super(); this.url = url; this.readyState = 1; }
+              send() {}
+              close() { this.readyState = 3; }
+            };
+            """
+        )
+
+        async def handle_api(route, request):
+            path = request.url.split("?")[0]
+            calls.append((request.method, path))
+            if path.endswith("/api/auth"):
+                payload = {
+                    "mode": "trusted",
+                    "trusted": True,
+                    "write": True,
+                    "required": False,
+                    "key": "not_required",
+                    "reason": "trusted_lan",
+                }
+            elif path.endswith("/api/trackers") or path.endswith("/api/trackers/refresh"):
+                payload = {
+                    "enabled": True,
+                    "count": 42,
+                    "last_success": "2026-12-25T02:00:00+00:00",
+                    "next_refresh": "2026-12-26T02:00:00+00:00",
+                    "last_error": None,
+                    "sources": ["https://example.test/trackers.txt"],
+                }
+            else:
+                payload = {"items": [], "total": 0}
+            await route.fulfill(
+                status=200, content_type="application/json", body=json.dumps(payload)
+            )
+
+        await page.route("**/api/**", handle_api)
+        await page.goto(static_server_url, wait_until="domcontentloaded")
+        await page.wait_for_timeout(350)
+
+        tracker_status = await page.locator("#trackerStatus").inner_text()
+        tracker_disabled = await page.locator("#trackerEnabled").is_disabled()
+        tracker_indeterminate = await page.locator("#trackerEnabled").evaluate(
+            "(el) => el.indeterminate"
+        )
+        refresh_disabled = await page.locator("#refreshTrackersBtn").is_disabled()
+
+        await page.locator("#refreshTrackersBtn").click()
+        await page.wait_for_timeout(150)
+        await browser.close()
+
+    assert "缓存 42 条" in tracker_status
+    assert "未确认" not in tracker_status
+    assert tracker_disabled is False
+    assert tracker_indeterminate is False
+    assert refresh_disabled is False
+    assert any(method == "GET" and path.endswith("/api/trackers") for method, path in calls)
+    assert any(
+        method == "POST" and path.endswith("/api/trackers/refresh") for method, path in calls
+    )
+
+
+@pytest.mark.asyncio
+async def test_frontend_server_paged_filter_and_clear_recovers_full_library(static_server_url):
+    """回归 FE-2 (P1)：服务端分页下搜索命中少量结果再清空时，必须重新拉回完整分页列表与全库计数。"""
+    all_items = [
+        {
+            "hash": f"H{i:04d}",
+            "name": "Matrix 2160p" if i == 0 else f"Film {i:04d} 2160p",
+            "status": "pending",
+            "category": "电影",
+            "created_at": f"2026-12-25T00:{i // 60:02d}:{i % 60:02d}+00:00",
+        }
+        for i in range(250)
+    ]
+    all_counts = {
+        "all": 250,
+        "waiting": 250,
+        "active": 0,
+        "paused": 0,
+        "done": 0,
+        "failed": 0,
+        "skipped": 0,
+        "unknown": 0,
+    }
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.add_init_script(
+            """
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) { super(); this.url = url; this.readyState = 1; }
+              send() {}
+              close() { this.readyState = 3; }
+            };
+            """
+        )
+
+        async def handle_api(route, request):
+            from urllib.parse import parse_qs, urlsplit
+
+            parts = urlsplit(request.url)
+            if parts.path.endswith("/api/auth"):
+                payload = {
+                    "mode": "trusted",
+                    "trusted": True,
+                    "write": True,
+                    "required": False,
+                    "key": "not_required",
+                    "reason": "trusted_lan",
+                }
+            elif parts.path.endswith("/api/items"):
+                qs = parse_qs(parts.query)
+                q = (qs.get("q") or [""])[0].lower()
+                matched = [it for it in all_items if not q or q in it["name"].lower()]
+                page_rows = matched[:200]
+                payload = {
+                    "items": page_rows,
+                    "total": len(matched),
+                    "next_cursor": "cur-p2" if len(matched) > 200 else None,
+                    "counts": all_counts,
+                }
+            else:
+                payload = {}
+            await route.fulfill(
+                status=200, content_type="application/json", body=json.dumps(payload)
+            )
+
+        await page.route("**/api/**", handle_api)
+        await page.goto(static_server_url, wait_until="domcontentloaded")
+        await page.wait_for_timeout(350)
+
+        assert await page.locator("#tbody tr").count() == 200
+        assert await page.locator("#totalCount").inner_text() == "250"
+
+        await page.locator("#searchInput").fill("Matrix")
+        await page.wait_for_timeout(350)
+        assert await page.locator("#tbody tr").count() == 1
+        assert await page.locator("#totalCount").inner_text() == "250"
+
+        await page.locator("#searchInput").fill("")
+        await page.wait_for_timeout(350)
+        assert await page.locator("#tbody tr").count() == 200
+        assert await page.locator("#totalCount").inner_text() == "250"
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_frontend_watch_ws_no_livelock_and_seen_at_prune_preserves_server_ts(
+    static_server_url,
+):
+    """回归 FE-3 (P1) & FE-4 (P2)：watchWs 不取消在途退避计时器；_pruneMaps 保留服务端时间戳且不提前中断。"""
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.add_init_script(
+            """
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = 1;
+                setTimeout(() => {
+                  const ev = new Event("open");
+                  this.onopen?.(ev);
+                  this.dispatchEvent(ev);
+                }, 0);
+              }
+              send() {}
+              close() { this.readyState = 3; }
+            };
+            """
+        )
+
+        async def handle_api(route, request):
+            if request.url.split("?")[0].endswith("/api/auth"):
+                payload = {
+                    "mode": "trusted",
+                    "trusted": True,
+                    "write": True,
+                    "required": False,
+                    "key": "not_required",
+                    "reason": "trusted_lan",
+                }
+            else:
+                payload = {}
+            await route.fulfill(
+                status=200, content_type="application/json", body=json.dumps(payload)
+            )
+
+        await page.route("**/api/**", handle_api)
+        await page.goto(static_server_url, wait_until="domcontentloaded")
+        await page.wait_for_timeout(300)
+
+        result = await page.evaluate(
+            """
+            () => {
+              // 1) watchWs 已有挂起退避计时器时，重复调用不得递增 misses 或重置 timer
+              wsHeartbeatMisses = 5;
+              wsLastMessageAt = Date.now() - 120000;
+              watchWs();
+              const timerAfterFirst = wsReconnectBackoffTimer;
+              const missesAfterFirst = wsHeartbeatMisses;
+              watchWs();
+              const timerAfterSecond = wsReconnectBackoffTimer;
+              const missesAfterSecond = wsHeartbeatMisses;
+              clearTimeout(wsReconnectBackoffTimer);
+              wsReconnectBackoffTimer = null;
+
+              // 2) _pruneMaps 保留可见条目原始服务端时间戳（不覆盖为 Date.now()）并继续淘汰不可见项
+              const state = new MagnetItemState();
+              const serverTs = Date.parse("2025-01-01T00:00:00Z");
+              state.upsert({ hash: "VIS", name: "Visible", updated_at: "2025-01-01T00:00:00Z" });
+              for (let i = 0; i < 5020; i += 1) {
+                state.seenAt.set("OLD_" + i, serverTs + i);
+              }
+              state._pruneMaps();
+              return {
+                sameTimer: timerAfterFirst !== null && timerAfterFirst === timerAfterSecond,
+                missesStable: missesAfterFirst === 6 && missesAfterSecond === 6,
+                visTsPreserved: state.seenAt.get("VIS") === serverTs,
+                prunedToLimit: state.seenAt.size === 5000,
+              };
+            }
+            """
+        )
+        await browser.close()
+
+    assert result == {
+        "sameTimer": True,
+        "missesStable": True,
+        "visTsPreserved": True,
+        "prunedToLimit": True,
+    }
