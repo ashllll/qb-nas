@@ -43,6 +43,7 @@ from magnet_harvester.utils.torrent import MAX_TORRENT_BYTES, torrent_to_magnet
 from magnet_harvester.utils.url_validator import (
     CrawlTargetAdmission,
     URLValidationError,
+    sanitize_detail_url,
     validate_crawl_url,
 )
 from magnet_harvester.utils.bg_tasks import BGTaskManager
@@ -55,6 +56,10 @@ _MAX_JOB_ERRORS = 20
 
 class _ItemDownloadError(RuntimeError):
     """内部信号：单条自动下载失败（记录错误并继续整轮抓取，但不掩盖回执写库中断）。"""
+
+    def __init__(self, message: str, *, added: bool = False) -> None:
+        super().__init__(message)
+        self.added = added
 
 
 class IngestService:
@@ -266,7 +271,7 @@ class IngestService:
                 try:
                     await self._download_one(item.hash)
                 except Exception as exc:
-                    raise _ItemDownloadError(str(exc) or type(exc).__name__) from exc
+                    raise _ItemDownloadError(str(exc) or type(exc).__name__, added=added) from exc
             return added
 
     async def _download_one(self, hash_key: str) -> None:
@@ -553,10 +558,17 @@ class IngestService:
                             if len(errors) > _MAX_JOB_ERRORS:
                                 del errors[: len(errors) - _MAX_JOB_ERRORS]
                             counters["found"] += 1
+                            if exc.added:
+                                counters["added"] += 1
+                                if first_item_ms is None:
+                                    first_item_ms = int((time.monotonic() - started_wall) * 1000)
+                            else:
+                                counters["duplicates"] += 1
                             job = (
                                 await self._jobs_async.update(
                                     job_id,
                                     **counters,
+                                    first_item_ms=first_item_ms,
                                     errors=errors,
                                     reason=err_text,
                                 )
@@ -674,10 +686,13 @@ class IngestService:
             log.warning("抓到无法识别的 infohash，跳过：%s", str(raw)[:200])
             return "duplicate"
 
-        detail_url = str(raw.get("detail_url") or "").strip()
+        raw_detail_url = str(raw.get("detail_url") or "").strip()
         page_url = str(raw.get("source_url") or "").strip()
-        if not detail_url and page_url and page_url != job.url:
-            detail_url = page_url
+        if not raw_detail_url and page_url and page_url != job.url:
+            raw_detail_url = page_url
+        detail_url = sanitize_detail_url(raw_detail_url)
+        if raw_detail_url and detail_url is None:
+            log.warning("拦截不安全或无效的 detail_url: %s", raw_detail_url[:120])
 
         item = MagnetItem(
             hash=normalized,
@@ -685,7 +700,7 @@ class IngestService:
             magnet=str(raw.get("magnet") or f"magnet:?xt=urn:btih:{normalized}"),
             size=raw.get("size"),
             source_url=job.url,
-            detail_url=detail_url or None,
+            detail_url=detail_url,
             batch_id=job.batch_id,
             source_kind=f"{job.source}_url" if job.source else "crawl",
             status=TaskStatus.pending,

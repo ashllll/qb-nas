@@ -181,7 +181,7 @@ class CrawlTargetAdmission:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
             addresses = await self._resolver(parsed.hostname or "", port)
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise URLValidationError(f"URL hostname cannot be resolved: {parsed.hostname}") from exc
         if not addresses:
             raise URLValidationError(f"URL hostname cannot be resolved: {parsed.hostname}")

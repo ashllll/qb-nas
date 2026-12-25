@@ -66,15 +66,22 @@ def _item_queries(ctx: AppContext) -> ItemQueryLike:
     return ctx.app_services.item_queries
 
 
-def _task_snapshot(ctx: AppContext, task_id: str) -> dict:
+async def _task_snapshot(ctx: AppContext, task_id: str) -> dict:
     task_manager = ctx.runtime.bg_manager
     get_task = getattr(task_manager, "get_task", None)
+    if callable(get_task):
+        snapshot = get_task(task_id)
+        if snapshot is not None:
+            return snapshot
+    ingest = getattr(ctx.app_services, "ingest", None)
+    get_job = getattr(ingest, "get_job", None)
+    if callable(get_job):
+        job = await get_job(task_id)
+        if job is not None:
+            return {**job, "task_id": job.get("job_id") or task_id}
     if not callable(get_task):
         raise HTTPException(status_code=500, detail="Background task manager not configured")
-    snapshot = get_task(task_id)
-    if snapshot is None:
-        raise HTTPException(status_code=404, detail="Task not found")
-    return snapshot
+    raise HTTPException(status_code=404, detail="Task not found")
 
 
 def _classifier_reload(ctx: AppContext) -> dict:
@@ -127,8 +134,11 @@ async def get_items(
             detail=f"Invalid status_bucket: {status_bucket}. Valid values: {sorted(valid_buckets)}",
         )
     if category is not None and category not in VALID_CATEGORIES:
-        # StudioRule 会产生开放分类（厂牌名，如 SexArt）；库里真实存在的分类也要能筛。
-        in_use = (await ctx.core.store.stats()).by_category
+        # StudioRule 会产生开放分类（厂牌名，如 SexArt）；库里真实存在的分类也要能筛，
+        # 但排除 stats() 为 category=None 合成的 "未分类" 展示键（与 GET /api/categories 一致）。
+        in_use = {
+            name for name in (await ctx.core.store.stats()).by_category if name and name != "未分类"
+        }
         if category not in in_use:
             raise HTTPException(
                 status_code=422,
@@ -240,7 +250,7 @@ async def get_task_status(
     _=Depends(require_api_key),
     ctx: AppContext = Depends(get_context),
 ):
-    return _task_snapshot(ctx, task_id)
+    return await _task_snapshot(ctx, task_id)
 
 
 @router.post("/api/classifier/reload")

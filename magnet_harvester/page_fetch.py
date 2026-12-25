@@ -223,9 +223,13 @@ def _prepare_redirect_request(
     prev_url: str,
     next_url: str,
 ) -> tuple[str, dict[str, str], Any]:
-    """根据 HTTP 重定向规范构造下一跳请求：301/302/303 POST 降级 GET，跨源剥离凭据。"""
+    """根据 HTTP 重定向规范构造下一跳请求：301/302/303 POST 降级 GET，跨源剥离凭据，并移除 Host 与 HTTP/2 伪头。"""
     next_method = (method or "GET").upper()
-    cleaned_headers = dict(headers or {})
+    cleaned_headers = {
+        k: v
+        for k, v in (headers or {}).items()
+        if not str(k).startswith(":") and str(k).lower() != "host"
+    }
     next_body = post_data
 
     if (status == 303 and next_method not in {"GET", "HEAD"}) or (
@@ -304,6 +308,24 @@ def _cookies_for_host(cookies: list[dict], target_url: str) -> list[dict]:
             item.setdefault("sameSite", "Lax")
             matched.append(item)
     return matched
+
+
+def _http_cookie_header(cookies: list[dict], target_url: str) -> str:
+    """为 HTTP-first 单跳构造按目标主机隔离的 Cookie 请求头，防止跨站泄露或明文发送 Secure Cookie。"""
+    matched = _cookies_for_host(cookies, target_url)
+    if not matched:
+        return ""
+    scheme = (urlparse(target_url).scheme or "http").lower()
+    pairs: list[str] = []
+    for cookie in matched:
+        if scheme != "https" and bool(cookie.get("secure")):
+            continue
+        name = str(cookie.get("name") or "").strip()
+        if not name:
+            continue
+        value = str(cookie.get("value") or "")
+        pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
 
 
 @dataclass
@@ -491,6 +513,7 @@ class PageFetcher:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._limiter = HostRateLimiter(config.per_host_min_interval)
         self._host_slots: LRUCache[str, asyncio.Semaphore] = LRUCache(maxsize=512)
+        self._browser_page_sem = asyncio.Semaphore(max(1, int(config.browser_max_pages)))
         # 短 TTL 准入缓存（30s），消除进程级永久豁免 DNS rebinding 风险。
         self._admitted_browser_origins: TTLCache[tuple[str, str, int], bool] = TTLCache(
             maxsize=1024, ttl=30.0
@@ -579,6 +602,7 @@ class PageFetcher:
         if self._loop_changed():
             await self._close_http()
             await self._close_browser()
+            self._browser_page_sem = asyncio.Semaphore(max(1, int(self._config.browser_max_pages)))
         async with self._browser_lock:
             if self._browser is not None:
                 is_connected = getattr(self._browser, "is_connected", None)
@@ -687,11 +711,17 @@ class PageFetcher:
 
     async def _perform_http_request(self, session: Any, url: str) -> Any:
         """优先使用 curl_cffi 流式读取并强制 5 MiB 硬上限；兼容离线测试桩的 get()。"""
+        cookie_header = _http_cookie_header(self._cookies, url)
+        req_headers = {"Cookie": cookie_header} if cookie_header else None
         stream_fn = getattr(session, "stream", None)
         if callable(stream_fn):
-            async with stream_fn(
-                "GET", url, timeout=self._config.timeout, allow_redirects=False
-            ) as resp:
+            stream_kwargs: dict[str, Any] = {
+                "timeout": self._config.timeout,
+                "allow_redirects": False,
+            }
+            if req_headers:
+                stream_kwargs["headers"] = req_headers
+            async with stream_fn("GET", url, **stream_kwargs) as resp:
                 status = int(getattr(resp, "status_code", getattr(resp, "status", 0)) or 0)
                 headers = dict(getattr(resp, "headers", None) or {})
                 final_url = str(getattr(resp, "url", url) or url)
@@ -719,10 +749,17 @@ class PageFetcher:
 
         # 兼容仅实现 get() 的离线测试桩
         get_sig = inspect.signature(session.get)
+        get_kwargs: dict[str, Any] = {"timeout": self._config.timeout}
         if "allow_redirects" in get_sig.parameters:
-            response = await session.get(url, timeout=self._config.timeout, allow_redirects=False)
+            get_kwargs["allow_redirects"] = False
         else:
-            response = await session.get(url, timeout=self._config.timeout, follow_redirects=False)
+            get_kwargs["follow_redirects"] = False
+        accepts_headers = "headers" in get_sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in get_sig.parameters.values()
+        )
+        if req_headers and accepts_headers:
+            get_kwargs["headers"] = req_headers
+        response = await session.get(url, **get_kwargs)
         headers = getattr(response, "headers", None) or {}
         if _is_binary_content_type(_header_get(headers, "content-type")):
             raise _BinaryContentError("非文本响应类型")
@@ -899,7 +936,8 @@ class PageFetcher:
                     kwargs["page_action"] = self._page_preparer.prepare
                 if self._target_admission is not None:
                     kwargs["page_setup"] = self._guard_page_setup
-                response = await browser.fetch(url, **kwargs)
+                async with self._browser_page_sem:
+                    response = await browser.fetch(url, **kwargs)
             except _SSRFBlockedError as exc:
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 return PageFetch(

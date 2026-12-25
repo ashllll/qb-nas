@@ -90,6 +90,11 @@ class FakeBGManager:
 
     def create(self, coro, name=None):
         self.calls.append(name)
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None:
+            for local_val in list(frame.f_locals.values()):
+                if local_val is not coro and callable(getattr(local_val, "close", None)):
+                    local_val.close()
         coro.close()
         return None
 

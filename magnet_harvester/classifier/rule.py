@@ -61,6 +61,10 @@ class KeywordRule:
             save_path=result.get("save_path", result["category"]),
         )
 
+    @property
+    def reloadable(self) -> bool:
+        return self._reloadable
+
     def reload(self) -> bool:
         if not self._reloadable:
             return False

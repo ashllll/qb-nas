@@ -24,6 +24,7 @@ from scrapling import Selector
 
 from magnet_harvester.config import CrawlerConfig
 from magnet_harvester.page_fetch import FailureReason, PageFetch, PageFetcher
+from magnet_harvester.utils.url_validator import validate_crawl_url
 
 log = logging.getLogger(__name__)
 
@@ -226,14 +227,16 @@ class MagnetPageWalker:
     # ── 单页 ────────────────────────────────
 
     async def _admit(self, url: str) -> str:
-        host = (urlparse(url).hostname or "").lower()
+        candidate = url.strip()
+        validate_crawl_url(candidate, allow_fake_ip=self._config.allow_fake_ip)
+        host = (urlparse(candidate).hostname or "").lower()
         if host in self._admitted_hosts:
-            return url
+            return candidate
         lock = self._admit_locks.setdefault(host, asyncio.Lock())
         async with lock:
             if host in self._admitted_hosts:
-                return url
-            admitted = await self._admission.admit(url)
+                return candidate
+            admitted = await self._admission.admit(candidate)
             self._admitted_hosts.add(host)
             return admitted
 

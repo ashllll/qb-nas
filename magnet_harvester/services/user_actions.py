@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from weakref import WeakValueDictionary
 
 from magnet_harvester.context.app_context import BackgroundTaskSpawner, StatsTracker
 from magnet_harvester.models import (
@@ -54,7 +53,6 @@ class UserActionExecutor:
         self._stats = stats
         self._download_lock = asyncio.Lock()
         self._in_flight_downloads: set[str] = set()
-        self._hash_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def _spawn(self, coro, *, name: str) -> bool:
         if self._task_manager is None:
@@ -186,7 +184,8 @@ class UserActionExecutor:
         if self._pipeline is None:
             return {"status": "error", "reason": "pipeline unavailable"}
 
-        if not self._spawn(self._pipeline.reclassify(hashes), name="reclassify"):
+        normalized = list(dict.fromkeys(normalize_infohash(h) or h for h in hashes))
+        if not self._spawn(self._pipeline.reclassify(normalized), name="reclassify"):
             return {"status": "error", "reason": "task manager unavailable"}
         return {"status": "started"}
 

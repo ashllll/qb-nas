@@ -334,6 +334,8 @@ class HarvestPipeline:
                     log.error("classified result event failed for %s: %s", h, result)
                     if h:
                         await self._classification.failed(h, str(result))
+        if len(received_indices) < len(items):
+            await self._rollback_unclassified(items, result_events, "分类器未返回结果")
         await self._bus.emit(Event(EventType.CLASSIFY_ALL_DONE, {}))
 
     async def _rollback_unclassified(
@@ -466,7 +468,7 @@ class HarvestPipeline:
             self._submitting_hashes.discard(hash_key)
 
     async def reclassify(self, hashes: List[str]):
-        hashes = list(dict.fromkeys(hashes))
+        hashes = list(dict.fromkeys(normalize_infohash(h) or h for h in hashes))
         stored = await self._store.get_many(hashes)
         items = [
             item
