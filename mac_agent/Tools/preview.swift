@@ -1,5 +1,8 @@
 import SwiftUI
 import AppKit
+#if canImport(QBNASCore)
+import QBNASCore
+#endif
 
 // 沙箱里截不了屏，就用同一份 SwiftUI 视图放进离屏窗口渲染成 PNG，
 // 既是给用户的预览，也顺手验证窗口布局没有溢出。
@@ -60,7 +63,7 @@ func menuBarStrip() {
     }
 }
 
-let settings = Settings()
+let settings = AgentSettings()
 let settingsModel = SettingsModel(settings: settings, launchAtLogin: true, installed: true)
 settingsModel.address = "http://192.168.20.193:8899"
 settingsModel.keySource = "钥匙串"

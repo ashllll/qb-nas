@@ -106,19 +106,50 @@ public final class QueueStore: @unchecked Sendable {
     private let dir: URL
     private let dbURL: URL
     private let legacyJSONURL: URL
+    private let lock = NSRecursiveLock()
     private var dbQueue: DatabaseQueue?
 
-    public private(set) var entries: [QueueEntry] = []
+    private var _entries: [QueueEntry] = []
     private var history: [String: Double] = [:]
-    public private(set) var results: [ResultRecord] = []
-    public private(set) var jobs: [TrackedJob] = []
-    public private(set) var persistenceFailed = false
-    public private(set) var migrationWarning: String?
+    private var _results: [ResultRecord] = []
+    private var _jobs: [TrackedJob] = []
+    private var _persistenceFailed = false
+    private var _migrationWarning: String?
 
     /// 同一个东西在这么短时间内重复复制，不再重复上报。
-    public var dedupeWindow: TimeInterval = 300
+    private var _dedupeWindow: TimeInterval = 300
     private let maxHistory = 500
     private let maxResults = 20
+
+    public var entries: [QueueEntry] {
+        lock.lock(); defer { lock.unlock() }
+        return _entries
+    }
+
+    public var results: [ResultRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return _results
+    }
+
+    public var jobs: [TrackedJob] {
+        lock.lock(); defer { lock.unlock() }
+        return _jobs
+    }
+
+    public var persistenceFailed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _persistenceFailed
+    }
+
+    public var migrationWarning: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _migrationWarning
+    }
+
+    public var dedupeWindow: TimeInterval {
+        get { lock.lock(); defer { lock.unlock() }; return _dedupeWindow }
+        set { lock.lock(); defer { lock.unlock() }; _dedupeWindow = newValue }
+    }
 
     public init(dir: URL) {
         self.dir = dir
@@ -133,11 +164,16 @@ public final class QueueStore: @unchecked Sendable {
             [.posixPermissions: 0o700],
             ofItemAtPath: dir.path
         )
+        lock.lock()
+        defer { lock.unlock() }
         openDatabaseAndMigrate()
         reloadFromDB()
     }
 
-    public var queueCount: Int { entries.count }
+    public var queueCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return _entries.count
+    }
 
     // MARK: - 数据库初始化与老用户 state.json 无损迁移
 
@@ -196,12 +232,12 @@ public final class QueueStore: @unchecked Sendable {
                 ofItemAtPath: dbURL.path
             )
             self.dbQueue = queue
-            self.persistenceFailed = false
+            self._persistenceFailed = false
             migrateLegacyStateJSONIfNeeded(queue)
         } catch {
             self.dbQueue = nil
-            self.persistenceFailed = true
-            self.migrationWarning = "SQLite 初始化失败：\(error.localizedDescription)"
+            self._persistenceFailed = true
+            self._migrationWarning = "SQLite 初始化失败：\(error.localizedDescription)"
         }
     }
 
@@ -226,7 +262,7 @@ public final class QueueStore: @unchecked Sendable {
                 let ts = Int(Date().timeIntervalSince1970)
                 let corruptURL = dir.appendingPathComponent("state.json.corrupt.\(ts)")
                 try? FileManager.default.moveItem(at: legacyJSONURL, to: corruptURL)
-                migrationWarning = "旧队列文件 state.json 损坏，已备份至 \(corruptURL.lastPathComponent)"
+                _migrationWarning = "旧队列文件 state.json 损坏，已备份至 \(corruptURL.lastPathComponent)"
                 return
             }
 
@@ -301,7 +337,7 @@ public final class QueueStore: @unchecked Sendable {
             try? FileManager.default.removeItem(at: migratedURL)
             try? FileManager.default.moveItem(at: legacyJSONURL, to: migratedURL)
         } catch {
-            migrationWarning = "迁移旧 state.json 失败：\(error.localizedDescription)"
+            _migrationWarning = "迁移旧 state.json 失败：\(error.localizedDescription)"
         }
     }
 
@@ -313,7 +349,7 @@ public final class QueueStore: @unchecked Sendable {
                     db,
                     sql: "SELECT * FROM queue_entries ORDER BY created_seq ASC"
                 )
-                self.entries = entryRows.compactMap { row in
+                self._entries = entryRows.compactMap { row in
                     guard let kindRaw: String = row["kind"],
                           let kind = ClipKind(rawValue: kindRaw) else { return nil }
                     return QueueEntry(
@@ -341,7 +377,7 @@ public final class QueueStore: @unchecked Sendable {
                     db,
                     sql: "SELECT at, kind, status, detail FROM result_records ORDER BY seq ASC"
                 )
-                self.results = resultRows.map { row in
+                self._results = resultRows.map { row in
                     ResultRecord(
                         at: row["at"],
                         kind: row["kind"],
@@ -354,7 +390,7 @@ public final class QueueStore: @unchecked Sendable {
                     db,
                     sql: "SELECT id, server, created_at, next_check_at, attempts FROM tracked_jobs"
                 )
-                self.jobs = jobRows.map { row in
+                self._jobs = jobRows.map { row in
                     TrackedJob(
                         id: row["id"],
                         server: row["server"],
@@ -364,9 +400,9 @@ public final class QueueStore: @unchecked Sendable {
                     )
                 }
             }
-            persistenceFailed = false
+            _persistenceFailed = false
         } catch {
-            persistenceFailed = true
+            _persistenceFailed = true
         }
     }
 
@@ -384,26 +420,29 @@ public final class QueueStore: @unchecked Sendable {
     }
 
     public func shouldAccept(_ item: ClipItem, now: Double) -> Bool {
+        lock.lock(); defer { lock.unlock() }
         for key in dedupeKeys(for: item) {
-            if let last = history[key], now - last < dedupeWindow { return false }
+            if let last = history[key], now - last < _dedupeWindow { return false }
         }
         // 使用归一化 40 位小写 infohash 精准去重（修复 Base32 与十六进制重复入队）
         if let infohash = item.infohash,
-           entries.contains(where: { $0.infohash == infohash }) {
+           _entries.contains(where: { $0.infohash == infohash }) {
             return false
         }
         return true
     }
 
     public func noteAccepted(_ item: ClipItem, now: Double) {
+        lock.lock(); defer { lock.unlock() }
         for key in dedupeKeys(for: item) { history[key] = now }
         trimHistory(now: now)
     }
 
     @discardableResult
     public func enqueue(_ item: ClipItem, now: Double, nextAttemptAt: Double) -> QueueEntry {
+        lock.lock(); defer { lock.unlock() }
         // 若同 infohash 已在队中，直接返回已有记录，保证唯一索引不变量
-        if let ih = item.infohash, let existing = entries.first(where: { $0.infohash == ih }) {
+        if let ih = item.infohash, let existing = _entries.first(where: { $0.infohash == ih }) {
             return existing
         }
         let entry = QueueEntry(
@@ -416,9 +455,9 @@ public final class QueueStore: @unchecked Sendable {
             nextAttemptAt: nextAttemptAt,
             lastError: nil
         )
-        entries.append(entry)
-        if entries.count > Self.maxEntries {
-            entries.removeFirst(entries.count - Self.maxEntries)
+        _entries.append(entry)
+        if _entries.count > Self.maxEntries {
+            _entries.removeFirst(_entries.count - Self.maxEntries)
         }
         noteAccepted(item, now: now)
         save()
@@ -428,68 +467,95 @@ public final class QueueStore: @unchecked Sendable {
     // MARK: - 发送
 
     public func nextReady(now: Double) -> QueueEntry? {
-        entries.filter { $0.nextAttemptAt <= now }.min(by: { $0.nextAttemptAt < $1.nextAttemptAt })
+        lock.lock(); defer { lock.unlock() }
+        return _entries.filter { $0.nextAttemptAt <= now }.min(by: { $0.nextAttemptAt < $1.nextAttemptAt })
     }
 
     @discardableResult
     public func markSent(_ id: String, result: ResultRecord, tracking job: TrackedJob? = nil) -> Bool {
-        let previous = (entries, results, jobs)
-        if let job, !jobs.contains(where: { $0.key == job.key }) { jobs.append(job) }
-        entries.removeAll { $0.id == id }
+        lock.lock(); defer { lock.unlock() }
+        let previous = (_entries, _results, _jobs)
+        if let job, !_jobs.contains(where: { $0.key == job.key }) { _jobs.append(job) }
+        _entries.removeAll { $0.id == id }
         append(result)
         guard save() else {
-            (entries, results, jobs) = previous
+            (_entries, _results, _jobs) = previous
             return false
         }
         return true
     }
 
     public func nextJob(server: String, now: Double) -> TrackedJob? {
-        jobs.filter { $0.server == server && $0.nextCheckAt <= now }.min { $0.nextCheckAt < $1.nextCheckAt }
+        lock.lock(); defer { lock.unlock() }
+        return _jobs.filter { $0.server == server && $0.nextCheckAt <= now }.min { $0.nextCheckAt < $1.nextCheckAt }
     }
 
     public func deferJob(_ key: String, until: Double, failed: Bool) {
-        guard let index = jobs.firstIndex(where: { $0.key == key }) else { return }
-        jobs[index].nextCheckAt = until
-        jobs[index].attempts = failed ? jobs[index].attempts + 1 : 0
+        lock.lock(); defer { lock.unlock() }
+        guard let index = _jobs.firstIndex(where: { $0.key == key }) else { return }
+        _jobs[index].nextCheckAt = until
+        _jobs[index].attempts = failed ? _jobs[index].attempts + 1 : 0
         save()
     }
 
     @discardableResult
     public func finishJob(_ key: String, result: ResultRecord) -> Bool {
-        let previous = (jobs, results)
-        jobs.removeAll { $0.key == key }
+        lock.lock(); defer { lock.unlock() }
+        let previous = (_jobs, _results)
+        _jobs.removeAll { $0.key == key }
         append(result)
         guard save() else {
-            (jobs, results) = previous
+            (_jobs, _results) = previous
             return false
         }
         return true
     }
 
+    /// 清理超过 maxAge 的过期网页任务（含切换 NAS 地址后遗留的旧服务器任务）。
+    @discardableResult
+    public func pruneExpiredJobs(now: Double, maxAge: TimeInterval) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let expired = _jobs.filter { (now - $0.createdAt) >= maxAge }
+        guard !expired.isEmpty else { return 0 }
+        let previous = (_jobs, _results)
+        let expiredKeys = Set(expired.map { $0.key })
+        _jobs.removeAll { expiredKeys.contains($0.key) }
+        for _ in expired {
+            append(ResultRecord(at: now, kind: "url", status: "error", detail: "网页任务超过 24 小时未完成，已停止轮询"))
+        }
+        guard save() else {
+            (_jobs, _results) = previous
+            return 0
+        }
+        return expired.count
+    }
+
     public func markFailed(_ id: String, error: String, now: Double, retryIn: TimeInterval) {
-        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[idx].attempts += 1
-        entries[idx].lastError = error
-        entries[idx].nextAttemptAt = now + retryIn
+        lock.lock(); defer { lock.unlock() }
+        guard let idx = _entries.firstIndex(where: { $0.id == id }) else { return }
+        _entries[idx].attempts += 1
+        _entries[idx].lastError = error
+        _entries[idx].nextAttemptAt = now + retryIn
         save()
     }
 
     /// 让一整个队列立刻可以重试（用户点“现在重试”）。
     public func kickAll(now: Double) {
-        for idx in entries.indices { entries[idx].nextAttemptAt = now }
-        for idx in jobs.indices { jobs[idx].nextCheckAt = now }
+        lock.lock(); defer { lock.unlock() }
+        for idx in _entries.indices { _entries[idx].nextAttemptAt = now }
+        for idx in _jobs.indices { _jobs[idx].nextCheckAt = now }
         save()
     }
 
     public func record(_ result: ResultRecord) {
+        lock.lock(); defer { lock.unlock() }
         append(result)
         save()
     }
 
     private func append(_ result: ResultRecord) {
-        results.append(result)
-        if results.count > maxResults { results.removeFirst(results.count - maxResults) }
+        _results.append(result)
+        if _results.count > maxResults { _results.removeFirst(_results.count - maxResults) }
     }
 
     private func trimHistory(now: Double) {
@@ -503,15 +569,20 @@ public final class QueueStore: @unchecked Sendable {
 
     @discardableResult
     public func save() -> Bool {
+        lock.lock(); defer { lock.unlock() }
         guard let queue = dbQueue else {
-            persistenceFailed = true
+            _persistenceFailed = true
             return false
         }
+        let snapshotEntries = Array(_entries.suffix(Self.maxEntries))
+        let snapshotHistory = history
+        let snapshotResults = Array(_results.suffix(maxResults))
+        let snapshotJobs = _jobs
         do {
             try queue.write { db in
                 try db.execute(sql: "DELETE FROM queue_entries")
                 var seq = 1
-                for entry in entries.suffix(Self.maxEntries) {
+                for entry in snapshotEntries {
                     try db.execute(
                         sql: """
                             INSERT OR REPLACE INTO queue_entries
@@ -534,7 +605,7 @@ public final class QueueStore: @unchecked Sendable {
                 }
 
                 try db.execute(sql: "DELETE FROM dedupe_history")
-                for (k, v) in history {
+                for (k, v) in snapshotHistory {
                     try db.execute(
                         sql: "INSERT INTO dedupe_history (dedupe_key, accepted_at) VALUES (?, ?)",
                         arguments: [k, v]
@@ -542,7 +613,7 @@ public final class QueueStore: @unchecked Sendable {
                 }
 
                 try db.execute(sql: "DELETE FROM result_records")
-                for rec in results.suffix(maxResults) {
+                for rec in snapshotResults {
                     try db.execute(
                         sql: "INSERT INTO result_records (at, kind, status, detail) VALUES (?, ?, ?, ?)",
                         arguments: [rec.at, rec.kind, rec.status, rec.detail]
@@ -550,7 +621,7 @@ public final class QueueStore: @unchecked Sendable {
                 }
 
                 try db.execute(sql: "DELETE FROM tracked_jobs")
-                for job in jobs {
+                for job in snapshotJobs {
                     try db.execute(
                         sql: """
                             INSERT INTO tracked_jobs
@@ -568,16 +639,17 @@ public final class QueueStore: @unchecked Sendable {
                     )
                 }
             }
-            persistenceFailed = false
+            _persistenceFailed = false
             return true
         } catch {
-            persistenceFailed = true
+            _persistenceFailed = true
             return false
         }
     }
 
     // 仅测试用：确认历史里有什么。
     public func hasHistory(_ item: ClipItem) -> Bool {
-        dedupeKeys(for: item).contains { history[$0] != nil }
+        lock.lock(); defer { lock.unlock() }
+        return dedupeKeys(for: item).contains { history[$0] != nil }
     }
 }

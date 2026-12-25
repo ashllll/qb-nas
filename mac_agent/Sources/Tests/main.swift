@@ -65,6 +65,8 @@ check(Classifier.classify("这是一段文字\n\(magnet)\n还有别的")?.infoha
 check(Classifier.classify(magnet + "。")?.value.hasSuffix("。") == false, "末尾中文标点会被去掉")
 check(Classifier.classify("magnet:?dn=没有btih") == nil, "没有 btih 的 magnet 不算")
 check(Classifier.classify("magnet:?xt=urn:btih:1234") == nil, "infohash 太短不算")
+let oversizeMagnet = "magnet:?xt=urn:btih:\(hex.uppercased())&dn=" + String(repeating: "a", count: 8200)
+check(Classifier.classify(oversizeMagnet) == nil, "超过 8192 字符的超长磁力被本地拒收（对齐后端限制）")
 
 print("== 属性测试：P0-8 Unicode 大小写字节变化前置文本绝不越界崩溃")
 let trickyUnicodeTokens = ["İ", "K", "ß", "ﬃ", "🚀", "👨‍👩‍👧‍👦", "中文İK", "Ω", "\u{0301}", "A\u{030A}"]
@@ -224,12 +226,15 @@ check(Redact.host("https://example.com/a/b?c=d") == "example.com", "日志里只
 check(Redact.urlSummary("https://user:pass@nas.example.com:8443/secret?k=1") == "https://nas.example.com:8443", "urlSummary 剥离凭据、路径与查询串")
 
 print("== 属性测试：P1-18 / P2-12 URL 归一化、ATS 协议默认与重定向安全")
-let localHosts = ["localhost", "127.0.0.1:8899", "192.168.20.193:8899", "10.0.0.5", "172.16.1.2:8899", "100.64.0.1:8899", "nas.local:8899", "fnos:8899"]
+let localHosts = [
+    "localhost", "127.0.0.1:8899", "192.168.20.193:8899", "10.0.0.5", "172.16.1.2:8899",
+    "100.64.0.1:8899", "nas.local:8899", "fnos:8899", "[::1]:8899", "[fc00::1]:8899", "[fd12::1]:8899",
+]
 for host in localHosts {
     let parsed = Settings.normalizedBaseURL(from: host)
     check(parsed?.scheme == "http", "局域网地址默认 http：\(host)", detail: parsed?.absoluteString ?? "nil")
 }
-let publicHosts = ["nas.example.com", "home.my-domain.org:8443", "8.8.8.8:8443"]
+let publicHosts = ["nas.example.com", "home.my-domain.org:8443", "8.8.8.8:8443", "fc2.com", "fdroid.org", "[2001:4860:4860::8888]:8443"]
 for host in publicHosts {
     let parsed = Settings.normalizedBaseURL(from: host)
     check(parsed?.scheme == "https", "公网地址默认 https：\(host)", detail: parsed?.absoluteString ?? "nil")
@@ -492,6 +497,44 @@ _ = until { duplicateAgent.snapshot().lastSentAt != nil }
 duplicateAgent.copy(magnet)
 check(until({ duplicateAgent.notices.contains { $0.title.contains("本地重复") || $0.body.contains("本地重复") } }, timeout: 8), "本地去重也解释没有再次上报")
 duplicateAgent.stop()
+
+print("== 401 通知单次降噪、退避节流、reloadSettings 立即踢出与跨地址超期任务清理")
+TestNAS.respond("/api/v1/health", ["ok": true])
+TestNAS.respond("/api/v1/ingest", ["detail": "invalid key"], code: 401)
+let authFailAgent = TestAgent(dir: tempDir("auth-401"))
+authFailAgent.copy(magnet)
+check(until({ authFailAgent.snapshot().keyRejected }, timeout: 4), "401 将 keyRejected 置为 true")
+let first401Notices = authFailAgent.notices.filter { $0.title == "API Key 被拒绝" }.count
+check(first401Notices == 1, "首次 401 发送一次 API Key 被拒绝通知")
+// 重试仍返回 401 时，不再重复弹窗轰炸
+authFailAgent.retryNow()
+_ = until({ authFailAgent.store.entries.first?.attempts ?? 0 >= 2 }, timeout: 4)
+let second401Notices = authFailAgent.notices.filter { $0.title == "API Key 被拒绝" }.count
+check(second401Notices == 1, "同一 Key 重复 401 不重复弹通知")
+// reloadSettings 会立刻踢出退避中的条目并清零 keyRejected
+TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "accepted", "item_id": hex, "download_status": "queued"])
+let reloadCore = authFailAgent.core
+runSync { await reloadCore.reloadSettings() }
+check(until({ authFailAgent.snapshot().queueCount == 0 && !authFailAgent.snapshot().keyRejected }, timeout: 4), "reloadSettings 立即踢出退避队列并恢复发送")
+authFailAgent.stop()
+
+// 切换 NAS 地址后遗留的 24h 超期任务仍会被 pruneExpiredJobs 自动清理
+let pruneStore = QueueStore(dir: tempDir("prune-jobs"))
+let staleJob = TrackedJob(id: "old-server-job", server: "http://old-nas.local:8899", createdAt: 100.0)
+_ = pruneStore.markSent("nonexistent", result: ResultRecord(at: 100.0, kind: "url", status: "accepted", detail: "old"), tracking: staleJob)
+check(pruneStore.jobs.count == 1, "旧服务器网页任务入库")
+let prunedCount = pruneStore.pruneExpiredJobs(now: 100.0 + AgentCore.maxJobAgeSeconds + 1, maxAge: AgentCore.maxJobAgeSeconds)
+check(prunedCount == 1 && pruneStore.jobs.isEmpty, "超过 24h 的跨地址网页任务被 pruneExpiredJobs 自动清理")
+
+// 卸载偏好键清理（不触碰真实钥匙串和登录项）
+let uninstallSuiteName = "qbnas-uninstall-test-\(UUID().uuidString)"
+let uninstallDefaults = UserDefaults(suiteName: uninstallSuiteName)!
+uninstallDefaults.set("http://192.168.1.9:8899", forKey: "baseURL")
+uninstallDefaults.set(true, forKey: "paused")
+uninstallDefaults.set(true, forKey: "didPromptKey")
+Installer.clearUserDefaults(uninstallDefaults)
+check(uninstallDefaults.string(forKey: "baseURL") == nil && !uninstallDefaults.bool(forKey: "paused") && !uninstallDefaults.bool(forKey: "didPromptKey"),
+      "clearUserDefaults 清理 UserDefaults 偏好键")
 
 print("")
 print(failures == 0 ? "通过 \(checks) 项" : "失败 \(failures)/\(checks) 项")

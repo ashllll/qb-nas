@@ -13,6 +13,7 @@ public struct AgentSnapshot: Equatable, Sendable {
     public var online = false
     public var keyConfigured = false
     public var keyRejected = false
+    public var keySourceDescription = "未设置"
     public var queueCount = 0
     public var trackedJobCount = 0
     public var results: [ResultRecord] = []
@@ -54,6 +55,7 @@ public actor AgentCore {
     private var running = false
     private var failureNotified = false
     private var keyMissingNotified = false
+    private var keyRejectedNotified = false
     private var lastDedupeNoticeAt = 0.0
     private var offlineSince: Double?
     private var lastPublished: AgentSnapshot?
@@ -110,7 +112,8 @@ public actor AgentCore {
         if let warning = store.migrationWarning {
             log.warn(warning)
         }
-        log.info("agent 启动 · 队列 \(store.queueCount) 条 · 地址 \(Redact.urlSummary(settings.baseURLString)) · key \(settings.keySourceDescription)")
+        refreshKey(now(), force: true)
+        log.info("agent 启动 · 队列 \(store.queueCount) 条 · 地址 \(Redact.urlSummary(settings.baseURLString)) · key \(state.keySourceDescription)")
         if !store.entries.isEmpty || !store.jobs.isEmpty {
             store.kickAll(now: now())
         }
@@ -139,6 +142,9 @@ public actor AgentCore {
         for task in tasks {
             _ = await task.value
         }
+        inFlightSend = false
+        inFlightHealth = false
+        inFlightJob = false
         store.save()
     }
 
@@ -170,6 +176,8 @@ public actor AgentCore {
         state.baseURL = settings.baseURLString
         keyCacheValidUntil = 0
         state.keyRejected = false
+        keyRejectedNotified = false
+        store.kickAll(now: now())
         nextHealthAt = 0
         nextSendAt = 0
         await tick()
@@ -185,6 +193,12 @@ public actor AgentCore {
         guard running else { return }
         let t = now()
         refreshKey(t)
+        let pruned = store.pruneExpiredJobs(now: t, maxAge: Self.maxJobAgeSeconds)
+        if pruned > 0 {
+            state.trackedJobCount = store.jobs.count
+            state.results = store.results.suffix(6).reversed()
+            log.warn("自动清理 \(pruned) 个超过 24 小时的网页任务")
+        }
         if !state.paused {
             await pollPasteboard(t)
         } else if let pb = pasteboard {
@@ -200,12 +214,15 @@ public actor AgentCore {
 
     private func refreshKey(_ t: Double, force: Bool = false) {
         if !force, t < keyCacheValidUntil { return }
-        let key = settings.apiKey
-        cachedKey = key
-        keyCache?.set(key)
+        let previousKey = cachedKey
+        let resolved = settings.resolveAPIKey()
+        cachedKey = resolved.key
+        keyCache?.set(resolved.key)
         keyCacheValidUntil = t + 300
         state.keyConfigured = (cachedKey?.isEmpty == false)
+        state.keySourceDescription = resolved.sourceDescription
         if state.keyConfigured { keyMissingNotified = false }
+        if resolved.key != previousKey { keyRejectedNotified = false }
     }
 
     private func pollPasteboard(_ t: Double) async {
@@ -349,6 +366,7 @@ public actor AgentCore {
         inFlightSend = false
         let now = self.now()
         state.keyRejected = false
+        keyRejectedNotified = false
         let result = ResultRecord(at: now,
                                   kind: entry.kind.rawValue,
                                   status: response.status,
@@ -392,9 +410,10 @@ public actor AgentCore {
             state.keyRejected = true
             state.lastError = "API Key 被拒绝，去「设置」里核对"
             store.markFailed(entry.id, error: "API Key 被拒绝", now: now, retryIn: 60)
+            nextSendAt = now + 60
             log.warn("API Key 被拒绝，暂停 60s 后重试")
-            if !keyMissingNotified {
-                keyMissingNotified = true
+            if !keyRejectedNotified {
+                keyRejectedNotified = true
                 await notify(AgentNotice(id: "keyrejected-\(Int(now))", title: "API Key 被拒绝",
                                          body: "链接仍在本机队列。请在设置里核对 Key，保存后会自动补发。",
                                          destination: "settings"))
@@ -402,6 +421,7 @@ public actor AgentCore {
         case .forbidden:
             state.lastError = "NAS 安全护栏拒绝了此次请求（403），请核对 NAS 地址"
             store.markFailed(entry.id, error: "访问被拒（403）", now: now, retryIn: 60)
+            nextSendAt = now + 60
             log.warn("上报被 NAS 403 拒绝：\(error.shortDescription)")
         case .offline:
             state.online = false
@@ -451,6 +471,7 @@ public actor AgentCore {
         guard running else { return }
         inFlightJob = false
         state.keyRejected = false
+        keyRejectedNotified = false
         if response.terminal {
             let notice = NoticeBuilder.job(response, id: job.key)
             let result = ResultRecord(at: now(), kind: "url", status: response.status, detail: notice.title)

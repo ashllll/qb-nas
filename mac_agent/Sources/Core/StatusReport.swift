@@ -4,7 +4,7 @@ import Foundation
 /// 无模块级可变全局状态，去重签名由 actor AgentCore 持有，彻底消除并发竞态。
 public enum StatusReport {
     public static func signature(for snapshot: AgentSnapshot) -> String {
-        "\(snapshot.online)|\(snapshot.paused)|\(snapshot.queueCount)|\(snapshot.trackedJobCount)|\(snapshot.keyConfigured)|\(snapshot.keyRejected)|\(snapshot.lastError ?? "")|\(snapshot.results.count)|\(snapshot.lastSentAt ?? 0)|\(snapshot.lastCaptureAt ?? 0)|\(snapshot.baseURL)|\(snapshot.version)"
+        "\(snapshot.online)|\(snapshot.paused)|\(snapshot.queueCount)|\(snapshot.trackedJobCount)|\(snapshot.keyConfigured)|\(snapshot.keyRejected)|\(snapshot.keySourceDescription)|\(snapshot.lastError ?? "")|\(snapshot.results.count)|\(snapshot.lastSentAt ?? 0)|\(snapshot.lastCaptureAt ?? 0)|\(snapshot.baseURL)|\(snapshot.version)"
     }
 
     /// 若签名较 previousSignature 有变化则落盘并返回最新签名，否则返回原签名。
@@ -34,7 +34,7 @@ public enum StatusReport {
             "online": snapshot.online,
             "key_configured": snapshot.keyConfigured,
             "key_rejected": snapshot.keyRejected,
-            "key_source": settings.keySourceDescription,
+            "key_source": snapshot.keySourceDescription,
             "queue_count": snapshot.queueCount,
             "tracked_job_count": snapshot.trackedJobCount,
             "base_url": snapshot.baseURL,

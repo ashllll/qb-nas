@@ -68,12 +68,23 @@ public enum Installer {
         }
     }
 
-    /// 纯 Foundation 卸载核心：注销登录项、清理遗留 plist、删除支持目录与钥匙串 Key。
+    /// 清理代理在 UserDefaults 中保存的偏好键（不碰钥匙串与登录项，便于单测复用）。
+    public static func clearUserDefaults(_ defaults: UserDefaults = .standard) {
+        for key in ["baseURL", "paused", "didPromptKey"] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// 纯 Foundation 卸载核心：注销登录项、清理遗留 plist、删除支持目录、钥匙串 Key 与偏好设置。
     /// 调用方（Sources/App）在退出前负责将 currentBundle 移入废纸篓。
-    public static func uninstallCore(paths: LaunchAgent.Paths = Installer.paths) {
+    public static func uninstallCore(
+        paths: LaunchAgent.Paths = Installer.paths,
+        defaults: UserDefaults = .standard
+    ) {
         Keychain.delete()
         LaunchAgent.unregister()
         LaunchAgent.cleanupLegacyUserPlist(paths: paths)
+        clearUserDefaults(defaults)
         try? FileManager.default.removeItem(at: paths.supportDir)
     }
 }
