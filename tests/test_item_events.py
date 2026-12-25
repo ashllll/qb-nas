@@ -228,4 +228,5 @@ async def test_items_cleared_event_has_no_type_key_in_data():
     assert len(bus.events) == 1
     ev = bus.events[0]
     assert ev.type == EventType.ITEMS_CLEARED
-    assert ev.data == {}  # 发射处不再携带冗余 type 键
+    assert "type" not in ev.data  # 发射处不再携带冗余 type 键
+    assert ev.data == {"count": 0}

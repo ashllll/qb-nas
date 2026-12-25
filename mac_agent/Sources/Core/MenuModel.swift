@@ -1,38 +1,38 @@
 import Foundation
 
-enum MenuAction: String {
+public enum MenuAction: String, Sendable {
     case togglePause, retryNow, openNAS, openSettings, toggleLoginItem, selfCheck, install, about, uninstall, quit
 }
 
-struct MenuRow: Equatable {
-    enum Kind: Equatable { case header, info, item, separator }
-    var kind: Kind
-    var title: String
-    var enabled: Bool = true
-    var checked: Bool? = nil
-    var action: MenuAction? = nil
+public struct MenuRow: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable { case header, info, item, separator }
+    public var kind: Kind
+    public var title: String
+    public var enabled: Bool = true
+    public var checked: Bool? = nil
+    public var action: MenuAction? = nil
 
-    static func header(_ title: String) -> MenuRow { MenuRow(kind: .header, title: title, enabled: false) }
-    static func info(_ title: String) -> MenuRow { MenuRow(kind: .info, title: title, enabled: false) }
-    static func item(_ title: String, _ action: MenuAction, enabled: Bool = true) -> MenuRow {
+    public static func header(_ title: String) -> MenuRow { MenuRow(kind: .header, title: title, enabled: false) }
+    public static func info(_ title: String) -> MenuRow { MenuRow(kind: .info, title: title, enabled: false) }
+    public static func item(_ title: String, _ action: MenuAction, enabled: Bool = true) -> MenuRow {
         MenuRow(kind: .item, title: title, enabled: enabled, action: action)
     }
-    static func toggle(_ title: String, _ action: MenuAction, on: Bool) -> MenuRow {
+    public static func toggle(_ title: String, _ action: MenuAction, on: Bool) -> MenuRow {
         MenuRow(kind: .item, title: title, enabled: true, checked: on, action: action)
     }
-    static var separator: MenuRow { MenuRow(kind: .separator, title: "") }
+    public static var separator: MenuRow { MenuRow(kind: .separator, title: "") }
 }
 
-struct MenuSection: Equatable {
-    var rows: [MenuRow]
+public struct MenuSection: Equatable, Sendable {
+    public var rows: [MenuRow]
 }
 
 /// 菜单文案是这一块对用户最直接的部分，单独做成纯函数，便于测试各种状态。
-enum MenuBuilder {
-    static func build(snapshot: AgentSnapshot,
-                      launchAtLogin: Bool,
-                      installed: Bool,
-                      maxResults: Int = 4) -> [MenuSection] {
+public enum MenuBuilder {
+    public static func build(snapshot: AgentSnapshot,
+                             launchAtLogin: Bool,
+                             installed: Bool,
+                             maxResults: Int = 4) -> [MenuSection] {
         var sections: [MenuSection] = []
         sections.append(MenuSection(rows: statusRows(snapshot: snapshot)))
         sections.append(MenuSection(rows: resultRows(snapshot: snapshot, maxResults: maxResults)))
@@ -42,7 +42,7 @@ enum MenuBuilder {
         return sections
     }
 
-    static func statusText(_ s: AgentSnapshot) -> String {
+    public static func statusText(_ s: AgentSnapshot) -> String {
         if s.keyRejected { return "API Key 被拒绝" }
         if !s.keyConfigured { return "还没设置 API Key" }
         if s.paused { return "已暂停监视" }
@@ -79,7 +79,7 @@ enum MenuBuilder {
         return rows
     }
 
-    static func resultLine(_ record: ResultRecord) -> String {
+    public static func resultLine(_ record: ResultRecord) -> String {
         let time = timeText(record.at)
         let kind = record.kind == ClipKind.magnet.rawValue ? "磁力" : "网址"
         return "\(time) · \(kind) · \(truncate(record.detail, 30))"
@@ -113,7 +113,7 @@ enum MenuBuilder {
 
     // MARK: - 小工具
 
-    static func prettyAddress(_ raw: String) -> String {
+    public static func prettyAddress(_ raw: String) -> String {
         guard let url = URL(string: normalized(raw)) else { return raw }
         let host = url.host ?? raw
         let port = url.port.map { ":\($0)" } ?? ""
@@ -126,13 +126,13 @@ enum MenuBuilder {
         return "http://" + text
     }
 
-    static func timeText(_ epoch: Double) -> String {
+    public static func timeText(_ epoch: Double) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter.string(from: Date(timeIntervalSince1970: epoch))
     }
 
-    static func truncate(_ text: String, _ limit: Int) -> String {
+    public static func truncate(_ text: String, _ limit: Int) -> String {
         if text.count <= limit { return text }
         return String(text.prefix(limit - 1)) + "…"
     }

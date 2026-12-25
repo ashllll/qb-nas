@@ -1,0 +1,56 @@
+# 唯一 Docker 构建上下文排除清单（置于仓库根路径，确保 docker build -f deploy/docker/Dockerfile . 生效）
+# 允许的构建输入：pyproject.toml、uv.lock、README.md、LICENSE、magnet_harvester/、static/、config/category_keywords.json
+.git/
+.gitignore
+.gitattributes
+.github/
+.husky/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.mypy_cache/
+.coverage
+.coverage.*
+*.egg-info/
+tests/
+docs/
+doc/
+scripts/
+mac_agent/
+deploy/
+node_modules/
+research/
+qb-nas/
+.agents/
+.planning/
+.worktrees/
+.claude/
+.cursor/
+.codegraph/
+.codebase-memory/
+.context/
+.reasonix/
+.omo/
+data/
+logs/
+*.log
+*.md
+.env
+.env.*
+.DS_Store
+codegraph.json
+enable-agent-skills-hooks.ps1
+
+# 目录级排除无法用 ! 救回子文件，因此 config/ 按文件排除并显式放行关键词规则
+config/*
+!config/category_keywords.json
+
+# 显式放行打包与元数据所需的根目录文件
+!README.md
+!LICENSE
+!pyproject.toml
+!uv.lock

@@ -436,24 +436,14 @@ def test_empty_shell_detection():
 
 @pytest.mark.asyncio
 async def test_host_rate_limiter_spaces_requests():
-    limiter = HostRateLimiter(0.5)
-    waits: list[float] = []
+    import time
 
-    async def fake_sleep(delay: float) -> None:
-        waits.append(delay)
-
-    # 直接替换 asyncio.sleep，避免测试真的睡
-    import magnet_harvester.page_fetch as module
-
-    original = module.asyncio.sleep
-    module.asyncio.sleep = fake_sleep
-    try:
-        await limiter.wait("site.test")
-        await limiter.wait("site.test")
-        await limiter.wait("site.test")
-    finally:
-        module.asyncio.sleep = original
-    assert waits, "同一站点的连续请求必须被拉开间隔"
+    limiter = HostRateLimiter(0.06)
+    started = time.monotonic()
+    await limiter.wait("site.test")
+    await limiter.wait("site.test")
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.04, f"同一站点的连续请求必须被拉开间隔（实际 {elapsed:.4f}s）"
 
 
 class RecordingRoute:

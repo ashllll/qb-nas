@@ -23,7 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, List, Protocol, Set
 
-from magnet_harvester.config import CrawlerConfig, settings
+from magnet_harvester.config import CrawlerConfig, read_secret, settings
 from magnet_harvester.dynamic_page import DynamicPagePolicy
 from magnet_harvester.magnet_sources import (
     MagnetSourceExtractor,
@@ -143,7 +143,7 @@ class MagnetCrawler:
         self._target_admission = target_admission or CrawlTargetAdmission(
             allow_fake_ip=self._config.allow_fake_ip
         )
-        self._site_auth = site_auth or SiteAuth.from_raw(settings.SITE_COOKIES)
+        self._site_auth = site_auth or SiteAuth.from_raw(read_secret(settings.SITE_COOKIES))
         self._magnet_sources = MagnetSourceExtractor(
             allowed_resolutions=self._config.allowed_resolutions
         )
@@ -228,28 +228,28 @@ class MagnetCrawler:
         crawl_timeout = self._crawl_timeout(effective_depth)
         timed_out_metrics: CrawlMetrics | None = None
         try:
-            while True:
-                try:
-                    msg = await asyncio.wait_for(events.get(), timeout=crawl_timeout)
-                except asyncio.TimeoutError:
-                    log.error(
-                        "爬取会话超时 url=%s depth=%d timeout=%ds",
-                        url,
-                        effective_depth,
-                        crawl_timeout,
-                    )
-                    timed_out_metrics = self._current_metrics()
-                    timed_out_metrics.note_error(FailureReason.TIMEOUT.value)
-                    yield {
-                        "type": "error",
-                        "msg": f"爬取超时 ({crawl_timeout}s)",
-                        "url": url,
-                        "reason": FailureReason.TIMEOUT.value,
-                    }
-                    break
-                if msg is None:
-                    break
-                yield msg
+            # Python 3.11 asyncio.timeout：整轮抓取硬墙钟上限（而非每次事件重置的空闲超时）
+            async with asyncio.timeout(crawl_timeout):
+                while True:
+                    msg = await events.get()
+                    if msg is None:
+                        break
+                    yield msg
+        except TimeoutError:
+            log.error(
+                "爬取会话超时 url=%s depth=%d timeout=%ds",
+                url,
+                effective_depth,
+                crawl_timeout,
+            )
+            timed_out_metrics = self._current_metrics()
+            timed_out_metrics.note_error(FailureReason.TIMEOUT.value)
+            yield {
+                "type": "error",
+                "msg": f"爬取超时 ({crawl_timeout}s)",
+                "url": url,
+                "reason": FailureReason.TIMEOUT.value,
+            }
         except Exception as e:
             log.error(f"爬取过程异常: {e}")
             yield {

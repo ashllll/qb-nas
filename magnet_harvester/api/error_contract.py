@@ -121,16 +121,24 @@ def _payload(
     }
 
 
+_EXTRA_STRUCTURED_KEYS = ("matched_count", "max_batch", "error_id", "retry_after")
+
+
 def _http_exception_payload(request: Request, exc: StarletteHTTPException) -> dict[str, Any]:
     status_code = exc.status_code
     raw = exc.detail
     detail = ""
     code: str | None = None
     hint: str | None = None
+    extras: dict[str, Any] = {}
     if isinstance(raw, dict):
         detail = str(raw.get("detail") or raw.get("message") or "")
         code = str(raw.get("code") or "") or None
         hint = raw.get("hint") or None
+        for key in _EXTRA_STRUCTURED_KEYS:
+            if key in raw and raw[key] is not None:
+                val = raw[key]
+                extras[key] = redact(val) if isinstance(val, str) else val
     else:
         detail = str(raw or "")
 
@@ -145,7 +153,9 @@ def _http_exception_payload(request: Request, exc: StarletteHTTPException) -> di
             else "这台设备当前只读。浏览器页面在局域网内不需要 key；"
             "程序调用请在 X-API-Key 头里带上 API_KEY。"
         )
-    return _payload(status_code, detail, code=code, hint=hint)
+    result = _payload(status_code, detail, code=code, hint=hint)
+    result.update(extras)
+    return result
 
 
 async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:

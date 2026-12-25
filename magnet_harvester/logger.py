@@ -1,9 +1,8 @@
 """
 Logging configuration for Magnet Harvester.
 
-Provides a single configure_logging() entry point called from main.py lifespan.
-Console output is INFO+ with compact format; optional file output is DEBUG+ with
-full detail and rotation.
+Provides a single configure_logging() entry point with universal case-insensitive
+credential redaction across console, file, and uvicorn handlers.
 """
 
 from __future__ import annotations
@@ -17,33 +16,51 @@ from pathlib import Path
 
 from uvicorn.logging import AccessFormatter, DefaultFormatter
 
+# ── 统一大小写不敏感凭据脱敏 ─────────────────────────
 
-# ── uvicorn access log 脱敏 ─────────────────────────
+_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # 查询串或键值形式：api_key=... / API_KEY=...
+    (re.compile(r"(api_key=)[^&\s\"']*", re.IGNORECASE), r"\1***"),
+    # 请求头形式：X-API-Key: ...
+    (re.compile(r"(x-api-key\s*:\s*)[^\s,;\"']+", re.IGNORECASE), r"\1***"),
+    # Authorization: Bearer ... / Basic ...
+    (re.compile(r"(authorization\s*:\s*(?:bearer|basic)\s+)[^\s,;\"']+", re.IGNORECASE), r"\1***"),
+    # aria2 JSON-RPC token:...
+    (re.compile(r"(token:)[^\s\"',\]\}]+", re.IGNORECASE), r"\1***"),
+)
 
-_API_KEY_RE = re.compile(r"(api_key=)[^&\s]*")
+
+def redact_secrets(text: str) -> str:
+    """对最终日志输出字符串做大小写不敏感全量脱敏（一次覆盖 msg/args/exc_text）。"""
+    out = text
+    for pattern, repl in _REDACT_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+class RedactingFormatter(logging.Formatter):
+    """通用脱敏 Formatter：对 super().format(record) 的完整输出统一打码。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
 
 
 class RedactingAccessFormatter(AccessFormatter):
-    """uvicorn access formatter：将 request line 中的 api_key 值脱敏。"""
+    """uvicorn access formatter：将 request line 中的 api_key 等凭据脱敏。"""
 
     def format(self, record: logging.LogRecord) -> str:
-        return _API_KEY_RE.sub(r"\1***", super().format(record))
+        return redact_secrets(super().format(record))
 
 
 class RedactingDefaultFormatter(DefaultFormatter):
-    """uvicorn default formatter：WebSocket 握手等 message 里的 api_key 也脱敏。
-
-    WebSocket 无法带自定义请求头，浏览器把 Key 放查询参数；uvicorn 会把整条
-    URL 写进 `uvicorn.error`（"WebSocket /ws?api_key=... [accepted]"），
-    这里统一打码，避免 Key 落进 docker logs。
-    """
+    """uvicorn default formatter：WebSocket 握手及错误堆栈里的凭据统一脱敏。"""
 
     def format(self, record: logging.LogRecord) -> str:
-        return _API_KEY_RE.sub(r"\1***", super().format(record))
+        return redact_secrets(super().format(record))
 
 
 def uvicorn_log_config() -> dict:
-    """基于 uvicorn 默认 LOGGING_CONFIG，替换 access formatter 为脱敏版。"""
+    """基于 uvicorn 默认 LOGGING_CONFIG，替换 access/default formatter 为脱敏版。"""
     from uvicorn.config import LOGGING_CONFIG
 
     config = copy.deepcopy(LOGGING_CONFIG)
@@ -60,11 +77,11 @@ def uvicorn_log_config() -> dict:
     return config
 
 
-# ── Console formatter ──────────────────────────
+# ── Console & File formatters ──────────────────────────
 
 
-class _ColorlessConsoleFormatter(logging.Formatter):
-    """Clean console formatter — timestamps, level, message (no ANSI)."""
+class _ColorlessConsoleFormatter(RedactingFormatter):
+    """Clean console formatter — timestamps, level, message (no ANSI, redacted)."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -73,11 +90,8 @@ class _ColorlessConsoleFormatter(logging.Formatter):
         )
 
 
-# ── File formatter ─────────────────────────────
-
-
-class _DetailFormatter(logging.Formatter):
-    """Full-detail formatter for log files — includes module, line number."""
+class _DetailFormatter(RedactingFormatter):
+    """Full-detail formatter for log files — includes module, line number (redacted)."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -96,39 +110,19 @@ def configure_logging(
     backup_count: int = 3,
     quiet_third_party: bool = True,
 ) -> None:
-    """Configure application-wide logging.
-
-    Parameters
-    ----------
-    level : str
-        Root logger level (e.g. "DEBUG", "INFO", "WARNING"). Default "INFO".
-    log_file : str | None
-        Path to an optional rotating file log. When None, no file handler is
-        added.
-    max_bytes : int
-        Maximum size per log file before rotation (default 10 MB).
-    backup_count : int
-        Number of rotated backup files to keep (default 3).
-    quiet_third_party : bool
-        When True, raises httpx, httpcore, and other noisy loggers to
-        WARNING level.
-    """
+    """Configure application-wide logging with universal secret redaction."""
     root = logging.getLogger()
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
 
-    # Remove any pre-existing handlers (e.g. if configured twice in tests)
     for handler in list(root.handlers):
         handler.close()
         root.removeHandler(handler)
 
-    # ── Console handler ──
     console = logging.StreamHandler(sys.stdout)
-    # 控制台跟着 LOG_LEVEL 走；写死 INFO 会让 LOG_LEVEL=DEBUG 的排查看不到任何调试行。
     console.setLevel(root.level)
     console.setFormatter(_ColorlessConsoleFormatter())
     root.addHandler(console)
 
-    # ── File handler (optional, rotated) ──
     if log_file:
         path = Path(log_file)
         try:
@@ -145,7 +139,6 @@ def configure_logging(
         except OSError:
             root.warning("无法创建或写入文件日志 %s，跳过文件日志", path)
 
-    # ── Quiet third-party loggers ──
     if quiet_third_party:
         _quiet_logger("httpx", logging.WARNING)
         _quiet_logger("httpcore", logging.WARNING)

@@ -44,7 +44,7 @@ def test_as_dict_does_not_access_globals():
 
 def test_as_dict_uptime_format():
     s = SystemStats()
-    s.start_time = time.time() - 3665  # 1h 1m 5s ago
+    s.start_time = time.monotonic() - 3665  # 1h 1m 5s ago
 
     result = s.as_dict()
 

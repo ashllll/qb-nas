@@ -1,6 +1,10 @@
 import SwiftUI
 import AppKit
+#if canImport(QBNASCore)
+import QBNASCore
+#endif
 
+@MainActor
 final class SelfCheckModel: ObservableObject {
     @Published var lines: [(String, String)] = []
     @Published var logTail: String = ""
@@ -26,13 +30,22 @@ final class SelfCheckModel: ObservableObject {
 
     func reload() {
         let s = snapshotProvider()
-        let keychainWorking = keychainUsable()
+        let keychainState = Keychain.readResult()
+        let keyLine: String
+        switch keychainState {
+        case .found:
+            keyLine = settings.keySourceDescription
+        case .notFound:
+            keyLine = "\(settings.keySourceDescription)（钥匙串可用，尚未写入 Key）"
+        case .error(let status):
+            keyLine = "\(settings.keySourceDescription) · 钥匙串访问失败（OSStatus \(status)）"
+        }
         lines = [
             ("版本", "\(s.version) · \(Installer.currentBundle.path)"),
-            ("地址", s.baseURL),
+            ("地址", Redact.urlSummary(s.baseURL)),
             ("NAS", s.online ? "在线" : "不在线\(s.lastError.map { "（\($0)）" } ?? "")"),
-            ("队列", "\(s.queueCount) 条待发"),
-            ("API Key", "\(settings.keySourceDescription)\(keychainWorking ? "" : " · 钥匙串当前不可用")"),
+            ("队列", "\(s.queueCount) 条待发 · \(s.trackedJobCount) 个网页任务"),
+            ("API Key", keyLine),
             ("登录项", loginItemText()),
             ("已装到", Installer.isInstalled ? LaunchAgent.paths.app.path : "还在临时位置（未安装）"),
             ("数据目录", settings.supportDir.path),
@@ -40,18 +53,27 @@ final class SelfCheckModel: ObservableObject {
         ]
         logTail = log.tail(40)
         copied = false
+        Task { [weak self] in
+            guard let self else { return }
+            let freshTail = await self.log.tailAsync(40)
+            self.logTail = freshTail
+        }
     }
 
-    /// 只写「已安装」不算数：plist 可能还指向已被删掉的下载/构建目录。
+    /// 反映 ServiceManagement (SMAppService.agent) 真实注册与批准状态（非阻塞原生属性）。
     private func loginItemText() -> String {
-        guard LaunchAgent.isInstalled() else { return "未安装" }
-        guard LaunchAgent.plistMatchesBinary() else { return "已安装，但指向的旧路径已失效（重新打开 app 会自动修正）" }
-        return LaunchAgent.isLoaded() ? "已安装并已加载" : "已安装，未加载"
-    }
-
-    private func keychainUsable() -> Bool {
-        // 环境变量提供 key 时不算钥匙串可用性，只判断实际读写是否成功。
-        Keychain.read() != nil || Keychain.hasKey()
+        switch LaunchAgent.status {
+        case .enabled:
+            return "已启用（SMAppService 托管）"
+        case .requiresApproval:
+            return "待系统设置批准（系统设置 → 通用 → 登录项）"
+        case .notRegistered:
+            return "未启用"
+        case .notFound:
+            return "未找到内嵌服务定义"
+        @unknown default:
+            return "未知状态"
+        }
     }
 
     func openLogFolder() {
@@ -109,6 +131,7 @@ struct SelfCheckView: View {
     }
 }
 
+@MainActor
 final class InstallViewModel: ObservableObject {
     let installed: Bool
     let targetPath: String

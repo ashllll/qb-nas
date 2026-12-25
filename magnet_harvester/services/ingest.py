@@ -53,6 +53,10 @@ log = logging.getLogger(__name__)
 _MAX_JOB_ERRORS = 20
 
 
+class _ItemDownloadError(RuntimeError):
+    """内部信号：单条自动下载失败（记录错误并继续整轮抓取，但不掩盖回执写库中断）。"""
+
+
 class IngestService:
     """上报入口 + 抓取任务执行器。"""
 
@@ -88,13 +92,10 @@ class IngestService:
         self._max_attempts = max(1, int(max_attempts))
         self._semaphore = asyncio.Semaphore(max(1, int(job_concurrency)))
         self._running: dict[str, asyncio.Task] = {}
-        # 同一 event_id 的处理串行化：Mac 重发/并发重试时，第二次必须看到第一次记下的结果，
-        # 而不是两条并行处理各自「看到还没处理过」。有上限，长期运行不会积累。
-        self._event_locks: dict[str, asyncio.Lock] = {}
-        self._event_locks_guard = asyncio.Lock()
-        self._MAX_EVENT_LOCKS = 1024
-        # 「查同网址任务 + 建任务」必须在同一个临界区：落盘改走线程池后，两步之间会
-        # 让出事件循环，并发上报会各自查到空、各建一个任务（以前同步调用天然原子）。
+        # 同一 event_id 的处理串行化：使用 WeakValueDictionary 自动随持锁协程结束回收，
+        # 彻底消除满上限手动淘汰引发的并发锁穿透竞态。
+        self._event_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # 「查同网址任务 + 建任务」必须在同一个临界区
         self._job_create_lock = asyncio.Lock()
         self._item_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -121,18 +122,12 @@ class IngestService:
             return response
 
     async def _event_lock(self, event_id: str) -> asyncio.Lock:
-        """按 event_id 取一把串行锁（有上限，满了先清掉没人持有的）。"""
-        async with self._event_locks_guard:
-            lock = self._event_locks.get(event_id)
-            if lock is None:
-                if len(self._event_locks) >= self._MAX_EVENT_LOCKS:
-                    for key, candidate in list(self._event_locks.items()):
-                        if not candidate.locked():
-                            del self._event_locks[key]
-                            break
-                lock = asyncio.Lock()
-                self._event_locks[event_id] = lock
-            return lock
+        """按 event_id 取一把 WeakValueDictionary 串行锁：锁被持有期间永不被淘汰。"""
+        lock = self._event_locks.get(event_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._event_locks[event_id] = lock
+        return lock
 
     async def _handle_event_once(
         self,
@@ -192,9 +187,11 @@ class IngestService:
                     "event_id": event_id,
                     "kind": req.kind.value,
                     "status": response.get("status", ""),
+                    "reason": response.get("reason") or "",
                     "item_id": response.get("item_id"),
                     "job_id": response.get("job_id"),
                     "device": req.device or "",
+                    "created_at": utc_now().isoformat(),
                 },
             )
         )
@@ -266,7 +263,10 @@ class IngestService:
                 and current is not None
                 and current.status in {TaskStatus.pending, TaskStatus.error}
             ):
-                await self._download_one(item.hash)
+                try:
+                    await self._download_one(item.hash)
+                except Exception as exc:
+                    raise _ItemDownloadError(str(exc) or type(exc).__name__) from exc
             return added
 
     async def _download_one(self, hash_key: str) -> None:
@@ -315,14 +315,22 @@ class IngestService:
         """有限取回 torrent；每一跳先校验，绝不把种子 URL 当下载内容提交。"""
         admission = CrawlTargetAdmission(allow_fake_ip=settings.CRAWLER_ALLOW_FAKE_IP)
         current = url.strip()
+        proxy = settings.CRAWLER_EGRESS_PROXY.strip() or None
         try:
             async with asyncio.timeout(45):
                 async with httpx.AsyncClient(
-                    follow_redirects=False, timeout=15, trust_env=False
+                    follow_redirects=False,
+                    timeout=15,
+                    trust_env=False,
+                    proxy=proxy,
                 ) as client:
                     for hop in range(6):
                         current = await admission.admit(current)
-                        async with client.stream("GET", current) as response:
+                        async with client.stream(
+                            "GET",
+                            current,
+                            headers={"Accept-Encoding": "identity"},
+                        ) as response:
                             if response.status_code in {301, 302, 303, 307, 308}:
                                 location = response.headers.get("location")
                                 if not location or hop == 5:
@@ -454,7 +462,12 @@ class IngestService:
         if job is None:
             return {"ok": False, "status": "rejected", "reason": "任务不存在"}
         if job.status in JobStatus.ACTIVE:
-            return {"ok": True, "status": "accepted", "job_id": job_id, "reason": "任务仍在进行中"}
+            return {
+                "ok": False,
+                "status": "conflict",
+                "job_id": job_id,
+                "reason": "任务正在运行或排队中，无法重复重试",
+            }
         await self._jobs_async.update(
             job_id,
             status=JobStatus.queued,
@@ -516,13 +529,41 @@ class IngestService:
             browser_used = False
             done_metrics: dict = {}
             fatal = ""
+            item_download_error = ""
 
             try:
                 depth = max(1, min(int(job.depth or self._job_depth), self._max_depth()))
                 async for msg in self._crawler.crawl(job.url, depth=depth):
                     kind = msg.get("type")
                     if kind == "found":
-                        result = await self._handle_found(job, msg.get("item") or {})
+                        try:
+                            result = await self._handle_found(job, msg.get("item") or {})
+                        except _ItemDownloadError as exc:
+                            # 单条自动下载失败绝不炸毁整轮抓取：记错误、保留已确认回执并继续处理后续磁力
+                            log.warning("单条磁力下载失败（继续整轮抓取）job=%s: %s", job_id, exc)
+                            err_text = str(exc) or type(exc).__name__
+                            item_download_error = item_download_error or err_text
+                            errors.append(
+                                {
+                                    "msg": err_text,
+                                    "url": job.url,
+                                    "reason": err_text,
+                                }
+                            )
+                            if len(errors) > _MAX_JOB_ERRORS:
+                                del errors[: len(errors) - _MAX_JOB_ERRORS]
+                            counters["found"] += 1
+                            job = (
+                                await self._jobs_async.update(
+                                    job_id,
+                                    **counters,
+                                    errors=errors,
+                                    reason=err_text,
+                                )
+                                or job
+                            )
+                            await self._emit_job(job)
+                            continue
                         counters["found"] += 1
                         if result == "added":
                             counters["added"] += 1
@@ -595,14 +636,17 @@ class IngestService:
             finally:
                 elapsed_ms = int((time.monotonic() - started_wall) * 1000)
 
-            if fatal:
+            if fatal or item_download_error:
                 final = await self._jobs_async.update(
                     job_id,
                     status=JobStatus.error,
-                    reason=fatal,
+                    reason=fatal or item_download_error,
                     message="抓取失败",
-                    submission_unknown=True,
+                    submission_unknown=bool(fatal),
                     elapsed_ms=elapsed_ms,
+                    browser_used=browser_used,
+                    errors=errors,
+                    finished_at=iso_utc(utc_now()),
                     **counters,
                 )
             else:
@@ -677,16 +721,16 @@ class IngestService:
             await self._classification.failed(hash_key, f"分类失败：{exc or '已取消'}")
             raise
 
-    # ── 任务查询 ──────────────────────────
+    # ── 任务查询（全异步，避免同步 SQLite 阻塞事件循环）──────────────
 
-    def list_jobs(self, *, limit: int = 20, status: Optional[str] = None) -> list[dict]:
-        return [job.as_dict() for job in self._jobs.list(limit=limit, status=status)]
+    async def list_jobs(self, *, limit: int = 20, status: Optional[str] = None) -> list[dict]:
+        return [job.as_dict() for job in await self._jobs_async.list(limit=limit, status=status)]
 
-    def job_counts(self) -> dict:
-        return self._jobs.counts()
+    async def job_counts(self) -> dict:
+        return await self._jobs_async.counts()
 
-    def get_job(self, job_id: str) -> Optional[dict]:
-        job = self._jobs.get(job_id)
+    async def get_job(self, job_id: str) -> Optional[dict]:
+        job = await self._jobs_async.get(job_id)
         return job.as_dict() if job is not None else None
 
     # ── 快照 ──────────────────────────────

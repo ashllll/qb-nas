@@ -6,7 +6,7 @@
 
     40 位大写 hex
 
-base32 一律解码成 hex；其余写法只做大小写归一，不改变信息。
+严格校验尾部边界（``(?![0-9A-Za-z])``），杜绝超长或 36 位非法串被静默截断为 32/40 位。
 """
 
 from __future__ import annotations
@@ -20,14 +20,42 @@ import urllib.parse
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _CANONICAL_RE = re.compile(r"^[0-9A-F]{40}$")
 _BASE32_RE = re.compile(r"^[A-Za-z2-7]{32}$")
-# 32 位且全是 hex 字符：既能被当成（不存在的）截断 hex，也能被 base32 解出 20 字节。
-# 这种 token 是歧义的，见 _normalize_token。
 _HEX_LIKE32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
-_BTIH_RE = re.compile(r"btih:([0-9a-fA-F]{40}|[A-Za-z2-7]{32})", re.IGNORECASE)
+# 严格尾部负前瞻：禁止 41 位 hex 或 36 位非法串被静默截断前 40 / 32 位
+_BTIH_RE = re.compile(
+    r"btih:([0-9a-fA-F]{40}|[A-Za-z2-7]{32})(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def extract_btih(magnet_or_text: str) -> str | None:
+    """从 magnet URL 或含 xt=urn:btih:... 的文本中提取并归一化唯一合法 40 位大写 hex。"""
+    if not magnet_or_text or not isinstance(magnet_or_text, str):
+        return None
+    cleaned = html.unescape(magnet_or_text.strip()).strip("'\" \t\r\n")
+    if not cleaned:
+        return None
+    # 优先走标准 RFC 3986 query 参数精确 fullmatch，避免子串误匹配或超长截断
+    if cleaned.lower().startswith("magnet:?"):
+        query = urllib.parse.urlsplit(cleaned).query
+        for pair in query.split("&"):
+            if not pair:
+                continue
+            k, sep, v = pair.partition("=")
+            if not sep or urllib.parse.unquote(k).strip().lower() != "xt":
+                continue
+            xt_val = urllib.parse.unquote(v).strip()
+            if xt_val.lower().startswith("urn:btih:"):
+                token = xt_val[9:]
+                normalized = _normalize_token(token)
+                if normalized is not None:
+                    return normalized
+        return None
+    return normalize_infohash(cleaned)
 
 
 def normalize_infohash(value: str | None) -> str | None:
-    """把任意 btih 写法归一成 40 位大写 hex；无法识别返回 None。"""
+    """把任意 btih 写法归一成 40 位大写 hex；无法识别或超长非法返回 None。"""
     if not value or not isinstance(value, str):
         return None
     for candidate in _candidates(value):
@@ -43,31 +71,42 @@ def is_valid_infohash(value: str | None) -> bool:
 
 
 def _candidates(value: str):
-    """按「先 BTIH 取值，再整体」的顺序产出候选 token。"""
+    """按「先 BTIH 严格参数取值，再整体」的顺序产出候选 token。"""
     text = html.unescape(value.strip()).strip("'\" \t\r\n")
     if not text:
         return
+    # 若为 magnet:? URL，严格按 query 的 xt 参数完整值校验，绝不对超长串做局部截断
+    if text.lower().startswith("magnet:?"):
+        query = urllib.parse.urlsplit(text).query
+        for pair in query.split("&"):
+            if not pair:
+                continue
+            k, sep, v = pair.partition("=")
+            if not sep or urllib.parse.unquote(k).strip().lower() != "xt":
+                continue
+            xt_val = urllib.parse.unquote(v).strip()
+            if xt_val.lower().startswith("urn:btih:"):
+                yield xt_val[9:]
+        return
+
     decoded = urllib.parse.unquote(text)
     for source in (text, decoded):
         match = _BTIH_RE.search(source)
         if match:
             yield match.group(1)
     for source in (text, decoded):
-        if source.lower().startswith("magnet:"):
-            continue  # 整串磁力链接本身不是哈希
+        if source.lower().startswith("magnet:") or "btih:" in source.lower():
+            continue
         token = source.strip()
         if token:
             yield token
 
 
 def _normalize_token(token: str) -> str | None:
-    if _HEX40_RE.match(token):
+    if _HEX40_RE.fullmatch(token):
         return token.upper()
-    if _BASE32_RE.match(token):
-        if _HEX_LIKE32_RE.match(token):
-            # 32 位全是 hex 字符：真正的 base32 infohash 里出现这种串的概率约 2^-32，
-            # 而站点把 40 位 hex 截断成 32 位却很常见。按 base32 解会得到一个
-            # 不存在的 infohash（去重、下载全错），所以这里宁可判为无法识别。
+    if _BASE32_RE.fullmatch(token):
+        if _HEX_LIKE32_RE.fullmatch(token):
             return None
         return _base32_to_hex(token)
     return None

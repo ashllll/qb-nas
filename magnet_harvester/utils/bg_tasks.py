@@ -1,14 +1,17 @@
 """
-BGTaskManager — wraps asyncio.create_task with exception logging.
+BGTaskManager — wraps asyncio.create_task with exception logging, O(1) OrderedDict
+snapshot eviction, and UTC-aware ISO timestamps.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
+
+from magnet_harvester.utils.timeutil import iso_utc, utc_now
 
 log = logging.getLogger(__name__)
 
@@ -19,8 +22,8 @@ class TaskSnapshot:
     name: str
     status: str = "running"
     error: str | None = None
-    created_at: float = 0.0
-    finished_at: float | None = None
+    created_at: str = ""
+    finished_at: str | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -41,7 +44,8 @@ class BGTaskManager:
     def __init__(self):
         self._tasks: set[asyncio.Task] = set()
         self._task_ids: dict[asyncio.Task, str] = {}
-        self._snapshots: dict[str, TaskSnapshot] = {}
+        self._snapshots: OrderedDict[str, TaskSnapshot] = OrderedDict()
+        self._completed_order: OrderedDict[str, None] = OrderedDict()
         self._closing = False
 
     def create(self, coro, name: str | None = None) -> asyncio.Task:
@@ -56,13 +60,13 @@ class BGTaskManager:
         try:
             task.task_id = task_id
         except AttributeError:
-            pass  # 非 CPython 运行时可能不支持 Task 动态属性
+            pass
         self._tasks.add(task)
         self._task_ids[task] = task_id
         self._snapshots[task_id] = TaskSnapshot(
             task_id=task_id,
             name=task_name,
-            created_at=time.time(),
+            created_at=iso_utc(utc_now()),
         )
         task.add_done_callback(self._on_done)
         return task
@@ -109,7 +113,9 @@ class BGTaskManager:
         task_id = self._task_ids.pop(task, None)
         snapshot = self._snapshots.get(task_id or "")
         if snapshot is not None:
-            snapshot.finished_at = time.time()
+            snapshot.finished_at = iso_utc(utc_now())
+            if task_id:
+                self._completed_order[task_id] = None
 
         if task.cancelled():
             if snapshot is not None:
@@ -131,25 +137,14 @@ class BGTaskManager:
         self._cleanup_snapshots()
 
     def _cleanup_snapshots(self) -> None:
-        """Remove oldest completed/failed/cancelled snapshots when exceeding limit."""
-        if len(self._snapshots) <= self.MAX_COMPLETED_SNAPSHOTS:
-            return
-        # 收集已完成的 snapshot，按 finished_at 排序，删除最旧的
-        finished = [(sid, s) for sid, s in self._snapshots.items() if s.finished_at is not None]
-        finished.sort(key=lambda x: x[1].finished_at or 0)
-        to_remove = len(self._snapshots) - self.MAX_COMPLETED_SNAPSHOTS
-        for sid, _ in finished[:to_remove]:
-            self._snapshots.pop(sid, None)
+        """O(1) 淘汰最旧已完成快照（OrderedDict FIFO），永不触发 O(N log N) 重排。"""
+        while len(self._snapshots) > self.MAX_COMPLETED_SNAPSHOTS and self._completed_order:
+            oldest_id, _ = self._completed_order.popitem(last=False)
+            self._snapshots.pop(oldest_id, None)
 
     @staticmethod
     def spawn(coro, *, task_manager=None, name: str | None = None) -> asyncio.Task:
-        """Create a background task, optionally tracked by a BGTaskManager.
-
-        When task_manager is provided, uses manager.create() for lifecycle tracking.
-        Otherwise creates a bare asyncio.Task with a done-callback that logs
-        unhandled exceptions — a safe fallback for callers that don't need
-        full lifecycle management.
-        """
+        """Create a background task, optionally tracked by a BGTaskManager."""
         if task_manager is not None:
             try:
                 return task_manager.create(coro, name=name)

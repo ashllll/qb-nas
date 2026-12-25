@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import sys
 import time
@@ -26,16 +27,17 @@ from magnet_harvester.crawler import MagnetCrawler
 
 
 def _config_from_args(args: argparse.Namespace) -> CrawlerConfig:
-    config = settings.crawler
+    base = settings.crawler
+    updates: dict[str, Any] = {}
     if args.depth:
-        config.max_depth = max(config.max_depth, int(args.depth))
+        updates["max_depth"] = max(base.max_depth, int(args.depth))
     if args.no_browser:
-        config.browser_fallback = False
+        updates["browser_fallback"] = False
     if args.concurrency:
-        config.per_host_concurrency = max(1, int(args.concurrency))
+        updates["per_host_concurrency"] = max(1, int(args.concurrency))
     if args.min_interval is not None:
-        config.per_host_min_interval = max(0.0, float(args.min_interval))
-    return config
+        updates["per_host_min_interval"] = max(0.0, float(args.min_interval))
+    return dataclasses.replace(base, **updates) if updates else dataclasses.replace(base)
 
 
 async def _run_once(

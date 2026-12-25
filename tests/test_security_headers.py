@@ -11,7 +11,9 @@ from magnet_harvester.api.security import install_security_guard, install_securi
 
 EXPECTED = {
     "content-security-policy": (
-        "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; connect-src 'self' ws: wss:; "
+        "form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     ),
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",

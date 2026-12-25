@@ -27,10 +27,8 @@ class SystemStats:
     crawl_requests: int = 0
     download_requests: int = 0
     api_calls: int = 0
-    start_time: float = field(default_factory=time.time)
-    # 刻意使用 threading.Lock 而非 asyncio.Lock：
-    # 所有加锁操作均为同步 O(1) 整数递增，无 await 点，
-    # threading.Lock 可同时兼容 asyncio 和原生线程场景。
+    # 单调时钟免疫 NTP 回拨，uptime 永不变负数
+    start_time: float = field(default_factory=time.monotonic)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def record_crawl(self):
@@ -47,7 +45,7 @@ class SystemStats:
 
     def as_dict(self) -> dict:
         with self._lock:
-            uptime = time.time() - self.start_time
+            uptime = max(0.0, time.monotonic() - self.start_time)
             return {
                 "uptime_sec": round(uptime, 1),
                 "uptime_human": _format_uptime(uptime),

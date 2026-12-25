@@ -22,9 +22,11 @@ async def test_build_runtime_wires_all_components(monkeypatch):
             pass
 
     class FakeQbit:
-        def __init__(self, config):
+        def __init__(self, config, *, db=None, trackers=None):
             assert isinstance(config, Aria2Config)
             self._config = config
+            self.db = db
+            self.trackers = trackers
             self.rpc_url = config.rpc_url
             self.save_path = config.save_path
             self.closed = False

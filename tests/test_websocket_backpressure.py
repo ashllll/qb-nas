@@ -115,7 +115,7 @@ async def test_initial_queue_is_bounded(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_large_initial_snapshot_is_fast_and_converges():
-    """2000 条快照分页发送 <3s，且不触发 initial snapshot did not converge。"""
+    """默认 init_max_items=500 截断保护；显式 init_max_items=None 时 2000 条快照分页 <3s 收敛。"""
     backend = InMemoryItemStore()
     for index in range(2000):
         backend.add(
@@ -125,7 +125,23 @@ async def test_large_initial_snapshot_is_fast_and_converges():
                 magnet=f"magnet:?xt=urn:btih:SNAP-{index:04d}",
             )
         )
-    broadcaster = WSBroadcaster(MagicMock(), store=AsyncItemStore(backend))
+
+    # 1) 默认收窄上限 500：首屏快、有界、显式回报 truncated=True + total=2000
+    capped_broadcaster = WSBroadcaster(MagicMock(), store=AsyncItemStore(backend))
+    ws_capped = RecordingWebSocket()
+    await capped_broadcaster.send_init_from_store(ws_capped)
+    capped_msgs = [json.loads(data) for data in ws_capped.sent]
+    capped_delivered = {
+        item["hash"] for message in capped_msgs for item in message.get("items", [])
+    }
+    assert len(capped_delivered) == 500
+    assert capped_msgs[0]["type"] == "init"
+    assert capped_msgs[-1]["type"] == "init_done"
+    assert capped_msgs[-1]["truncated"] is True
+    assert capped_msgs[-1]["total"] == 2000
+
+    # 2) 显式无上限（init_max_items=None）：完整 4 页发送并在 <3s 收敛
+    broadcaster = WSBroadcaster(MagicMock(), store=AsyncItemStore(backend), init_max_items=None)
     ws = RecordingWebSocket()
 
     started = time.monotonic()

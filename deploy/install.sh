@@ -57,6 +57,25 @@ trap 'die "第 $LINENO 行失败（退出码 $?）。上面的输出是原因。
 
 lan_ip() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1; }
 
+# 跨平台路径规范化（GNU/BSD/macOS/fnOS 通用，防止 .. 穿越绕过 /vol3 校验）
+canonical_path() {
+  local raw=$1
+  if command -v realpath >/dev/null 2>&1 && realpath -m / >/dev/null 2>&1; then
+    realpath -m -- "$raw"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$raw"
+  else
+    die "缺少 realpath -m 或 python3，无法安全校验路径：$raw"
+  fi
+}
+
+reject_ctrl_chars() {
+  local name=$1 val=$2
+  [ -z "$val" ] && return 0
+  python3 "$SELF_DIR/lib_env.py" validate "$name" "$val" \
+    || die "参数 ${name} 包含非法换行或控制字符"
+}
+
 usage() {
   sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   cat <<'USAGE'
@@ -118,6 +137,27 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+command -v python3 >/dev/null || die "没有 python3"
+[ -f "$SELF_DIR/lib_env.py" ] || die "缺少部署辅助脚本：$SELF_DIR/lib_env.py"
+
+# 前置严格字符集与路径规范化校验（阻断换行注入与 .. 路径穿越）
+reject_ctrl_chars "--prefix" "$PREFIX"
+reject_ctrl_chars "--project" "$PROJECT"
+reject_ctrl_chars "--container" "$CONTAINER"
+reject_ctrl_chars "--image" "$IMAGE"
+reject_ctrl_chars "--api-key" "$API_KEY"
+reject_ctrl_chars "--pypi-index" "$PYPI_INDEX"
+reject_ctrl_chars "--aria2-url" "$ARIA2_RPC_URL"
+reject_ctrl_chars "--aria2-path" "$ARIA2_SAVE_PATH"
+reject_ctrl_chars "--aria2-secret" "$ARIA2_SECRET"
+reject_ctrl_chars "--bind-ip" "$BIND_IP"
+case "$HOST_PORT" in
+  ''|*[!0-9]*) die "非法的 --port：$HOST_PORT" ;;
+esac
+[ "$HOST_PORT" -ge 1 ] && [ "$HOST_PORT" -le 65535 ] || die "--port 超出范围：$HOST_PORT"
+
+PREFIX=$(canonical_path "$PREFIX")
+
 APP="$PREFIX/app"
 DATA="$PREFIX/data"
 LOGS="$PREFIX/logs"
@@ -127,6 +167,16 @@ ENV_FILE="$CONFIG_DIR/.env"
 COMPOSE="$PREFIX/compose.yaml"
 CONTAINER_UID=1000   # 与 Dockerfile 的 USER 1000:1001 一致
 CONTAINER_GID=1001
+STAGE=""
+OLD_ENV=""
+NEW_ENV=""
+PRE_UPGRADE_ENV=""
+PRE_UPGRADE_COMPOSE=""
+cleanup() {
+  rm -rf ${STAGE:+"$STAGE"} ${OLD_ENV:+"$OLD_ENV"} ${NEW_ENV:+"$NEW_ENV"} \
+    ${PRE_UPGRADE_ENV:+"$PRE_UPGRADE_ENV"} ${PRE_UPGRADE_COMPOSE:+"$PRE_UPGRADE_COMPOSE"}
+}
+trap cleanup EXIT
 
 if [ -z "$BIND_IP" ]; then BIND_IP=$(lan_ip || true); fi
 if [ -z "$BIND_IP" ]; then
@@ -156,7 +206,7 @@ case "$PREFIX" in
   /vol3/*) : ;;
   *) [ "$ALLOW_ANY_DISK" = "1" ] || die "安装目录必须在 /vol3（存储空间 3）下；确有需要加 --allow-any-disk" ;;
 esac
-[ -d /vol3 ] || die "没有 /vol3"
+[ "$ALLOW_ANY_DISK" = "1" ] || [ -d /vol3 ] || die "没有 /vol3"
 mkdir -p "$PREFIX" 2>/dev/null || die "/vol3 下不可写：$PREFIX"
 [ -w "$PREFIX" ] || die "/vol3 下不可写：$PREFIX"
 FREE_GB=$(df -Pk "$PREFIX" | awk 'NR==2{printf "%d", $4/1048576}')
@@ -196,8 +246,6 @@ mkdir -p "$RUN"   # 这一步就要用 run/（临时目录必须落 /vol3）
 # （mktemp 建得出来，但 rsync 往里写会 Permission denied），run/ 是 700 且同盘，
 # 构建上下文也不跨文件系统。
 STAGE=$(mktemp -d "$RUN/qb-nas-stage.XXXXXX")
-cleanup() { rm -rf "$STAGE"; }
-trap cleanup EXIT
 COMMIT=local
 if [ -n "$GIT_REF" ]; then
   command -v git >/dev/null || die "没有 git"
@@ -235,6 +283,8 @@ find "$STAGE" -type f -exec chmod 644 {} +
 find "$STAGE" -type f -name '*.sh' -exec chmod 755 {} +
 
 [ -f "$STAGE/magnet_harvester/main.py" ] || die "代码里没有 magnet_harvester/main.py"
+[ -f "$STAGE/pyproject.toml" ] || die "代码里没有 pyproject.toml"
+[ -f "$STAGE/uv.lock" ] || die "代码里没有 uv.lock"
 [ -f "$STAGE/requirements.txt" ] || die "代码里没有 requirements.txt"
 
 # --source 默认记 local；要给镜像留下可追溯的 commit 就显式 --commit（或用 --git-ref 自动取）
@@ -253,15 +303,18 @@ mkdir -p "$APP" "$CONFIG_DIR" "$DATA" "$LOGS" "$RUN" "$PREFIX/backup" "$PREFIX/v
 # 给容器 uid1000 一个明确的 700（配置目录必须：界面保存要在里面建临时文件）
 chmod 700 "$PREFIX" "$PREFIX/venv" "$CONFIG_DIR" "$PREFIX/data" "$PREFIX/logs" "$PREFIX/run" 2>/dev/null || true
 chmod 700 "$DATA" "$RUN"; chmod 750 "$LOGS"
+# 写入托管标记供 uninstall.sh 校验，防止误删非本服务目录
+printf 'managed-by=qb-nas-install\n' > "$PREFIX/.qb-nas-managed"
+chmod 644 "$PREFIX/.qb-nas-managed" 2>/dev/null || true
 cp -p "$SELF_DIR/docker/Dockerfile" "$APP/Dockerfile"
-cp -p "$SELF_DIR/docker/dockerignore" "$APP/.dockerignore"
 # 把安装器本身也放到 $PREFIX/deploy（之后重跑不用再从 Mac 传）
 rsync -a --delete --exclude '导入包/' "$SELF_DIR/" "$PREFIX/deploy/"
-chmod +x "$PREFIX/deploy/"*.sh "$PREFIX/deploy/"*.command 2>/dev/null || true
+chmod +x "$PREFIX/deploy/"*.sh "$PREFIX/deploy/"*.command "$PREFIX/deploy/lib_env.py" 2>/dev/null || true
 for helper in uninstall.sh verify.sh; do
   [ -f "$SELF_DIR/$helper" ] && install -m 0755 "$SELF_DIR/$helper" "$PREFIX/$helper"
 done
-rsync -a --delete --exclude 'Dockerfile' --exclude '.dockerignore' \
+# 仓库根 .dockerignore 随代码直达 $APP/.dockerignore，不再单独复制已删除的 deploy/docker/dockerignore
+rsync -a --delete --exclude 'Dockerfile' \
   --exclude 'data/' --exclude 'logs/' --exclude '.env' "$STAGE/" "$APP/"
 info "构建上下文 ${APP}（${COMMIT}）"
 
@@ -292,25 +345,44 @@ fi
 [ -f "$ENV_FILE" ] || : > "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 
-# 老值一律「原样保留整行」：不解析、不改引号/转义。旧实现用模板整份重写，
-# 会把界面上改过的、手改过的键一起冲掉——那正是「一重装就回解放前」。
+# 升级前完整备份现有 .env 与 compose.yaml，健康检查失败时随旧镜像一并回滚
+if [ -f "$ENV_FILE" ]; then
+  PRE_UPGRADE_ENV="$RUN/pre-upgrade-env.$$"
+  cp -p "$ENV_FILE" "$PRE_UPGRADE_ENV" 2>/dev/null || PRE_UPGRADE_ENV=""
+  [ -n "$PRE_UPGRADE_ENV" ] && chmod 600 "$PRE_UPGRADE_ENV" 2>/dev/null || true
+fi
+if [ -f "$COMPOSE" ]; then
+  PRE_UPGRADE_COMPOSE="$RUN/pre-upgrade-compose.$$"
+  cp -p "$COMPOSE" "$PRE_UPGRADE_COMPOSE" 2>/dev/null || PRE_UPGRADE_COMPOSE=""
+fi
+
+# 老值一律「原样保留整行」：不解析、不改引号/转义。值提取经 lib_env.py 与 python-dotenv 1.2.3 对齐。
 old_line() { grep -E "^$1=" "$OLD_ENV" 2>/dev/null | head -1 || true; }
-# 取第一个「非空」值：迁移时遇到 API_KEY= 这类空行，绝不能因此生成新 Key（不轮换）
-old_value() { grep -E "^$1=" "$OLD_ENV" 2>/dev/null | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' | grep -v '^$' | head -1 || true; }
+# 取第一个「非空」值：按 config/.env > /data/.env > $PREFIX/.env 顺序解析，避免空行触发轮换
+old_value() {
+  python3 "$SELF_DIR/lib_env.py" get-first-nonempty "$1" \
+    "$ENV_FILE" "$LEGACY_DATA_ENV" "$LEGACY_ENV" 2>/dev/null || true
+}
 keep_or() { # $1=键 $2=文件里没有时的默认行
   local line
   line=$(old_line "$1")
   if [ -n "$line" ]; then printf '%s\n' "$line"; else printf '%s\n' "$2"; fi
 }
 managed_or() { # $1=键 $2=显式值（空=沿用旧值）$3=默认行
-  if [ -n "$2" ]; then printf '%s=%s\n' "$1" "$2"; else keep_or "$1" "$3"; fi
+  if [ -n "$2" ]; then
+    python3 "$SELF_DIR/lib_env.py" format "$1" "$2"
+  else
+    keep_or "$1" "$3"
+  fi
 }
 
-# API Key：显式给了才换；只有 --rotate-key 才重新生成（重装绝不轮换）
+# API Key：显式给了才换；只有首次生成或 --rotate-key 才生成并回显一次（幂等重装绝不轮换也不再打印明文）
 OLD_KEY=$(old_value API_KEY)
+KEY_GENERATED=0
 [ -n "$API_KEY" ] || API_KEY="$OLD_KEY"
 if [ -z "$API_KEY" ] || [ "$ROTATE_KEY" = "1" ]; then
   API_KEY=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+  KEY_GENERATED=1
   [ "$ROTATE_KEY" = "1" ] && info "已按要求重新生成 API Key"
 fi
 [ ${#API_KEY} -ge 24 ] || die "API Key 太短（至少 24 字符）"
@@ -375,7 +447,7 @@ ENV_HEAD
     [ -z "$EXTRA_KEYS" ] && printf '\n# 以下键不在模板里：安装脚本原样保留\n'
     EXTRA_KEYS=1
     old_line "$key"
-  done < <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "$OLD_ENV" 2>/dev/null | tr -d '=')
+  done < <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "$OLD_ENV" 2>/dev/null | tr -d '=' | awk '!seen[$0]++')
 } > "$NEW_ENV"
 umask 022
 chmod 600 "$NEW_ENV"
@@ -436,32 +508,32 @@ fi
 # 默认用阿里云镜像：这台 NAS 在国内，直连 pypi.org 常超时；要直连就 --pypi-index ""
 [ -n "${PYPI_INDEX:-}" ] || PYPI_INDEX=${QB_NAS_PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}
 [ -n "$PYPI_INDEX" ] && dim "构建源 $PYPI_INDEX"
-sed -e "s|@@PROJECT@@|$PROJECT|g" \
-    -e "s|@@APP@@|$APP|g" \
-    -e "s|@@IMAGE@@|$IMAGE|g" \
-    -e "s|@@CONTAINER@@|$CONTAINER|g" \
-    -e "s|@@CONFIG_DIR@@|$CONFIG_DIR|g" \
-    -e "s|@@PREFIX@@|$PREFIX|g" \
-    -e "s|@@BIND_IP@@|$BIND_IP|g" \
-    -e "s|@@HOST_PORT@@|$HOST_PORT|g" \
-    -e "s|@@DATA_DIR@@|$DATA|g" \
-    -e "s|@@LOG_DIR@@|$LOGS|g" \
-    -e "s|@@PYPI_INDEX@@|$PYPI_INDEX|g" \
-    -e "s|@@WITH_BROWSER@@|$WITH_BROWSER|g" \
-    -e "s|@@GIT_COMMIT@@|$COMMIT|g" \
-    "$SELF_DIR/compose.yaml.tpl" > "$COMPOSE"
+python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/compose.yaml.tpl" "$COMPOSE" \
+  "PROJECT=$PROJECT" \
+  "APP=$APP" \
+  "IMAGE=$IMAGE" \
+  "CONTAINER=$CONTAINER" \
+  "CONFIG_DIR=$CONFIG_DIR" \
+  "PREFIX=$PREFIX" \
+  "BIND_IP=$BIND_IP" \
+  "HOST_PORT=$HOST_PORT" \
+  "DATA_DIR=$DATA" \
+  "LOG_DIR=$LOGS" \
+  "PYPI_INDEX=$PYPI_INDEX" \
+  "WITH_BROWSER=$WITH_BROWSER" \
+  "GIT_COMMIT=$COMMIT"
 chmod 640 "$COMPOSE"
 # 备用 compose（界面不能构建时用）：官方镜像 + 首次启动装依赖
-sed -e "s|@@PREFIX@@|$PREFIX|g" \
-    -e "s|@@APP@@|$APP|g" \
-    -e "s|@@CONFIG_DIR@@|$CONFIG_DIR|g" \
-    -e "s|@@DATA_DIR@@|$DATA|g" \
-    -e "s|@@LOG_DIR@@|$LOGS|g" \
-    -e "s|@@BIND_IP@@|$BIND_IP|g" \
-    -e "s|@@HOST_PORT@@|$HOST_PORT|g" \
-    -e "s|@@PROJECT@@|$PROJECT|g" \
-    -e "s|@@CONTAINER@@|$CONTAINER|g" \
-"$SELF_DIR/docker/compose.nobuild.yaml" > "$PREFIX/compose.nobuild.yaml"
+python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/docker/compose.nobuild.yaml" "$PREFIX/compose.nobuild.yaml" \
+  "PREFIX=$PREFIX" \
+  "APP=$APP" \
+  "CONFIG_DIR=$CONFIG_DIR" \
+  "DATA_DIR=$DATA" \
+  "LOG_DIR=$LOGS" \
+  "BIND_IP=$BIND_IP" \
+  "HOST_PORT=$HOST_PORT" \
+  "PROJECT=$PROJECT" \
+  "CONTAINER=$CONTAINER"
 chmod 640 "$PREFIX/compose.nobuild.yaml"
 docker compose -f "$COMPOSE" --project-name "$PROJECT" config >/dev/null \
   || die "生成的 compose.yaml 不合法（${COMPOSE}）"
@@ -503,7 +575,15 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
     printf '\n%s✗ 容器没起来。最近日志：%s\n' "$c_err" "$c_0" >&2
     docker logs --tail 80 "$CONTAINER" 2>&1 | sed 's/^/  /' >&2 || true
     if [ -n "$OLD_IMAGE_ID" ]; then
-      warn "尝试回滚到升级前的镜像（${OLD_IMAGE_ID:7:12}）"
+      warn "尝试成套回滚升级前的配置、compose 与镜像（${OLD_IMAGE_ID:7:12}）"
+      if [ -n "$PRE_UPGRADE_ENV" ] && [ -f "$PRE_UPGRADE_ENV" ]; then
+        cp -p "$PRE_UPGRADE_ENV" "$ENV_FILE" 2>/dev/null || true
+        chmod 600 "$ENV_FILE" 2>/dev/null || true
+      fi
+      if [ -n "$PRE_UPGRADE_COMPOSE" ] && [ -f "$PRE_UPGRADE_COMPOSE" ]; then
+        cp -p "$PRE_UPGRADE_COMPOSE" "$COMPOSE" 2>/dev/null || true
+        chmod 640 "$COMPOSE" 2>/dev/null || true
+      fi
       rolled=0
       if docker tag "$OLD_IMAGE_ID" "$IMAGE" >>"$RUN/rollback.log" 2>&1 \
         && docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --force-recreate >>"$RUN/rollback.log" 2>&1; then
@@ -531,7 +611,10 @@ fi
 
 # ── 7. 结果 ─────────────────────────────────────────────────────────────────
 step "7/8 结果"
-LAN=$(lan_ip)
+DISPLAY_HOST="$BIND_IP"
+if [ "$DISPLAY_HOST" = "0.0.0.0" ]; then
+  DISPLAY_HOST=$(lan_ip || echo "127.0.0.1")
+fi
 if [ "$DOCKER_OK" = "1" ]; then
   IS_LIVE=$(docker inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null || echo 'not-running')
   RESTART_POLICY=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$CONTAINER" 2>/dev/null || echo '?')
@@ -542,8 +625,8 @@ DB_SIZE=$(du -h "$DATA/magnet_items.db" 2>/dev/null | cut -f1 || true)
 cat > "$PREFIX/部署信息.txt" <<INFO_EOF
 qb-nas 中心服务 · 部署信息（$MODE_NAME · $(date '+%Y-%m-%d %H:%M:%S')）
 ------------------------------------------------------------
-Web UI    http://$LAN:$HOST_PORT/
-健康      http://$LAN:$HOST_PORT/api/health
+Web UI    http://$DISPLAY_HOST:$HOST_PORT/
+健康      http://$DISPLAY_HOST:$HOST_PORT/api/health
 API Key   见 $PREFIX/api-key.txt（600），Mac 代理第一次配置时粘贴
 根目录    ${PREFIX}（存储空间 3 /vol3）
 配置      ${ENV_FILE}（600 · 唯一事实源：界面写/脚本写/容器读都是这一份）
@@ -571,7 +654,7 @@ if [ "$DOCKER_OK" = "1" ]; then
 else
   printf '%s│%s 文件已摆好（容器未启动）：%s\n' "$c_ok" "$c_0" "$MODE_NAME"
 fi
-printf '%s│%s 地址    http://%s:%s/\n' "$c_ok" "$c_0" "$LAN" "$HOST_PORT"
+printf '%s│%s 地址    http://%s:%s/\n' "$c_ok" "$c_0" "$DISPLAY_HOST" "$HOST_PORT"
 printf '%s│%s 健康    %s\n' "$c_ok" "$c_0" "$HEALTH_URL"
 printf '%s│%s 容器    %s（status=%s · restart=%s）\n' "$c_ok" "$c_0" "$CONTAINER" "$IS_LIVE" "$RESTART_POLICY"
 printf '%s│%s 配置    %s（600，重建/重启都不丢）\n' "$c_ok" "$c_0" "$ENV_FILE"
@@ -579,7 +662,11 @@ printf '%s│%s 数据    %s/magnet_items.db%s\n' "$c_ok" "$c_0" "$DATA" "${DB_S
 printf '%s│%s 日志    docker logs -f %s\n' "$c_ok" "$c_0" "$CONTAINER"
 printf '%s│%s Key     %s/api-key.txt（600）\n' "$c_ok" "$c_0" "$PREFIX"
 printf '%s└────────────────────────────────────────────────────────────┘%s\n' "$c_ok" "$c_0"
-printf '\n  %s这次生成的 API Key（只显示一次，已存 api-key.txt）：%s\n  %s%s%s\n' "$c_dim" "$c_0" "$c_ok" "$API_KEY" "$c_0"
+if [ "$KEY_GENERATED" = "1" ]; then
+  printf '\n  %s这次生成的 API Key（仅首次生成或 --rotate-key 时显示一次，已存 api-key.txt）：%s\n  %s%s%s\n' "$c_dim" "$c_0" "$c_ok" "$API_KEY" "$c_0"
+else
+  printf '\n  %s沿用已有 API Key（见 %s/api-key.txt，幂等升级不回显明文）%s\n' "$c_dim" "$PREFIX" "$c_0"
+fi
 if [ "$DOCKER_OK" != "1" ]; then
   cat >&2 <<EOF
 

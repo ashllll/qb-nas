@@ -1,6 +1,10 @@
 import SwiftUI
 import AppKit
+#if canImport(QBNASCore)
+import QBNASCore
+#endif
 
+@MainActor
 final class SettingsModel: ObservableObject {
     @Published var address: String
     @Published var key: String = ""
@@ -30,17 +34,18 @@ final class SettingsModel: ObservableObject {
     func reloadFromDisk() {
         address = settings.baseURLString
         keySource = settings.keySourceDescription
-        launchAtLogin = LaunchAgent.isInstalled() && LaunchAgent.isLoaded()
+        launchAtLogin = LaunchAgent.isEnabled
     }
 
     func save() {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedAddress.isEmpty else {
-            message = "地址不能为空"
+        guard let normalizedURL = Settings.normalizedBaseURL(from: trimmedAddress) else {
+            message = "请输入有效的 HTTP(S) 地址，且不要在地址中包含用户名或密码。"
             messageIsError = true
             return
         }
-        settings.setBaseURL(trimmedAddress)
+        address = normalizedURL.absoluteString
+        _ = settings.setBaseURL(normalizedURL.absoluteString)
         if !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             do {
                 try settings.storeAPIKey(key)
@@ -60,31 +65,44 @@ final class SettingsModel: ObservableObject {
     }
 
     func testConnection() {
+        guard let targetURL = Settings.normalizedBaseURL(from: address) else {
+            message = "请输入有效的 HTTP(S) 地址，且不要在地址中包含用户名或密码。"
+            messageIsError = true
+            return
+        }
         testing = true
-        message = "正在连接…"
+        message = "正在连接并验证写权限…"
         messageIsError = false
-        let address = self.address
         let typedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let storedKey = settings.apiKey
+        let effectiveKey = typedKey.isEmpty ? storedKey : typedKey
         Task {
-            var urlString = address.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !urlString.lowercased().hasPrefix("http") { urlString = "http://" + urlString }
-            let client = APIClient(baseURLProvider: { URL(string: urlString) },
-                                   apiKeyProvider: { typedKey.isEmpty ? storedKey : typedKey })
+            let client = APIClient(
+                baseURLProvider: { targetURL },
+                apiKeyProvider: { effectiveKey }
+            )
+            defer { client.invalidate() }
             do {
                 let info = try await client.health()
+                let auth = try await client.authStatus(server: targetURL)
                 var text = "连接成功 · NAS \(info.version ?? "版本未报")"
                 if let qbit = info.qbitOK { text += " · 下载中心\(qbit ? "在线" : "未连接")" }
                 if let crawler = info.crawlerOK { text += " · 取页 \(crawler ? "就绪" : "未就绪")" }
+                let writable = auth.isWritableOrValidKey
+                if writable {
+                    text += auth.key == "valid" ? " · API Key 有效" : " · 局域网可写"
+                } else {
+                    text += " · 但写权限未通过（API Key 缺失或错误，仅可只读）"
+                }
                 await MainActor.run {
                     self.message = text
-                    self.messageIsError = false
+                    self.messageIsError = !writable
                     self.testing = false
                 }
             } catch {
                 let text = (error as? APIError)?.shortDescription ?? error.localizedDescription
                 await MainActor.run {
-                    self.message = "连不上：\(text)"
+                    self.message = "连不上或鉴权失败：\(text)"
                     self.messageIsError = true
                     self.testing = false
                 }
@@ -103,19 +121,16 @@ final class SettingsModel: ObservableObject {
     }
 
     func clearKey() {
-        settings.clearAPIKey()
+        let ok = settings.clearAPIKey()
         keySource = settings.keySourceDescription
-        message = "钥匙串里的 Key 已删除。"
-        messageIsError = false
+        message = ok ? "钥匙串里的 Key 已删除。" : "未能删除钥匙串里的 Key，请检查系统钥匙串权限。"
+        messageIsError = !ok
         onSaved?()
     }
 
     func openNASPage() {
-        var urlString = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !urlString.lowercased().hasPrefix("http://") && !urlString.lowercased().hasPrefix("https://") {
-            urlString = "http://" + urlString
-        }
-        guard let url = AgentNotifications.validatedCenterURL(URL(string: urlString)) else {
+        guard let normalized = Settings.normalizedBaseURL(from: address),
+              let url = AgentNotifications.validatedCenterURL(normalized) else {
             message = "请输入有效的 HTTP(S) 地址，不要在地址中包含用户名或密码。"
             messageIsError = true
             return

@@ -1,3 +1,3 @@
 {
-  "*": "prettier --ignore-unknown --write"
+  "*.{js,css,html,json,md,yaml,yml}": "prettier --write"
 }

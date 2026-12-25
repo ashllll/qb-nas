@@ -1,25 +1,33 @@
 import Foundation
 import CryptoKit
 
-enum ClipKind: String, Codable {
+public enum ClipKind: String, Codable, Sendable {
     case magnet
     case url
 
-    var displayName: String { self == .magnet ? "磁力" : "网址" }
+    public var displayName: String { self == .magnet ? "磁力" : "网址" }
 }
 
-struct ClipItem: Equatable {
-    let kind: ClipKind
+public struct ClipItem: Equatable, Sendable {
+    public let kind: ClipKind
     /// 剪贴板里匹配到的那个 token（磁力或网址），原样保留以便上报；除此之外不保留任何文本。
-    let value: String
+    public let value: String
     /// value 的 sha256（十六进制），用于本地短期去重。
-    let digest: String
+    public let digest: String
     /// magnet 的归一化 infohash（小写十六进制 40 位）；网址为 nil。
-    let infohash: String?
+    public let infohash: String?
     /// 网址的域名，仅用于展示/日志。
-    let host: String?
+    public let host: String?
 
-    var shortLabel: String {
+    public init(kind: ClipKind, value: String, digest: String, infohash: String?, host: String?) {
+        self.kind = kind
+        self.value = value
+        self.digest = digest
+        self.infohash = infohash
+        self.host = host
+    }
+
+    public var shortLabel: String {
         switch kind {
         case .magnet: return infohash.map(Redact.hashPrefix) ?? "磁力"
         case .url: return host ?? "网址"
@@ -27,16 +35,16 @@ struct ClipItem: Equatable {
     }
 }
 
-enum Classifier {
+public enum Classifier {
     /// 剪贴板文本超过这个长度就不再扫描（不保留、也不解析）。
-    static let maxScanBytes = 16 * 1024
-    static let maxURLLength = 2048
+    public static let maxScanBytes = 16 * 1024
+    public static let maxURLLength = 2048
 
     /// 只认两种东西：
     /// 1) 文本里出现 `magnet:?xt=urn:btih:`，取第一个合法磁力；
     /// 2) 整段文本就是一个 http(s) 网址（前后无其他文字、无空白）。
     /// 其他一律返回 nil —— 不解析、不入库、不发送。
-    static func classify(_ raw: String) -> ClipItem? {
+    public static func classify(_ raw: String) -> ClipItem? {
         guard raw.utf8.count <= maxScanBytes else { return nil }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -53,8 +61,9 @@ enum Classifier {
     // MARK: - magnet
 
     private static func extractMagnet(from text: String) -> ClipItem? {
-        let lowered = text.lowercased()
-        guard let start = lowered.range(of: "magnet:?")?.lowerBound else { return nil }
+        // 必须在原字符串 text 上做大小写无关检索；严禁拿 text.lowercased() 的 String.Index 切原串
+        // （遇 İ / K 等大小写 UTF-8 字节数变化字符会直接触发越界致命崩溃）。
+        guard let start = text.range(of: "magnet:?", options: .caseInsensitive)?.lowerBound else { return nil }
         let rest = text[start...]
         // 磁力链接以空白/引号/尖括号结束
         let terminators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'<>"))
@@ -70,7 +79,7 @@ enum Classifier {
         return ClipItem(kind: .magnet, value: cleaned, digest: sha256(cleaned), infohash: infohash, host: nil)
     }
 
-    static func infohash(fromMagnet magnet: String) -> String? {
+    public static func infohash(fromMagnet magnet: String) -> String? {
         guard let range = magnet.range(of: "xt=urn:btih:", options: .caseInsensitive) else { return nil }
         let tail = magnet[range.upperBound...]
         let end = tail.firstIndex(where: { $0 == "&" || $0 == "#" }) ?? tail.endIndex
@@ -78,7 +87,7 @@ enum Classifier {
     }
 
     /// 40 位十六进制原样小写；32 位 base32（RFC 4648）解码成 20 字节再转十六进制。
-    static func normalizeInfohash(_ raw: String) -> String? {
+    public static func normalizeInfohash(_ raw: String) -> String? {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if value.count == 40, value.allSatisfy({ $0.isHexDigit }) {
             return value.lowercased()
@@ -130,11 +139,11 @@ enum Classifier {
     }
 
     /// 自测用：确认摘要函数不是恒等式。
-    static func clipDigestsDiffer() -> Bool {
+    public static func clipDigestsDiffer() -> Bool {
         sha256("a") != sha256("b")
     }
 
-    static func sha256(_ value: String) -> String {
+    public static func sha256(_ value: String) -> String {
         let digest = SHA256.hash(data: Data(value.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

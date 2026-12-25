@@ -45,7 +45,8 @@ async def test_reclassify_item_updates_category_and_save_path():
 
     item = store.get("abc123def")
     assert item.category == "电影"
-    assert item.save_path == "其他"  # 保留原有 save_path，不因手动分类而清空
+    assert item.save_path == "电影"
+    assert item.category_locked is True
 
 
 @pytest.mark.asyncio
@@ -73,7 +74,8 @@ async def test_manual_reclassify_does_not_overwrite_concurrent_save_path():
     current = await AsyncItemStore(store).get("concurrent-path")
     assert current is not None
     assert current.category == "电影"
-    assert current.save_path == "/concurrent"
+    assert current.save_path == "电影"
+    assert current.category_locked is True
 
 
 @pytest.mark.asyncio

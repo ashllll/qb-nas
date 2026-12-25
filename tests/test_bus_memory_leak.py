@@ -10,7 +10,6 @@ P1-8: Bus 内存泄漏测试
 import asyncio
 import pytest
 from magnet_harvester.bus import MessageBus, Event, EventType
-from magnet_harvester.utils.bg_tasks import BGTaskManager
 
 
 @pytest.mark.asyncio
@@ -73,24 +72,24 @@ async def test_emit_many_events_no_leak():
 
 
 @pytest.mark.asyncio
-async def test_emit_creates_subscriber_tasks_through_managed_spawn(monkeypatch):
-    original_spawn = BGTaskManager.spawn
-    spawned_names: list[str | None] = []
-
-    def tracking_spawn(coro, *, task_manager=None, name=None):
-        spawned_names.append(name)
-        return original_spawn(coro, task_manager=task_manager, name=name)
-
-    monkeypatch.setattr(BGTaskManager, "spawn", tracking_spawn)
+async def test_emit_cancelling_caller_cancels_subscribers_without_orphans():
+    """TaskGroup 结构化并发：取消 emit() 调用方时，在途订阅者立刻级联取消且零孤儿。"""
     bus = MessageBus()
-    completed: list[str] = []
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
 
     async def subscriber(_event):
-        completed.append("done")
+        started.set()
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     bus.subscribe(EventType.STORE_CHANGED, subscriber)
-
-    await bus.emit(Event(EventType.STORE_CHANGED, {}))
-
-    assert spawned_names == ["bus:store_changed"]
-    assert completed == ["done"]
+    emit_task = asyncio.create_task(bus.emit(Event(EventType.STORE_CHANGED, {})))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    emit_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await emit_task
+    assert cancelled.is_set()

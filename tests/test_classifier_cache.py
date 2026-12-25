@@ -84,7 +84,7 @@ def test_failed_reload_keeps_cache_and_reports_failed_rules(tmp_path):
     rules_file.write_text("{", encoding="utf-8")
     result = engine.reload_rules()
 
-    assert result == {"rules_reloaded": 1, "failed_rules": ["KeywordRule"]}
+    assert result == {"rules_reloaded": 0, "failed_rules": ["KeywordRule"]}
     assert engine.get_cache_stats()["cache"]["size"] == 1
 
 

@@ -2,62 +2,68 @@
 # ============================================================================
 # 生成「给 NAS Docker 界面导入」的压缩包（没有 docker 权限时的备用路径）
 #
-#   在 Mac 上：bash deploy/打包-导入包.sh          → 产出 deploy/导入包/qb-nas-import-<日期>.tar.gz
-#   在 NAS 上：bash deploy/install.sh --no-start 也可先把代码落到 /vol3，再在界面里用
-#
-#   包里：代码（构建上下文）、Dockerfile、.dockerignore、compose.yaml（无 build 版）、
-#         .env.template、导入说明.md；本机有 docker 时额外 docker save 镜像 tar。
+#   用法：QB_NAS_BIND_IP=192.168.20.193 bash deploy/打包-导入包.sh
+#   产出：deploy/导入包/qb-nas-import-<日期>.tar.gz
+#   特性（P1-23 / P1-27）：
+#     · 用 git archive HEAD 取干净源码（天然排除 291MB qb-nas/ 与私密目录）
+#     · 复用仓库根 .dockerignore 与独立 compose.prebuilt.yaml.tpl（告别 awk 删行与 0.0.0.0）
+#     · 使用 docker buildx --platform linux/amd64 --load 产出兼容 x86_64 NAS 的镜像 tar
 # ============================================================================
 set -Eeuo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 APP_ROOT=$(cd "$SELF_DIR/.." && pwd)
 OUT="${QB_NAS_PACK_OUT:-$SELF_DIR/导入包}"
+BIND_IP="${QB_NAS_BIND_IP:-192.168.20.193}"
+HOST_PORT="${QB_NAS_PORT:-8899}"
+PLATFORM="${QB_NAS_DOCKER_PLATFORM:-linux/amd64}"
 STAMP=$(date +%Y%m%d-%H%M)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/qb-nas-import.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
+
+case "$BIND_IP" in
+  ""|"0.0.0.0"|*[!0-9.]*)
+    echo "✗ 请通过 QB_NAS_BIND_IP 指定 NAS 局域网 IPv4 地址（禁止 0.0.0.0），收到：${BIND_IP:-空}" >&2
+    exit 1
+    ;;
+esac
+
 B="$WORK/qb-nas"
 mkdir -p "$B/app" "$B/config" "$B/data" "$B/logs" "$B/backup"
 
-echo "▶ 收代码"
-rsync -a --exclude '.git/' --exclude '.venv' --exclude 'node_modules/' --exclude '__pycache__/' \
-  --exclude '.pytest_cache/' --exclude '.ruff_cache/' --exclude '.blueprint-tmp/' --exclude 'tests/' \
-  --exclude 'mac_agent/' --exclude 'scripts/' --exclude 'docs/' --exclude 'doc/' --exclude '.env' \
-  --exclude '.env.*' --exclude 'data/' --exclude 'logs/' --exclude '.DS_Store' --exclude '导出/' \
-  --exclude '.husky/' --exclude '.claude/' --exclude '.codegraph/' --exclude '.context/' \
-  --exclude '.codebase-memory/' --exclude 'package.json' --exclude 'package-lock.json' \
-  "$APP_ROOT/" "$B/app/"
+echo "▶ 收代码（git archive HEAD）"
+if command -v git >/dev/null 2>&1 && git -C "$APP_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+  git -C "$APP_ROOT" archive HEAD | tar -C "$B/app" -xf -
+else
+  rsync -a --exclude '.git/' --exclude '.venv/' --exclude 'node_modules/' --exclude '__pycache__/' \
+    --exclude '.pytest_cache/' --exclude '.ruff_cache/' --exclude 'tests/' --exclude 'mac_agent/' \
+    --exclude 'docs/' --exclude 'doc/' --exclude '.env' --exclude '.env.*' --exclude 'data/' \
+    --exclude 'logs/' --exclude 'qb-nas/' --exclude '.agents/' --exclude '.planning/' \
+    "$APP_ROOT/" "$B/app/"
+fi
 cp "$SELF_DIR/docker/Dockerfile" "$B/app/Dockerfile"
-cp "$SELF_DIR/docker/dockerignore" "$B/app/.dockerignore"
+cp "$APP_ROOT/.dockerignore" "$B/app/.dockerignore"
 
-echo "▶ 生成 compose（无 build 版，镜像用导入的 tar）"
-sed -e 's|@@PROJECT@@|qb-nas|g' \
-    -e 's|@@APP@@|/vol3/1000/qb-nas/app|g' \
-    -e 's|@@IMAGE@@|qb-nas-center:local|g' \
-    -e 's|@@CONTAINER@@|qb-nas-center|g' \
-    -e 's|@@CONFIG_DIR@@|/vol3/1000/qb-nas/config|g' \
-    -e 's|@@PREFIX@@|/vol3/1000/qb-nas|g' \
-    -e 's|@@BIND_IP@@|0.0.0.0|g' \
-    -e 's|@@HOST_PORT@@|8899|g' \
-    -e 's|@@DATA_DIR@@|/vol3/1000/qb-nas/data|g' \
-    -e 's|@@LOG_DIR@@|/vol3/1000/qb-nas/logs|g' \
-    -e 's|@@PYPI_INDEX@@||g' \
-    -e 's|@@WITH_BROWSER@@|0|g' \
-    "$SELF_DIR/compose.yaml.tpl" | awk '
-      /^    build:/ {skip=1}
-      skip && /^    image:/ {skip=0}
-      !skip {print}
-    ' > "$B/compose.yaml"
+echo "▶ 生成预构建 compose（绑定局域网 ${BIND_IP}:${HOST_PORT}）"
+python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/compose.prebuilt.yaml.tpl" "$B/compose.yaml" \
+  "PROJECT=qb-nas" \
+  "IMAGE=qb-nas-center:local" \
+  "CONTAINER=qb-nas-center" \
+  "CONFIG_DIR=/vol3/1000/qb-nas/config" \
+  "DATA_DIR=/vol3/1000/qb-nas/data" \
+  "LOG_DIR=/vol3/1000/qb-nas/logs" \
+  "BIND_IP=$BIND_IP" \
+  "HOST_PORT=$HOST_PORT"
 
-sed -e 's|@@PREFIX@@|/vol3/1000/qb-nas|g' \
-    -e 's|@@APP@@|/vol3/1000/qb-nas/app|g' \
-    -e 's|@@CONFIG_DIR@@|/vol3/1000/qb-nas/config|g' \
-    -e 's|@@DATA_DIR@@|/vol3/1000/qb-nas/data|g' \
-    -e 's|@@LOG_DIR@@|/vol3/1000/qb-nas/logs|g' \
-    -e 's|@@BIND_IP@@|0.0.0.0|g' \
-    -e 's|@@HOST_PORT@@|8899|g' \
-    -e 's|@@PROJECT@@|qb-nas|g' \
-    -e 's|@@CONTAINER@@|qb-nas-center|g' \
-    "$SELF_DIR/docker/compose.nobuild.yaml" > "$B/compose.nobuild.yaml"
+python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/docker/compose.nobuild.yaml" "$B/compose.nobuild.yaml" \
+  "PREFIX=/vol3/1000/qb-nas" \
+  "APP=/vol3/1000/qb-nas/app" \
+  "CONFIG_DIR=/vol3/1000/qb-nas/config" \
+  "DATA_DIR=/vol3/1000/qb-nas/data" \
+  "LOG_DIR=/vol3/1000/qb-nas/logs" \
+  "BIND_IP=$BIND_IP" \
+  "HOST_PORT=$HOST_PORT" \
+  "PROJECT=qb-nas" \
+  "CONTAINER=qb-nas-center"
 
 cat > "$B/config/.env.template" <<'ENVT'
 # 配置唯一事实源：/vol3/1000/qb-nas/config/.env（600）
@@ -86,29 +92,28 @@ cat > "$B/导入说明.md" <<'DOC'
 1. 把这个目录整个放到 NAS 的 **存储空间 3**：
    `/vol3/1000/qb-nas/`（`app/`、`config/`、`data/`、`logs/`、`compose.yaml` 都在这一层）。
 2. 复制 `config/.env.template` 为 `config/.env`，`chmod 600`，属主 llll(1000:1001)；
-   把 `API_KEY=` 填成一个随机串（24 位以上），`ARIA2_SECRET=` 填 aria2bridge 的 RPC 密钥（先在 NAS 安装并配置该桥接）。
+   把 `API_KEY=` 填成一个随机串（24 位以上），`ARIA2_SECRET=` 填 aria2bridge 的 RPC 密钥。
    **如果 `/vol3/1000/qb-nas/config/.env` 已经存在，直接用现有的，不要覆盖。**
-   旧部署的 `/vol3/1000/qb-nas/.env` 请搬到 `config/.env`（install.sh 会自动迁移并归档）。
 3. 打开 fnOS 的 Docker 管理界面：
-   - 有 `qb-nas-center-*.tar`：先在「镜像 → 导入」里导入它；
-   - 「项目 / Compose」→ 新建项目，名称 `qb-nas`，粘贴 `compose.yaml` 内容；
-   - 若界面不支持 `build`：确认 `image:` 指向已导入的镜像，删掉 `build:` 段；
-   - 若只能用官方 python 镜像：先 `mkdir -p /vol3/1000/qb-nas/venv`（属主 llll），
-     再用 `compose.nobuild.yaml`（首次启动在 /venv 装依赖，2–4 分钟，只一次）；
-   - 端口 `8899:8899`（只绑局域网时用 `192.168.20.193:8899:8899`），
-     重启策略 `unless-stopped`，配置目录 `config/`、数据目录 `data/`。
-4. 启动后访问 `http://<NAS>:8899/api/health`，返回 `{"ok":true,...}` 就成。
-5. API Key 在 `config/.env` 里；Mac 代理第一次配置时填 `http://<NAS>:8899` + 这串 Key。
+   - 有 `qb-nas-center-image.tar`：先在「镜像 → 导入」里导入它（linux/amd64 架构）；
+   - 「项目 / Compose」→ 新建项目，名称 `qb-nas`，粘贴 `compose.yaml`（预构建版，无 `build:` 段）；
+   - 若只能用官方 python 镜像：先 `mkdir -p /vol3/1000/qb-nas/venv`（属主 llll），再用 `compose.nobuild.yaml`。
+4. 启动后访问 `http://<NAS-LAN-IP>:8899/api/health`，返回 `{"ok":true,...}` 就成。
 DOC
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  echo "▶ 构建并导出镜像（本机 docker 可用）"
-  docker build \
+  echo "▶ 构建并导出 ${PLATFORM} 镜像（docker buildx）"
+  COMMIT=$(git -C "$APP_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+  docker buildx build \
+    --platform "$PLATFORM" \
+    --load \
     --build-arg "PYPI_INDEX=${QB_NAS_PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}" \
-    -t qb-nas-center:local "$B/app"
+    --build-arg "GIT_COMMIT=$COMMIT" \
+    -t qb-nas-center:local \
+    "$B/app"
   docker save qb-nas-center:local -o "$B/qb-nas-center-image.tar"
 else
-  echo "  （本机没有可用的 docker，跳过镜像导出：请在 NAS Docker 界面用 compose + 构建，或先加 docker 组）"
+  echo "  （本机没有可用的 docker，跳过镜像导出：推荐直接使用 GHCR 预构建多架构镜像或在 NAS 构建）"
 fi
 
 mkdir -p "$OUT"

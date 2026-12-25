@@ -1,15 +1,22 @@
 import Foundation
 
 /// 系统通知只使用固定文案和计数，不接收链接、文件名或服务器原始错误。
-struct AgentNotice: Equatable {
-    let id: String
-    let title: String
-    let body: String
-    let destination: String
+public struct AgentNotice: Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let body: String
+    public let destination: String
+
+    public init(id: String, title: String, body: String, destination: String) {
+        self.id = id
+        self.title = title
+        self.body = body
+        self.destination = destination
+    }
 }
 
-enum NoticeBuilder {
-    static func job(_ response: JobResponse, id: String) -> AgentNotice {
+public enum NoticeBuilder {
+    public static func job(_ response: JobResponse, id: String) -> AgentNotice {
         let title: String
         let hasFailure = response.hasErrors || (response.status == "error" && response.reason != "no_magnet")
         let proof = "已确认 \(response.submitted) 项提交过下载中心（含已有任务，不代表本次新增或下载完成）。"
@@ -33,7 +40,7 @@ enum NoticeBuilder {
         return AgentNotice(id: "job-\(id)", title: title, body: body, destination: "center")
     }
 
-    static func ingest(_ response: IngestResponse, id: String) -> AgentNotice {
+    public static func ingest(_ response: IngestResponse, id: String) -> AgentNotice {
         let title: String
         let body: String
         if response.status == "rejected" {

@@ -74,7 +74,21 @@ def _decode(data: bytes) -> tuple[dict[bytes, _BValue], bytes]:
     return root, info_bytes
 
 
-def _component(value: _BValue | None) -> str:
+def _display_name(value: _BValue | None) -> str:
+    """校验种子展示名（dn）：放行常见英文冒号 `:`（如 Movie: Part 1），仍禁 `/`、`\\` 与控制字符。"""
+    if not isinstance(value, bytes) or not value:
+        raise ValueError("Torrent name/path must be a nonempty UTF-8 byte string")
+    try:
+        text = value.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Torrent name/path is not valid UTF-8") from None
+    if text in (".", "..") or any(c in "/\\" or ord(c) < 32 or 127 <= ord(c) < 160 for c in text):
+        raise ValueError("Unsafe torrent name/path component")
+    return text
+
+
+def _path_component(value: _BValue | None) -> str:
+    """校验种子内文件路径段：严格禁止 `:`、`/`、`\\`、`.`、`..` 及控制字符（防跨平台穿越/驱动器符）。"""
     if not isinstance(value, bytes) or not value:
         raise ValueError("Torrent name/path must be a nonempty UTF-8 byte string")
     try:
@@ -103,9 +117,9 @@ def _validate_info(info: dict[bytes, _BValue]) -> str:
         raise ValueError("Unsupported torrent meta version")
     if info.get(b"meta version") == 2 and b"pieces" not in info:
         raise ValueError("Pure v2 torrents have no v1 btih; only v1/hybrid torrents are supported")
-    name = _component(info.get(b"name"))
+    name = _display_name(info.get(b"name"))
     if b"name.utf-8" in info:
-        name = _component(info[b"name.utf-8"])
+        name = _display_name(info[b"name.utf-8"])
     piece_length = info.get(b"piece length")
     pieces = info.get(b"pieces")
     if not isinstance(piece_length, int) or piece_length <= 0:
@@ -129,12 +143,12 @@ def _validate_info(info: dict[bytes, _BValue]) -> str:
             path = entry.get(b"path")
             if not isinstance(path, list) or not path:
                 raise ValueError("Torrent file path must be a nonempty list")
-            components = tuple(_component(part) for part in path)
+            components = tuple(_path_component(part) for part in path)
             if b"path.utf-8" in entry:
                 alternate = entry[b"path.utf-8"]
                 if not isinstance(alternate, list) or not alternate:
                     raise ValueError("Torrent UTF-8 file path must be a nonempty list")
-                components = tuple(_component(part) for part in alternate)
+                components = tuple(_path_component(part) for part in alternate)
             if components in paths:
                 raise ValueError("Duplicate torrent file path")
             paths.add(components)
@@ -198,4 +212,4 @@ def torrent_to_magnet(data: bytes) -> str:
     trackers = dict.fromkeys(tracker for value in candidates if (tracker := _tracker(value)))
     digest = hashlib.sha1(raw_info, usedforsecurity=False).hexdigest().upper()
     params = [("dn", name), *(("tr", tracker) for tracker in trackers)]
-    return f"magnet:?xt=urn:btih:{digest}&{urlencode(params, quote_via=quote)}"
+    return f"magnet:?xt=urn:btih:{digest}&{urlencode(params, quote_via=lambda s, *_: quote(s, safe=''))}"

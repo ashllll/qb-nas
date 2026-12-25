@@ -6,8 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import random
 from dataclasses import dataclass
 from typing import Protocol
+
+from tenacity import AsyncRetrying, retry_if_exception_type, wait_exponential_jitter
 
 from magnet_harvester.bus import MessageBus
 from magnet_harvester.context.app_context import BackgroundTaskSpawner
@@ -28,18 +32,44 @@ class QBitSyncClient(Protocol):
     def take_recently_removed(self) -> set[str]: ...
 
 
+class _SyncRoundFailed(Exception):
+    """内部信号：通知 tenacity 当前轮次同步失败并触发退避重试。"""
+
+
+class _SyncWakeReset(Exception):
+    """内部信号：热替换客户端或停止信号唤醒，跳出当前退避上下文。"""
+
+
 @dataclass
 class SyncBackoffPolicy:
-    """Tracks qB sync retry delay after consecutive poll failures."""
+    """Tracks qB sync retry delay after consecutive poll failures.
+
+    使用数学上界钳制（并与 tenacity.wait_exponential_jitter 语义对齐），
+    杜绝连续失败 1024+ 次时 2**failures 转 float 引发 OverflowError。
+    """
 
     base_delay: float
     max_delay: float
     failures: int = 0
+    jitter: float = 0.0
 
     def next_delay(self) -> float:
+        base = max(0.0, float(self.base_delay))
+        cap = max(base, float(self.max_delay))
         if self.failures <= 0:
-            return self.base_delay
-        return min(self.max_delay, self.base_delay * (2**self.failures))
+            return base
+        if base <= 0.0:
+            return 0.0
+        if base >= cap:
+            return cap
+        max_exp = math.ceil(math.log2(cap / base))
+        if self.failures >= max_exp:
+            delay = cap
+        else:
+            delay = min(cap, math.ldexp(base, self.failures))
+        if self.jitter > 0.0:
+            delay = min(cap, delay + random.uniform(0.0, self.jitter))
+        return delay
 
     def record_success(self) -> None:
         self.failures = 0
@@ -64,6 +94,7 @@ class QBitSyncLoop:
         bus: MessageBus,
         poll_interval: float = 2.0,
         max_failure_backoff: float = 30.0,
+        jitter: float = 0.0,
         task_manager: BackgroundTaskSpawner | None = None,
         downloads: DownloadTransitions | None = None,
     ):
@@ -73,9 +104,11 @@ class QBitSyncLoop:
         self._backoff = SyncBackoffPolicy(
             base_delay=poll_interval,
             max_delay=max_failure_backoff,
+            jitter=jitter,
         )
         self._task_manager = task_manager
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
         self._downloads = downloads or DownloadTransitions(store=store, bus=bus)
@@ -89,6 +122,7 @@ class QBitSyncLoop:
             if self._task is not None and not self._task.done():
                 return
             self._stop_event.clear()
+            self._wake_event.clear()
             self._task = BGTaskManager.spawn(
                 self._run(),
                 task_manager=self._task_manager,
@@ -97,6 +131,7 @@ class QBitSyncLoop:
 
     async def stop(self):
         self._stop_event.set()
+        self._wake_event.set()
         if self._task:
             try:
                 await asyncio.wait_for(self._task, timeout=10.0)
@@ -110,39 +145,109 @@ class QBitSyncLoop:
                 pass
 
     async def replace_qbit_client(self, new_qbit: QBitSyncClient) -> None:
-        """Align future sync polls with a newly committed qB adapter."""
+        """Align future sync polls with a newly committed qB adapter and reset cross-endpoint state."""
         async with self._lock:
             self._qbit = new_qbit
+            self._sync_cursor = None
+            self._removed_pending.clear()
+            self._backoff.record_success()
+            self._wake_event.set()
+
+    async def _wait_interruptible(self, delay: float) -> bool:
+        """等待 delay 秒；返回 True 表示被 stop 或 wake 事件提前打断。"""
+        if self._stop_event.is_set() or self._wake_event.is_set():
+            return True
+        stop_wait = asyncio.create_task(self._stop_event.wait())
+        wake_wait = asyncio.create_task(self._wake_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {stop_wait, wake_wait},
+                timeout=max(0.0, delay),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            return bool(done)
+        except BaseException:
+            for task in (stop_wait, wake_wait):
+                task.cancel()
+            await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
+            raise
+
+    async def _tenacity_sleep(self, delay: float) -> None:
+        interrupted = await self._wait_interruptible(delay)
+        if interrupted:
+            raise _SyncWakeReset()
 
     async def _run(self):
         while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self._backoff.next_delay())
-                break
-            except asyncio.TimeoutError:
-                pass
+            if self._wake_event.is_set():
+                self._wake_event.clear()
+            else:
+                try:
+                    interrupted = await self._wait_interruptible(self._backoff.base_delay)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("qB 同步等待异常，继续下一轮")
+                    continue
+                if self._stop_event.is_set():
+                    break
+                if interrupted and self._wake_event.is_set():
+                    self._wake_event.clear()
 
-            async with self._lock:
-                qbit = self._qbit
-            store = self._store
-            if qbit is None:
-                log.warning("下载中心同步跳过：下载器客户端为 None（可能尚未配置）")
-                continue
-            if store is None:
-                log.error("下载中心同步跳过：store 为 None，数据持久化不可用")
-                continue
-
-            # 一轮里的任何异常都只影响这一轮：循环本身死了不会自动重启，
-            # 用户从此看不到状态更新（下载中心重启、SQLite 偶发 locked 都能触发）。
+            retrying = AsyncRetrying(
+                wait=wait_exponential_jitter(
+                    multiplier=max(0.001, self._backoff.base_delay * 2.0),
+                    max=max(self._backoff.base_delay, self._backoff.max_delay),
+                    exp_base=2,
+                    jitter=self._backoff.jitter,
+                ),
+                retry=retry_if_exception_type(_SyncRoundFailed),
+                sleep=self._tenacity_sleep,
+                reraise=True,
+            )
             try:
-                await self._sync_round(qbit, store)
+                async for attempt in retrying:
+                    with attempt:
+                        if self._stop_event.is_set():
+                            break
+                        if self._wake_event.is_set():
+                            self._wake_event.clear()
+                            raise _SyncWakeReset()
+
+                        async with self._lock:
+                            qbit = self._qbit
+                        store = self._store
+                        if qbit is None:
+                            log.warning("下载中心同步跳过：下载器客户端为 None（可能尚未配置）")
+                            break
+                        if store is None:
+                            log.error("下载中心同步跳过：store 为 None，数据持久化不可用")
+                            break
+
+                        # 一轮里的任何异常都只影响这一轮：由 tenacity 驱动退避重试，
+                        # 绝不会因 2**failures 溢出或未捕获异常杀死后台同步循环。
+                        try:
+                            await self._sync_round(qbit, store)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            self._backoff.record_failure()
+                            log.exception("qB 状态同步轮次失败，按指数退避继续")
+                            raise _SyncRoundFailed() from exc
+                        else:
+                            self._backoff.record_success()
+            except _SyncWakeReset:
+                if self._stop_event.is_set():
+                    break
+                self._wake_event.clear()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                self._backoff.record_failure()
-                log.exception("qB 状态同步轮次失败，下一轮继续")
-            else:
-                self._backoff.record_success()
+                log.exception("qB 状态同步外层保护捕获意外异常，继续循环")
 
     async def _sync_round(self, qbit: QBitSyncClient, store: ItemStore) -> None:
         snapshot, removed_hashes = await qbit.poll_torrent_snapshot_with_removed()

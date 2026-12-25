@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from enum import Enum
-from typing import List, Optional
+from typing import Any, List, Literal, Mapping, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from magnet_harvester.utils.timeutil import to_utc, utc_now
 from magnet_harvester.utils.url_validator import URLValidationError, validate_crawl_url
@@ -35,6 +36,54 @@ SYNC_ACTIVE_STATUSES = (
     TaskStatus.error.value,
 )
 
+MAX_BATCH_DOWNLOAD = 500
+MAX_BATCH_RECLASSIFY = 500
+
+StatusBucket = Literal[
+    "waiting",
+    "active",
+    "paused",
+    "done",
+    "failed",
+    "skipped",
+    "unknown",
+]
+
+STATUS_BUCKET_STATUSES: dict[str, tuple[str, ...]] = {
+    "waiting": (TaskStatus.pending.value, TaskStatus.classifying.value),
+    "active": (TaskStatus.adding.value, TaskStatus.queued.value, TaskStatus.downloading.value),
+    "paused": (TaskStatus.paused.value,),
+    "done": (TaskStatus.success.value,),
+    "failed": (TaskStatus.error.value,),
+    "skipped": (TaskStatus.skipped.value,),
+}
+
+STATUS_TO_BUCKET: dict[str, str] = {
+    st: bucket for bucket, statuses in STATUS_BUCKET_STATUSES.items() for st in statuses
+}
+
+
+def bucket_counts_from_by_status(by_status: Mapping[str, int]) -> dict[str, int]:
+    """按 UI 统计桶口径聚合全库状态计数。"""
+    counts = {
+        "all": 0,
+        "waiting": 0,
+        "active": 0,
+        "paused": 0,
+        "done": 0,
+        "failed": 0,
+        "skipped": 0,
+        "unknown": 0,
+    }
+    for raw_status, raw_cnt in by_status.items():
+        cnt = int(raw_cnt or 0)
+        if cnt <= 0:
+            continue
+        counts["all"] += cnt
+        bucket = STATUS_TO_BUCKET.get(str(raw_status), "unknown")
+        counts[bucket] += cnt
+    return counts
+
 
 class MagnetItem(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -57,6 +106,9 @@ class MagnetItem(BaseModel):
     progress: float = 0.0
     torrent_state: Optional[str] = None
     error_msg: Optional[str] = None
+    # 乐观锁版本号与手动分类锁（防并发状态覆写与提交前自动分类覆盖用户手动分类）
+    version: int = 0
+    category_locked: bool = False
     # 带时区的 UTC（《约定》第 1 条）：naive 时间戳不许进库、不许进响应。
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
@@ -64,9 +116,9 @@ class MagnetItem(BaseModel):
     @field_validator("progress")
     @classmethod
     def clamp_progress(cls, v: float) -> float:
-        """确保进度值在 0.0–100.0 范围内（含 NaN 防护）。"""
+        """确保进度值在 0.0–100.0 范围内（含 NaN / ±inf 防护）。"""
         v = float(v)
-        if v != v:  # NaN check
+        if not math.isfinite(v):
             return 0.0
         return max(0.0, min(v, 100.0))
 
@@ -98,8 +150,111 @@ class CrawlRequest(BaseModel):
         return v
 
 
+class ItemFilter(BaseModel):
+    """服务端筛选条件（供批量下载/批量重分类复用，与 GET /api/items 语义对齐）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: Optional[str] = Field(default=None, max_length=128)
+    status_bucket: Optional[StatusBucket] = None
+    q: Optional[str] = Field(default=None, max_length=200)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _normalize_category(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        text = str(v).strip()
+        if not text or text == "all":
+            return None
+        return text
+
+    @field_validator("status_bucket", mode="before")
+    @classmethod
+    def _normalize_status_bucket(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        text = str(v).strip()
+        if not text or text == "all":
+            return None
+        return text
+
+    @field_validator("q", mode="before")
+    @classmethod
+    def _normalize_q(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        text = str(v).strip()
+        return text or None
+
+
 class DownloadRequest(BaseModel):
-    hashes: List[str] = Field(min_length=1, max_length=500)
+    hashes: Optional[List[str]] = Field(default=None, min_length=1, max_length=MAX_BATCH_DOWNLOAD)
+    filter: Optional[ItemFilter] = None
+
+    @model_validator(mode="after")
+    def _require_exactly_one_selector(self) -> DownloadRequest:
+        if (self.hashes is None) == (self.filter is None):
+            raise ValueError("hashes 与 filter 必须二选一且不能同时提供")
+        return self
+
+
+class ReclassifyRequest(BaseModel):
+    hashes: Optional[List[str]] = Field(default=None, min_length=1, max_length=MAX_BATCH_RECLASSIFY)
+    filter: Optional[ItemFilter] = None
+
+    @model_validator(mode="after")
+    def _require_exactly_one_selector(self) -> ReclassifyRequest:
+        if (self.hashes is None) == (self.filter is None):
+            raise ValueError("hashes 与 filter 必须二选一且不能同时提供")
+        return self
+
+
+# ── WebSocket 事件契约模型（P2-8） ──────────────────────
+
+
+class IngestReceivedEvent(BaseModel):
+    event_id: str
+    kind: str
+    status: str
+    reason: str = ""
+    item_id: Optional[str] = None
+    job_id: Optional[str] = None
+    device: str = ""
+    created_at: str
+
+
+class ItemsClearedEvent(BaseModel):
+    count: int = Field(ge=0)
+
+
+class ClassifyDoneEvent(BaseModel):
+    hash: str
+    category: str
+    status: str
+    confidence: str = ""
+    reason: str = ""
+    updated_at: str
+
+
+class JobUpdatedEvent(BaseModel):
+    job_id: str
+    url: str = ""
+    status: Literal["queued", "running", "done", "error"]
+    found: int = 0
+    added: int = 0
+    duplicates: int = 0
+    summary: str = ""
+    elapsed_ms: Optional[float] = None
+    errors: List[Any] = Field(default_factory=list)
+
+
+WS_EVENT_MODELS: dict[str, type[BaseModel]] = {
+    "ingest_received": IngestReceivedEvent,
+    "items_cleared": ItemsClearedEvent,
+    "classify_done": ClassifyDoneEvent,
+    "job_updated": JobUpdatedEvent,
+}
 
 
 class Aria2ConfigUpdate(BaseModel):

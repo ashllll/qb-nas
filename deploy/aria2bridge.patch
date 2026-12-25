@@ -36,7 +36,7 @@
      "completed": "complete", "complete": "complete", "finished": "complete", "done": "complete",
      "paused": "paused", "stopped": "paused",
      "waiting": "waiting", "queued": "waiting", "idle": "waiting",
-@@ -479,12 +498,13 @@
+@@ -479,12 +498,14 @@
  # ---------------------------------------------------------------------------
  def check_token(params):
      """去掉并校验 token:xxx 参数;失败抛异常"""
@@ -47,9 +47,10 @@
 -        secret = CFG.get("secret", "")
 -        if secret and tok != secret:
 -            raise RpcError(1, "Token 验证失败")
++    import hmac
 +    secret = CFG.get("secret", "")
-+    if secret and tok != secret:
-+        raise RpcError(1, "Token 验证失败")
++    if secret and not (isinstance(tok, str) and hmac.compare_digest(tok.encode("utf-8"), secret.encode("utf-8"))):
++        raise RpcError(-32001, "Token 验证失败")
      return params
  
  

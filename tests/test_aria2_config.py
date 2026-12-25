@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -45,7 +46,8 @@ def test_bridge_configuration_roundtrips_through_env_file(tmp_path):
     assert loaded.aria2.rpc_url == candidate.rpc_url
     assert loaded.aria2.secret == "rpc-secret"
     assert loaded.aria2.save_path == "/vol3/1000/Download"
-    assert path.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o600
     assert settings.build_aria2_config(rpc_url="http://new:6800").secret == "rpc-secret"
 
 

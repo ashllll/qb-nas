@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urldefrag, urljoin, urlparse
 
+from scrapling import Selector
+
 from magnet_harvester.config import CrawlerConfig
 from magnet_harvester.page_fetch import FailureReason, PageFetch, PageFetcher
 
@@ -93,15 +95,29 @@ def is_detail_url(url: str) -> bool:
 
 
 def extract_detail_links(html: str, base_url: str, *, limit: int | None = None) -> list[str]:
-    """按文档顺序抽出去重后的详情页链接；只保留同站 http(s)。"""
+    """基于 scrapling.Selector 按文档顺序抽出去重后的详情页链接（自动处理 <base href>、&amp; 与注释隔离）。"""
+    if not html:
+        return []
     base_host = (urlparse(base_url).hostname or "").lower()
+    effective_base = base_url
+    try:
+        selector = Selector(html)
+        base_href = selector.css("base::attr(href)").get()
+        if base_href:
+            resolved_base = urljoin(base_url, str(base_href).strip())
+            if (urlparse(resolved_base).hostname or "").lower() == base_host:
+                effective_base = resolved_base
+        raw_hrefs = [str(h) for h in selector.css("a::attr(href)").getall() if h]
+    except Exception:
+        raw_hrefs = HREF_RE.findall(html)
+
     seen: set[str] = set()
     links: list[str] = []
-    for raw in HREF_RE.findall(html or ""):
+    for raw in raw_hrefs:
         href = raw.strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "data:")):
             continue
-        candidate = urldefrag(urljoin(base_url, href))[0]
+        candidate = urldefrag(urljoin(effective_base, href))[0]
         parsed = urlparse(candidate)
         if parsed.scheme not in {"http", "https"}:
             continue
@@ -280,13 +296,17 @@ class MagnetPageWalker:
         return WalkerPage.from_fetch(await self._fetch(admitted))
 
     async def _fetch_many(self, urls: list[str]) -> AsyncGenerator[WalkerPage, None]:
-        """并发取页，但**谁先回来谁先交**：首条不必等最后一页。"""
-        tasks = [asyncio.create_task(self._fetch_one(url)) for url in urls]
-        try:
-            for finished in asyncio.as_completed(tasks):
-                yield await finished
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        """并发取页（Python 3.11 asyncio.TaskGroup 结构化并发，谁先回来谁先交、取消零泄漏）。"""
+        if not urls:
+            return
+        queue: asyncio.Queue[WalkerPage] = asyncio.Queue()
+
+        async def _worker(target_url: str) -> None:
+            page = await self._fetch_one(target_url)
+            await queue.put(page)
+
+        async with asyncio.TaskGroup() as tg:
+            for url in urls:
+                tg.create_task(_worker(url))
+            for _ in range(len(urls)):
+                yield await queue.get()

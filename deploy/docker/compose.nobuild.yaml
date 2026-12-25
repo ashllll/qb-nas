@@ -1,7 +1,6 @@
 # 备用：NAS Docker 界面不能构建镜像、又只有官方镜像可用时，用这份。
-# 与 compose.yaml 的差别：不 build，直接用 python:3.11-slim；首次启动在
-# venv（@@PREFIX@@/venv）里装依赖（只需一次，之后启动很快）。
-# 用法：在 fnOS Docker 界面「项目/Compose」新建，粘贴本文件全部内容。
+# 推荐优先使用 GHCR 预构建多架构镜像；若需运行时离线兜底安装，首次启动会在
+# @@PREFIX@@/venv 中安装依赖并写入原子就绪标记 /venv/.deps-ready（装完且冒烟通过才置位）。
 #
 # 配置唯一事实源与主 compose 一致：@@CONFIG_DIR@@/.env（挂到 /config，ENV_FILE 指过去），
 # 不用 env_file 注入（否则界面写入会被启动时的环境值盖回）。
@@ -9,13 +8,14 @@ name: @@PROJECT@@
 
 services:
   center:
-    image: python:3.11-slim
+    image: python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
     container_name: @@CONTAINER@@
     restart: unless-stopped
     init: true
     read_only: true
+    shm_size: "256m"
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=256m,mode=1777
     security_opt:
       - no-new-privileges:true
     environment:
@@ -23,6 +23,7 @@ services:
       SERVICE_PORT: "8899"
       STORE_DB_PATH: /data/magnet_items.db
       ENV_FILE: /config/.env
+      APP_ROOT: /app
       TZ: UTC
       PYTHONUNBUFFERED: "1"
       PYTHONPATH: /app
@@ -32,11 +33,17 @@ services:
       - sh
       - -c
       - |
-        set -e
-        if [ ! -x /venv/bin/python ]; then
-          echo "首次启动：在 /venv 安装依赖（约 2–4 分钟，只做一次）"
+        set -eu
+        if [ ! -f /venv/.deps-ready ]; then
+          echo "首次启动：在 /venv 安装锁定依赖（只做一次）"
+          mkdir -p /venv/.tmp
+          export TMPDIR=/venv/.tmp
+          rm -rf /venv/bin /venv/lib /venv/include /venv/pyvenv.cfg
           python -m venv /venv
-          /venv/bin/pip install --no-cache-dir --index-url ${PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/} -r requirements.txt
+          /venv/bin/pip install --no-cache-dir --index-url "$${PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}" -r requirements.txt
+          /venv/bin/python -c "import magnet_harvester.main"
+          rm -rf /venv/.tmp
+          touch /venv/.deps-ready
         fi
         exec /venv/bin/python -m magnet_harvester.main
     ports:

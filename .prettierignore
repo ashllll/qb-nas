@@ -1,0 +1,13 @@
+.venv/
+node_modules/
+static/vendor/
+uv.lock
+package-lock.json
+mac_agent/.build/
+qb-nas/
+data/
+logs/
+deploy/docker/compose.nobuild.yaml
+*.tpl
+*.min.js
+*.iife.js

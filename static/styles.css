@@ -470,8 +470,15 @@ button.status-chip:hover {
   width: 32px;
   padding: 0;
 }
-.button.loading svg {
+.button.loading svg,
+.button[data-busy="true"] svg,
+.button[data-busy="true"] .icon-glyph {
+  display: inline-block;
   animation: spin 1s linear infinite;
+}
+.button[data-busy="true"] {
+  opacity: 0.72;
+  cursor: progress;
 }
 @keyframes spin {
   to {
@@ -668,6 +675,24 @@ th {
   letter-spacing: 0.03em;
   text-transform: uppercase;
 }
+.section-heading-flush {
+  margin: 0;
+}
+.col-check {
+  width: 38px;
+}
+.col-cat {
+  width: 84px;
+}
+.col-size {
+  width: 72px;
+}
+.col-result {
+  width: 22%;
+}
+.col-source {
+  width: 25%;
+}
 td {
   height: 48px;
   padding: 6px 10px;
@@ -763,6 +788,10 @@ tbody tr.selected {
 .cat-pending {
   color: var(--cat-pending);
   background: var(--cat-pending-bg);
+}
+.cat-custom {
+  color: var(--pole-south);
+  background: rgba(20, 201, 201, 0.14);
 }
 .empty-state {
   position: absolute;

@@ -21,21 +21,31 @@ const ICON_SYMBOLS = {
 
 const itemState = new MagnetItemState();
 const { items, selected } = itemState;
-// 一页最多 200 行：50k 资源时整表 innerHTML 要 4s、每条事件 4.7s；分页后首屏与单事件都回到十几毫秒。
+// 一页最多 200 行：50k 资源时服务端 Keyset 游标分页，首屏与翻页均为常量开销。
 const PAGE_SIZE = 200;
+const BATCH_SIZE = 500;
 let currentPage = 1;
+let cursorStack = [null];
+let nextCursor = null;
+let serverTotal = null;
+let serverCounts = null;
+let serverPaged = false;
 const apiClient = new MagnetApiClient({
   onUnauthorized: (error) => handleUnauthorized(error),
   onNetworkError: (error) => handleNetworkFailure(error),
 });
 let ws = null;
-let reconnectTimer = null;
-// WS 重连：指数退避；鉴权失败就停（改 Key 后再连），不在 2 秒一次的空转里刷日志。
-let wsReconnectAttempt = 0;
+let wsAuthed = false;
+let heartbeatTimer = null;
+let wsHeartbeatMisses = 0;
+let wsReconnectBackoffTimer = null;
 let wsWasConnected = false;
 let wsLastMessageAt = 0;
-let wsWatchdog = null;
 let wsHello = null;
+let progressResetTimer = null;
+let renderTableRafId = null;
+let searchFetchTimer = null;
+const writeActionsInFlight = new Set();
 /* ---- 访问状态：这一页唯一的事实源 ----------------------------------
    N23：浏览器不保存任何密钥。服务端 /api/auth 直接回答这份请求能不能写
    （trusted / readonly / unknown）。所有徽章、圆点、按钮、保存并测试都读
@@ -87,10 +97,21 @@ const fieldReducedMotion = window.matchMedia(
 const fieldCanvas = document.getElementById("fieldCanvas");
 const fieldCtx = fieldCanvas?.getContext("2d");
 
+function stopFieldAnimation() {
+  if (fieldAnimId) {
+    cancelAnimationFrame(fieldAnimId);
+    fieldAnimId = null;
+  }
+}
+
 function startFieldAnimation() {
-  if (!fieldCtx || fieldReducedMotion) return;
+  if (!fieldCtx || fieldReducedMotion || document.hidden) return;
   if (fieldAnimId) return;
-  const step = (ts) => {
+  const step = () => {
+    if (document.hidden) {
+      fieldAnimId = null;
+      return;
+    }
     const w = fieldCanvas.width;
     const h = fieldCanvas.height;
     fieldCtx.clearRect(0, 0, w, h);
@@ -138,12 +159,14 @@ function startFieldAnimation() {
 
 function fieldPulse(intensity = 1) {
   fieldPulseEnergy = Math.min(1, fieldPulseEnergy + 0.35 * intensity);
-  if (!fieldAnimId && fieldCtx && !fieldReducedMotion) startFieldAnimation();
+  if (!fieldAnimId && fieldCtx && !fieldReducedMotion && !document.hidden) {
+    startFieldAnimation();
+  }
 }
 
 if (fieldReducedMotion) {
   if (fieldCanvas) fieldCanvas.style.display = "none";
-} else {
+} else if (!document.hidden) {
   startFieldAnimation();
 }
 
@@ -156,13 +179,6 @@ function wsSocketUrl() {
   return `${protocol}//${location.host}/ws`;
 }
 
-function nextReconnectDelay() {
-  // 2s → 4s → 8s → 16s → 30s（上限），±20% 抖动，避免多标签页同时敲服务端
-  const base = Math.min(30000, 2000 * Math.pow(2, wsReconnectAttempt));
-  wsReconnectAttempt += 1;
-  return Math.round(base * (0.8 + Math.random() * 0.4));
-}
-
 function sendWsAuth(sock) {
   // N23：浏览器不持钥匙。第一帧只声明「我要订阅实时事件」，不带任何凭据；
   // 信任模式服务端直接放行，严格模式下页面本来就是只读、不会走到这里。
@@ -173,8 +189,15 @@ function sendWsAuth(sock) {
   }
 }
 
+function teardownWsTimers() {
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+  clearTimeout(wsReconnectBackoffTimer);
+  wsReconnectBackoffTimer = null;
+}
+
 function connectWS() {
-  clearTimeout(reconnectTimer);
+  teardownWsTimers();
   const mode = authMode();
   if (mode === "readonly") {
     // 只读设备不发起注定 4401 的握手：不刷日志，也不把只读画成红灯。
@@ -182,38 +205,66 @@ function connectWS() {
     return;
   }
   setWsState("checking", "连接中");
-  const sock = new WebSocket(wsSocketUrl());
+  const RWS = window.ReconnectingWebSocket;
+  const sock =
+    typeof RWS === "function"
+      ? new RWS(wsSocketUrl, [], {
+          WebSocket: window.WebSocket,
+          maxEnqueuedMessages: 0,
+          connectionTimeout: 10000,
+          minReconnectionDelay: 2000,
+          maxReconnectionDelay: 30000,
+          shouldReconnectOnClose: (event) => {
+            const code = Number(event?.code || 0);
+            return code !== 4401 && code !== 4403;
+          },
+        })
+      : new window.WebSocket(wsSocketUrl());
   ws = sock;
-  // 心跳定时器为连接级闭包：每个连接只操作自己的定时器，
-  // 避免 API Key 变化时旧连接误清新连接的定时器（stale onclose）。
-  let heartbeatTimer = null;
-  sock.onopen = () => {
+  wsAuthed = false;
+
+  const onOpen = () => {
+    if (ws !== sock) return;
     wsLastMessageAt = Date.now();
+    wsAuthed = false;
     // 浏览器 WebSocket API 无法自定义请求头：先发一帧认证，Key 不落在 URL/日志里。
+    // maxEnqueuedMessages: 0 确保断线期间绝不会有 ping 抢在 auth 首帧之前发送。
     sendWsAuth(sock);
-    // 服务端 5 分钟无消息即关闭僵尸连接（websocket.py idle timeout），
-    // 客户端每 30s 发送文本 ping 维持连接；onclose 时清理定时器。
     clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
-      if (sock.readyState === WebSocket.OPEN) sock.send("ping");
+      if (ws === sock && sock.readyState === WebSocket.OPEN && wsAuthed) {
+        sock.send("ping");
+      }
     }, 30000);
   };
-  sock.onmessage = (event) => {
+
+  const onMessage = (event) => {
+    if (ws !== sock) return;
     wsLastMessageAt = Date.now();
+    wsHeartbeatMisses = 0;
+    if (event.data === "pong") return;
     try {
       handleMsg(JSON.parse(event.data));
     } catch (error) {
       addLog(`事件解析失败: ${error.message}`, "error");
     }
   };
-  sock.onclose = (event) => {
+
+  const onClose = (event) => {
     clearInterval(heartbeatTimer);
-    if (ws !== sock) return; // 旧连接的 onclose 不许改新连接的状态
-    ws = null;
+    heartbeatTimer = null;
+    wsAuthed = false;
+    if (ws !== sock) return; // 旧连接的关闭事件不许改新连接的状态
     const code = Number(event?.code || 0);
     const reason = String(event?.reason || "");
     if (code === 4401) {
-      // 严格模式拒绝：停止自动重连（每 2 秒重试只会刷服务端日志）
+      // 严格模式拒绝：显式调用 close() 彻底停止 ReconnectingWebSocket 自动重连
+      ws = null;
+      try {
+        sock.close(4401, reason || "readonly");
+      } catch {
+        /* 已关闭 */
+      }
       auth.mode = "strict";
       auth.trusted = false;
       auth.write = false;
@@ -226,7 +277,13 @@ function connectWS() {
       return;
     }
     if (code === 4403) {
-      // 入口护栏拒绝了 Host/Origin（DNS rebinding / 跨源），不是网络抖动
+      // 入口护栏拒绝了 Host/Origin（DNS rebinding / 跨源），停止重连
+      ws = null;
+      try {
+        sock.close(4403, reason || "forbidden");
+      } catch {
+        /* 已关闭 */
+      }
       auth.trusted = false;
       auth.write = false;
       renderAuthState();
@@ -234,17 +291,18 @@ function connectWS() {
       addLog("实时通道被服务端拒绝：这个地址不在允许列表里", "error");
       return;
     }
-    const delay = nextReconnectDelay();
-    setWsState("offline", `重连中（${Math.round(delay / 1000)}s）`);
-    reconnectTimer = setTimeout(connectWS, delay);
+    setWsState("offline", "重连中");
   };
-  sock.onerror = () => {
-    try {
-      sock.close();
-    } catch (error) {
-      /* 已断开 */
-    }
-  };
+
+  if (typeof sock.addEventListener === "function") {
+    sock.addEventListener("open", onOpen);
+    sock.addEventListener("message", onMessage);
+    sock.addEventListener("close", onClose);
+  } else {
+    sock.onopen = onOpen;
+    sock.onmessage = onMessage;
+    sock.onclose = onClose;
+  }
 }
 
 function setWsState(state, label) {
@@ -257,18 +315,32 @@ function setWsState(state, label) {
   if (chip) chip.title = label;
 }
 
-/* 半开连接检测：浏览器不一定收到 onclose，界面却还写着「已连接」。
-   75 秒没有任何帧（含心跳 pong）就主动断开重连，避免状态漂移。 */
+/* 半开连接检测：75 秒没有任何帧（含心跳 pong）时显式清心跳定时器、切重连中，
+   并在外部连续超时指数退避后触发 reconnect（规避 partysocket reconnect 重置 _retryCount）。 */
 function watchWs() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  if (Date.now() - wsLastMessageAt > 75000) {
-    addLog("实时通道 75 秒无响应，重新连接", "warn");
+  if (Date.now() - wsLastMessageAt <= 75000) return;
+  const sock = ws;
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+  wsAuthed = false;
+  wsHeartbeatMisses += 1;
+  setWsState("checking", "重连中");
+  addLog("实时通道 75 秒无响应，重新连接", "warn");
+  const delay = Math.min(30000, 1000 * Math.pow(2, wsHeartbeatMisses - 1));
+  clearTimeout(wsReconnectBackoffTimer);
+  wsReconnectBackoffTimer = setTimeout(() => {
+    if (ws !== sock) return;
     try {
-      ws.close(4000, "heartbeat timeout");
-    } catch (error) {
+      if (typeof sock.reconnect === "function") {
+        sock.reconnect(4000, "heartbeat timeout");
+      } else {
+        sock.close(4000, "heartbeat timeout");
+      }
+    } catch {
       /* 忽略 */
     }
-  }
+  }, delay);
 }
 
 function handleMsg(msg) {
@@ -276,34 +348,55 @@ function handleMsg(msg) {
     case "hello":
       // 握手完成：服务端告诉界面这次连接的模式（不含任何凭据）
       wsHello = msg;
+      wsAuthed = true;
+      wsHeartbeatMisses = 0;
       if (typeof msg.mode === "string") auth.mode = msg.mode;
-      wsReconnectAttempt = 0;
       setWsState("online", "已连接");
       renderAuthState();
       break;
     case "init": {
       fieldPulse(0.5);
+      wsAuthed = true;
+      wsHeartbeatMisses = 0;
       const reconnected = wsWasConnected;
       wsWasConnected = true;
-      itemState.reset(msg.items || []);
-      resetPage();
-      renderTable();
-      setWsState("online", "已连接");
       if (reconnected) {
-        // 断线期间可能错过事件：重连后强制对账一次，避免界面停在旧状态
+        // 断线期间可能错过事件：保留当前页与跨页选区，仅对账刷新
+        if (!serverPaged) {
+          itemState.reset(msg.items || [], { keepSelection: true });
+          renderTable();
+        }
+        setWsState("online", "已连接");
         addLog("实时数据已重新同步", "info");
         checkStatus({ force: true });
         scheduleItemsRefresh(0);
       } else {
+        if (!serverPaged) {
+          serverTotal = null;
+          serverCounts = null;
+          nextCursor = null;
+          cursorStack = [null];
+          itemState.reset(msg.items || [], { keepSelection: true });
+          resetPage();
+        }
+        renderTable();
+        setWsState("online", "已连接");
         addLog("实时数据已同步", "info");
       }
       break;
     }
     case "init_page":
-      itemState.upsertMany(msg.items || []);
-      renderTable();
+      if (!serverPaged) {
+        itemState.upsertMany(msg.items || []);
+        scheduleRenderTable();
+      }
       break;
     case "init_done":
+      if (msg.truncated) {
+        serverPaged = true;
+        if (Number.isFinite(Number(msg.total))) serverTotal = Number(msg.total);
+        scheduleItemsRefresh(0);
+      }
       addLog(`实时数据已全部同步（${msg.total || items.size} 条）`, "info");
       break;
     case "crawl_start":
@@ -321,20 +414,26 @@ function handleMsg(msg) {
     case "magnet_found":
       fieldPulse(0.8);
       if (msg.item && itemState.upsert(msg.item)) {
-        renderTable();
+        scheduleRenderTable();
         addLog(`发现 ${msg.item.name}`, "found");
+        if (serverPaged) scheduleItemsRefresh(300);
       }
       setProgress(Math.min(90, 10 + items.size));
       break;
     case "store_changed":
       if (msg.item && itemState.upsert(msg.item)) {
-        renderTable();
+        scheduleRenderTable();
+        if (serverPaged) scheduleItemsRefresh(300);
       }
       break;
     case "item_removed":
-      if (msg.hash && itemState.remove(msg.hash)) {
-        renderTable();
-        addLog("资源记录已删除（下载中心队列未动）", "info");
+      if (msg.hash) {
+        const removed = itemState.remove(msg.hash);
+        if (removed || serverPaged) {
+          scheduleRenderTable();
+          addLog("资源记录已删除（下载中心队列未动）", "info");
+          if (serverPaged) scheduleItemsRefresh(300);
+        }
       }
       break;
     case "classify_start":
@@ -351,20 +450,24 @@ function handleMsg(msg) {
         incoming < latest;
       if (existing && !stale) {
         existing.category = msg.category;
-        existing.status = "pending";
+        if (typeof msg.status === "string" && msg.status) {
+          existing.status = msg.status;
+        }
         if (Number.isFinite(incoming)) itemState.seenAt.set(msg.hash, incoming);
-        renderTable();
+        scheduleRenderTable();
       }
       break;
     }
     case "classify_all_done":
       addLog("分类完成", "found");
+      loadCategories();
+      if (serverPaged) scheduleItemsRefresh(250);
       break;
     case "crawl_done":
       fieldPulse(1);
       ingest.crawlActive = false;
       setProgress(100);
-      setTimeout(() => setProgress(0), 900);
+      scheduleProgressReset(900);
       setCrawling(false);
       addLog(`爬取完成，共 ${msg.total || 0} 个资源`, "found");
       toast("采集任务已完成", "success", { key: "crawl:done" });
@@ -391,13 +494,16 @@ function handleMsg(msg) {
         if (msg.torrent_state !== undefined)
           item.torrent_state = msg.torrent_state;
         if (Number.isFinite(incoming)) itemState.seenAt.set(msg.hash, incoming);
-        updateCounts();
-        renderTable();
+        scheduleRenderTable();
         logDownloadState(item, msg);
       }
       break;
     }
     case "items_cleared":
+      serverTotal = 0;
+      serverCounts = null;
+      nextCursor = null;
+      cursorStack = [null];
       itemState.clear();
       resetPage();
       renderTable();
@@ -478,155 +584,128 @@ async function loadConfig() {
   }
 }
 
-function renderTrackerSettings(data) {
-  trackerSettingsKnown = true;
-  const input = document.getElementById("trackerEnabled");
-  input.indeterminate = false;
-  input.checked = data.enabled;
-  const time = (value) => (value ? new Date(value).toLocaleString() : "暂无");
-  const state = data.enabled ? "已开启" : "已关闭";
-  document.getElementById("trackerStatus").textContent =
-    `${state} · 缓存 ${data.count} 条\n最近成功：${time(data.last_success)}\n下次刷新：${time(data.next_refresh)}` +
-    (data.last_error ? `\n更新提示：${data.last_error}` : "");
-  const sources = Array.isArray(data.sources) ? data.sources : [data.source];
-  document.getElementById("trackerSource").textContent =
-    `来源：${sources.join("；")}`;
-}
-
-let trackerSettingsKnown = false;
-
-function trackerBusy(busy) {
-  document.getElementById("trackerEnabled").disabled =
-    busy || !trackerSettingsKnown;
-  document.getElementById("refreshTrackersBtn").disabled = busy;
-  document.getElementById("reloadTrackersBtn").disabled = busy;
-}
-
-async function readTrackerSettings(message = "") {
+/* ---- 统一写操作防重入守卫（P1-15）：在 await ensureWriteAuth 之前即锁住 ---- */
+async function runWriteAction(
+  actionKey,
+  button,
+  busyLabel,
+  fn,
+  { actionLabel = "", onAuthBlocked = null } = {}
+) {
+  if (writeActionsInFlight.has(actionKey)) return false;
+  writeActionsInFlight.add(actionKey);
+  if (button) setButtonBusy(button, true, busyLabel);
   try {
-    renderTrackerSettings(await apiClient.fetch("/api/trackers"));
-    if (message)
-      document.getElementById("trackerStatus").textContent +=
-        `\n${message}；已重新读取服务端状态。`;
-  } catch (error) {
-    trackerSettingsKnown = false;
-    const input = document.getElementById("trackerEnabled");
-    input.indeterminate = true;
-    document.getElementById("trackerStatus").textContent =
-      `${message ? message + "；" : ""}当前状态未确认：${error.message}。请点击「读取状态」核对，不要据此判断保存失败或重试写入。`;
-  }
-}
-
-async function loadTrackerSettings() {
-  trackerBusy(true);
-  try {
-    await readTrackerSettings();
-  } finally {
-    trackerBusy(false);
-  }
-}
-
-async function saveTrackerSettings() {
-  const input = document.getElementById("trackerEnabled");
-  const enabled = input.checked;
-  trackerBusy(true);
-  try {
-    if (!(await ensureWriteAuth("保存 Tracker 设置"))) {
-      input.checked = !enabled;
-      return;
+    if (!(await ensureWriteAuth(actionLabel || busyLabel))) {
+      if (typeof onAuthBlocked === "function") onAuthBlocked();
+      return false;
     }
-    renderTrackerSettings(
-      await apiClient.fetch("/api/trackers", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-        timeoutMs: 60000,
-      })
-    );
-  } catch (error) {
-    // 超时/断连不能证明服务端没有提交，先回读；回读也失败则明确标为未知。
-    await readTrackerSettings(`保存请求未正常返回：${error.message}`);
+    await fn();
+    return true;
   } finally {
-    trackerBusy(false);
+    if (button) setButtonBusy(button, false);
+    writeActionsInFlight.delete(actionKey);
+    applyAuthControls();
   }
 }
 
-async function refreshTrackers() {
-  trackerBusy(true);
-  const button = document.getElementById("refreshTrackersBtn");
-  setButtonBusy(button, true, "刷新中");
-  try {
-    if (!(await ensureWriteAuth("刷新 Tracker"))) return;
-    renderTrackerSettings(
-      await apiClient.fetch("/api/trackers/refresh", {
-        method: "POST",
-        timeoutMs: 60000,
-      })
-    );
-  } catch (error) {
-    await readTrackerSettings(`刷新请求未正常返回：${error.message}`);
-  } finally {
-    setButtonBusy(button, false);
-    trackerBusy(false);
+function chunkArray(list, size = BATCH_SIZE) {
+  const chunks = [];
+  for (let i = 0; i < list.length; i += size) {
+    chunks.push(list.slice(i, i + size));
   }
+  return chunks;
+}
+
+const trackerController =
+  window.MagnetTrackerUI &&
+  window.MagnetTrackerUI.createTrackerController({
+    isReadOnly: () => authMode() === "readonly",
+  });
+
+function renderTrackerSettings(data) {
+  if (trackerController) trackerController.render(data);
+}
+
+function loadTrackerSettings() {
+  return trackerController ? trackerController.load() : Promise.resolve(false);
+}
+
+function saveTrackerSettings() {
+  return trackerController ? trackerController.save() : Promise.resolve(false);
+}
+
+function refreshTrackers() {
+  return trackerController
+    ? trackerController.refresh()
+    : Promise.resolve(false);
 }
 
 async function saveConfig() {
-  if (!(await ensureWriteAuth("保存连接设置"))) {
-    setConfigResult(
-      "配置没有保存：这台设备当前只读",
-      "muted",
-      "只读浏览不受影响；这台设备没有写权限（NAS 要求 API Key）。"
-    );
-    return;
-  }
   const button = document.getElementById("saveConfigBtn");
-  setButtonBusy(button, true, "连接中");
-  try {
-    const payload = {
-      aria2_rpc_url: document.getElementById("cfgHost").value.trim(),
-      aria2_save_path: document.getElementById("cfgPath").value.trim(),
-    };
-    const password = document.getElementById("cfgPass").value;
-    if (password) payload.aria2_secret = password;
-    const data = await apiClient.fetch("/api/config", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (data && data.connected === false) {
-      const error = new MagnetApiClient.ApiError({
-        status: 0,
-        code: "qbit_unreachable",
-        detail: "连不上飞牛下载中心，配置没有保存",
-        hint: "检查桥接和下载中心是否在运行、RPC 地址是否正确（例如 http://192.168.20.193:6800/jsonrpc）、RPC 密钥是否匹配；保存成功后页面会自动刷新。",
-      });
-      throw error;
+  await runWriteAction(
+    "save-config",
+    button,
+    "连接中",
+    async () => {
+      try {
+        const payload = {
+          aria2_rpc_url: document.getElementById("cfgHost").value.trim(),
+          aria2_save_path: document.getElementById("cfgPath").value.trim(),
+        };
+        const password = document.getElementById("cfgPass").value;
+        if (password) payload.aria2_secret = password;
+        const data = await apiClient.fetch("/api/config", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (data && data.connected === false) {
+          const error = new MagnetApiClient.ApiError({
+            status: 0,
+            code: "qbit_unreachable",
+            detail: "连不上飞牛下载中心，配置没有保存",
+            hint: "检查桥接和下载中心是否在运行、RPC 地址是否正确（例如 http://192.168.20.193:6800/jsonrpc）、RPC 密钥是否匹配；保存成功后页面会自动刷新。",
+          });
+          throw error;
+        }
+        setConfigResult(
+          password ? "连接成功，配置已保存" : "连接成功，已保留原密钥",
+          "success"
+        );
+        lastAuthCode = "";
+        toast("飞牛下载中心配置已保存", "success", { key: "config:save" });
+        loadAuthState();
+        checkStatus({ force: true });
+      } catch (error) {
+        // 一次动作只通知一次；原因与下一步留在设置面板里，不靠 4 秒就消失的 toast
+        if (error && error.status === 401) {
+          notifyAuthBlocked("保存连接设置");
+          setConfigResult(
+            "配置没有保存：这台设备没有写权限",
+            "muted",
+            "NAS 当前要求 API Key（严格模式）。只读浏览不受影响。"
+          );
+        } else {
+          setConfigResult(error.message, "error", error.hint || "");
+          reportError(error, {
+            context: "保存连接设置失败",
+            key: "config:save",
+          });
+        }
+      }
+    },
+    {
+      actionLabel: "保存连接设置",
+      onAuthBlocked: () => {
+        setConfigResult(
+          "配置没有保存：这台设备当前只读",
+          "muted",
+          "只读浏览不受影响；这台设备没有写权限（NAS 要求 API Key）。"
+        );
+      },
     }
-    setConfigResult(
-      password ? "连接成功，配置已保存" : "连接成功，已保留原密钥",
-      "success"
-    );
-    lastAuthCode = "";
-    toast("飞牛下载中心配置已保存", "success", { key: "config:save" });
-    loadAuthState();
-    checkStatus({ force: true });
-  } catch (error) {
-    // 一次动作只通知一次；原因与下一步留在设置面板里，不靠 4 秒就消失的 toast
-    if (error && error.status === 401) {
-      notifyAuthBlocked("保存连接设置");
-      setConfigResult(
-        "配置没有保存：这台设备没有写权限",
-        "muted",
-        "NAS 当前要求 API Key（严格模式）。只读浏览不受影响。"
-      );
-    } else {
-      setConfigResult(error.message, "error", error.hint || "");
-      reportError(error, { context: "保存连接设置失败", key: "config:save" });
-    }
-  } finally {
-    setButtonBusy(button, false);
-  }
+  );
 }
 
 function setConfigResult(message, state = "", hint = "") {
@@ -662,31 +741,36 @@ async function startCrawl() {
     document.getElementById("urlInput").focus();
     return;
   }
-  if (!(await ensureWriteAuth("提交采集任务"))) return;
-  setCrawling(true);
-  try {
-    // 采集任务只负责提交网址：抓到的东西先入资源库，下载由用户点选后触发。
-    const data = await apiClient.fetch("/api/crawl", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url,
-        depth: Number(document.getElementById("depthSelect").value),
-      }),
-    });
-    addLog(
-      `${data?.item_id ? "种子已导入资源库" : "采集任务已排队"} · ${shortUrl(url)}`,
-      "info"
-    );
-    if (data && data.reason) addLog(`任务提示：${data.reason}`, "warn");
-    document.getElementById("urlInput").value = "";
-    // 进度与结果通过 job_updated 实时回推，按钮在这里即可复位。
-    checkStatus();
-  } catch (error) {
-    reportError(error, { context: "提交采集任务失败", key: "crawl:start" });
-  } finally {
-    setCrawling(false);
-  }
+  const button = document.getElementById("crawlBtn");
+  await runWriteAction(
+    "start-crawl",
+    button,
+    "提交中",
+    async () => {
+      try {
+        // 采集任务只负责提交网址：抓到的东西先入资源库，下载由用户点选后触发。
+        const data = await apiClient.fetch("/api/crawl", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url,
+            depth: Number(document.getElementById("depthSelect").value),
+          }),
+        });
+        addLog(
+          `${data?.item_id ? "种子已导入资源库" : "采集任务已排队"} · ${shortUrl(url)}`,
+          "info"
+        );
+        if (data && data.reason) addLog(`任务提示：${data.reason}`, "warn");
+        document.getElementById("urlInput").value = "";
+        // 进度与结果通过 job_updated 实时回推，按钮在这里即可复位。
+        checkStatus();
+      } catch (error) {
+        reportError(error, { context: "提交采集任务失败", key: "crawl:start" });
+      }
+    },
+    { actionLabel: "提交采集任务" }
+  );
 }
 
 async function importTorrent() {
@@ -703,90 +787,164 @@ async function importTorrent() {
     return;
   }
   if (url && !urlInput.reportValidity()) return;
-  if (!(await ensureWriteAuth("导入并下载"))) return;
   const button = document.getElementById("torrentBtn");
-  setButtonBusy(button, true, "导入中");
-  try {
-    const query = new URLSearchParams({ auto_download: "true" });
-    if (url) query.set("url", url);
-    const result = await apiClient.fetch(`/api/v1/ingest/torrent?${query}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-bittorrent" },
-      timeoutMs: 60000,
-      body: file || undefined,
-    });
-    const started = result.download && result.download.count > 0;
-    const message = started
-      ? "种子已导入，下载处理中；分类与下载中心受理结果请查看列表"
-      : "种子已在资源库；下载已跳过，请查看任务状态";
-    addLog(message, started ? "info" : "warn");
-    toast(message, started ? "success" : "error");
-    fileInput.value = "";
-    urlInput.value = "";
-    checkStatus();
-  } catch (error) {
-    reportError(error, { context: "导入种子失败", key: "torrent:import" });
-  } finally {
-    setButtonBusy(button, false);
-  }
+  await runWriteAction(
+    "import-torrent",
+    button,
+    "导入中",
+    async () => {
+      try {
+        const query = new URLSearchParams({ auto_download: "true" });
+        if (url) query.set("url", url);
+        const result = await apiClient.fetch(
+          `/api/v1/ingest/torrent?${query}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-bittorrent" },
+            timeoutMs: 60000,
+            body: file || undefined,
+          }
+        );
+        const dl = result && result.download;
+        if (dl && dl.status === "error") {
+          const reason = dl.reason || "下载中心受理失败";
+          reportError(
+            {
+              message: `种子已导入资源库，但提交下载失败：${reason}`,
+              code: "torrent_download_failed",
+            },
+            { context: "导入种子下载失败", key: "torrent:download-error" }
+          );
+        } else {
+          const started = Boolean(dl && dl.count > 0);
+          const message = started
+            ? "种子已导入，下载处理中；分类与下载中心受理结果请查看列表"
+            : "种子已在资源库；下载已跳过，请查看任务状态";
+          addLog(message, started ? "info" : "warn");
+          toast(message, started ? "success" : "error");
+        }
+        fileInput.value = "";
+        urlInput.value = "";
+        checkStatus();
+      } catch (error) {
+        reportError(error, {
+          context: "导入种子失败",
+          key: "torrent:import",
+        });
+      }
+    },
+    { actionLabel: "导入并下载" }
+  );
 }
 
 async function downloadSelected() {
   if (!selected.size) return;
-  if (!(await ensureWriteAuth("下载"))) return;
   const button = document.getElementById("dlBtn");
-  setButtonBusy(button, true, "发送中");
-  try {
-    const result = await apiClient.fetch("/api/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hashes: [...selected] }),
-    });
-    // 以服务端实际受理数为准；被跳过的条目（已在队列/状态不允许）给出反馈
-    if (result.status === "skipped" || !result.count) {
-      addLog(
-        `没有可提交的下载任务（${result.skipped || selected.size} 个条目已在队列或状态不允许）`,
-        "warn"
-      );
-      toast("没有可提交的下载任务", "error", { key: "download:none" });
-    } else {
-      const skippedNote = result.skipped
-        ? `，${result.skipped} 个已在队列跳过`
-        : "";
-      addLog(`已提交 ${result.count} 个下载任务${skippedNote}`, "info");
-      toast("下载任务已提交", "success", { key: "download:submitted" });
-    }
-  } catch (error) {
-    reportError(error, { context: "提交下载失败", key: "download:selected" });
-  } finally {
-    setButtonBusy(button, false);
-    updateCounts();
+  const hashes = [...selected];
+  await runWriteAction(
+    "download-selected",
+    button,
+    "发送中",
+    async () => {
+      try {
+        let totalCount = 0;
+        let totalSkipped = 0;
+        for (const chunk of chunkArray(hashes, BATCH_SIZE)) {
+          const result = await apiClient.fetch("/api/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ hashes: chunk }),
+          });
+          totalCount += Number(result.count || 0);
+          totalSkipped += Number(result.skipped || 0);
+        }
+        // 以服务端实际受理数为准；被跳过的条目（已在队列/状态不允许）给出反馈
+        if (!totalCount) {
+          addLog(
+            `没有可提交的下载任务（${totalSkipped || hashes.length} 个条目已在队列或状态不允许）`,
+            "warn"
+          );
+          toast("没有可提交的下载任务", "error", { key: "download:none" });
+        } else {
+          const skippedNote = totalSkipped
+            ? `，${totalSkipped} 个已在队列跳过`
+            : "";
+          addLog(`已提交 ${totalCount} 个下载任务${skippedNote}`, "info");
+          toast("下载任务已提交", "success", { key: "download:submitted" });
+        }
+      } catch (error) {
+        reportError(error, {
+          context: "提交下载失败",
+          key: "download:selected",
+        });
+      } finally {
+        updateCounts();
+      }
+    },
+    { actionLabel: "下载" }
+  );
+}
+
+function currentServerFilter() {
+  const filter = {};
+  if (itemState.category && itemState.category !== "all") {
+    filter.category = itemState.category;
   }
+  if (itemState.statusFilter && itemState.statusFilter !== "all") {
+    filter.status_bucket = itemState.statusFilter;
+  }
+  if (itemState.query) {
+    filter.q = itemState.query;
+  }
+  return filter;
 }
 
 async function reclassifySelected() {
+  const useFilter = !selected.size && serverPaged;
   const hashes = selected.size
     ? [...selected]
-    : visibleItems().map((item) => item.hash);
-  if (!hashes.length) return;
-  if (!(await ensureWriteAuth("重新分类"))) return;
+    : useFilter
+      ? []
+      : visibleItems().map((item) => item.hash);
+  if (!useFilter && !hashes.length) return;
   const button = document.getElementById("classifyBtn");
-  setButtonBusy(button, true, "分类中");
-  try {
-    await apiClient.fetch("/api/reclassify", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hashes }),
-    });
-    addLog(`已提交 ${hashes.length} 个分类任务`, "info");
-  } catch (error) {
-    reportError(error, {
-      context: "提交重新分类失败",
-      key: "reclassify:selected",
-    });
-  } finally {
-    setButtonBusy(button, false);
-  }
+  await runWriteAction(
+    "reclassify-selected",
+    button,
+    "分类中",
+    async () => {
+      try {
+        if (useFilter) {
+          await apiClient.fetch("/api/reclassify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filter: currentServerFilter() }),
+          });
+          addLog("已提交当前筛选条件的批量重分类任务", "info");
+        } else {
+          for (const chunk of chunkArray(hashes, BATCH_SIZE)) {
+            await apiClient.fetch("/api/reclassify", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ hashes: chunk }),
+            });
+          }
+          addLog(`已提交 ${hashes.length} 个分类任务`, "info");
+        }
+      } catch (error) {
+        reportError(error, {
+          context: "提交重新分类失败",
+          key: "reclassify:selected",
+        });
+      }
+    },
+    { actionLabel: "重新分类" }
+  );
+}
+
+function activeCounts() {
+  if (serverPaged && serverCounts) return serverCounts;
+  return itemState.counts();
 }
 
 /* ---- 清空资源库：危险操作，作用域必须说清且要二次确认 ---- */
@@ -796,7 +954,7 @@ function openClearDialog() {
     ensureWriteAuth("清空资源库");
     return;
   }
-  const counts = itemState.counts();
+  const counts = activeCounts();
   const total = counts.all;
   const dialog = document.getElementById("clearDialog");
   if (!total) {
@@ -828,21 +986,30 @@ function closeClearDialog() {
 function syncClearConfirm() {
   const check = document.getElementById("clearConfirmCheck");
   const confirm = document.getElementById("clearConfirmBtn");
-  const total = itemState.counts().all;
+  const total = activeCounts().all;
   confirm.disabled = !check.checked || clearBusy;
   confirm.textContent = clearBusy ? "清空中…" : `清空全部 ${total} 条`;
 }
 async function clearAll() {
   const check = document.getElementById("clearConfirmCheck");
   if (!check.checked || clearBusy) return;
-  const total = itemState.counts().all;
+  const total = activeCounts().all;
   clearBusy = true;
   syncClearConfirm();
   const errorBox = document.getElementById("clearError");
   errorBox.hidden = true;
   try {
+    if (!(await ensureWriteAuth("清空资源库"))) {
+      errorBox.hidden = false;
+      errorBox.textContent = "这台设备当前只读：清空操作未执行。";
+      return;
+    }
     // 显式 scope=all：服务端拒绝无参 DELETE，脚本/误触不会再"碰巧清库"
     await apiClient.fetch("/api/items?scope=all", { method: "DELETE" });
+    serverTotal = 0;
+    serverCounts = null;
+    nextCursor = null;
+    cursorStack = [null];
     itemState.clear();
     renderTable();
     closeClearDialog();
@@ -956,6 +1123,8 @@ function pageCountOf(total) {
 
 function resetPage() {
   currentPage = 1;
+  cursorStack = [null];
+  nextCursor = null;
 }
 
 function renderPagination(total) {
@@ -967,10 +1136,32 @@ function renderPagination(total) {
   document.getElementById("pageInfo").textContent =
     `第 ${currentPage} / ${pages} 页 · 共 ${total} 条`;
   document.getElementById("prevPageBtn").disabled = currentPage <= 1;
-  document.getElementById("nextPageBtn").disabled = currentPage >= pages;
+  document.getElementById("nextPageBtn").disabled = serverPaged
+    ? !nextCursor
+    : currentPage >= pages;
 }
 
 function goToPage(page) {
+  if (serverPaged) {
+    if (page === currentPage) return;
+    if (page < currentPage && currentPage > 1) {
+      currentPage -= 1;
+      const prevCursor = cursorStack[currentPage - 1] ?? null;
+      loadItems({ cursor: prevCursor });
+      const shell = document.querySelector(".table-shell");
+      if (shell) shell.scrollTop = 0;
+      return;
+    }
+    if (page > currentPage && nextCursor) {
+      const targetCursor = nextCursor;
+      currentPage += 1;
+      cursorStack[currentPage - 1] = targetCursor;
+      loadItems({ cursor: targetCursor });
+      const shell = document.querySelector(".table-shell");
+      if (shell) shell.scrollTop = 0;
+    }
+    return;
+  }
   const next = Math.min(Math.max(1, page), pageCountOf(visibleItems().length));
   if (next === currentPage) return;
   currentPage = next;
@@ -979,24 +1170,134 @@ function goToPage(page) {
   if (shell) shell.scrollTop = 0;
 }
 
-function rowHtml(item) {
+function scheduleRenderTable() {
+  if (typeof requestAnimationFrame !== "function") {
+    renderTable();
+    return;
+  }
+  if (renderTableRafId !== null) return;
+  renderTableRafId = requestAnimationFrame(() => {
+    renderTableRafId = null;
+    renderTable();
+  });
+}
+
+function safeHttpUrl(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch (error) {
+    /* 非法 URL 或危险协议一律拒绝 */
+  }
+  return "";
+}
+
+function safeCategoryClass(category) {
+  const builtin = new Set([
+    "电影",
+    "电视剧",
+    "动漫",
+    "音乐",
+    "游戏",
+    "软件",
+    "综艺",
+    "纪录片",
+    "其他",
+    "pending",
+  ]);
+  const key = category || "pending";
+  return builtin.has(key) ? `cat-${key}` : "cat-custom";
+}
+
+function createRowElement(item) {
   const status = item.status || "pending";
   const statusText = statusLabel(status);
   const sentence = resultSentence(item);
   const resultTitle = `${statusText} · ${sentence}`;
   const sourceUrl = item.source_url || "";
-  const detailUrl = item.detail_url || "";
-  const detailLink = detailUrl
-    ? `<a class="detail-link" href="${esc(detailUrl)}" target="_blank" rel="noopener" title="打开磁力所在详情页">详情</a>`
-    : "";
-  return `<tr id="row-${esc(item.hash)}" class="${selected.has(item.hash) ? "selected" : ""}">
-    <td><input class="checkbox row-checkbox" type="checkbox" ${selected.has(item.hash) ? "checked" : ""} onchange="toggleRow('${esc(item.hash)}', this.checked)" aria-label="选择 ${esc(item.name)}"></td>
-    <td class="name-cell"><div class="item-name" title="${esc(item.name)}">${esc(item.name)}</div><div class="item-meta">${esc(item.hash.slice(0, 16))}…</div></td>
-    <td><span class="chip cat-${esc(item.category || "pending")}">${esc(item.category || "待分类")}</span></td>
-    <td class="size-cell">${esc(item.size || "—")}</td>
-    <td class="result-cell" title="${esc(resultTitle)}"><span class="badge badge-${statusTone(status)}">${esc(statusText)}</span><span class="result-text">${esc(sentence)}</span></td>
-    <td class="source-cell" title="${esc(sourceUrl || "来源未记录")}"><div class="source-line"><span class="tag tag-${sourceKindClass(item.source_kind)}">${esc(sourceKindLabel(item.source_kind))}</span><span class="source-url">${esc(sourceUrl ? shortUrl(sourceUrl, 30) : "")}</span>${detailLink}</div></td>
-  </tr>`;
+  const safeDetailUrl = safeHttpUrl(item.detail_url);
+  const hash = String(item.hash || "");
+  const name = String(item.name || "");
+
+  const tr = document.createElement("tr");
+  tr.id = `row-${hash}`;
+  if (selected.has(hash)) tr.classList.add("selected");
+
+  const tdCheck = document.createElement("td");
+  const cb = document.createElement("input");
+  cb.className = "checkbox row-checkbox";
+  cb.type = "checkbox";
+  cb.checked = selected.has(hash);
+  cb.dataset.rowHash = hash;
+  cb.setAttribute("aria-label", `选择 ${name}`);
+  tdCheck.appendChild(cb);
+  tr.appendChild(tdCheck);
+
+  const tdName = document.createElement("td");
+  tdName.className = "name-cell";
+  const divName = document.createElement("div");
+  divName.className = "item-name";
+  divName.title = name;
+  divName.textContent = name;
+  const divMeta = document.createElement("div");
+  divMeta.className = "item-meta";
+  divMeta.textContent = `${hash.slice(0, 16)}…`;
+  tdName.append(divName, divMeta);
+  tr.appendChild(tdName);
+
+  const tdCat = document.createElement("td");
+  const chip = document.createElement("span");
+  chip.className = `chip ${safeCategoryClass(item.category)}`;
+  chip.textContent = item.category || "待分类";
+  tdCat.appendChild(chip);
+  tr.appendChild(tdCat);
+
+  const tdSize = document.createElement("td");
+  tdSize.className = "size-cell";
+  tdSize.textContent = item.size || "—";
+  tr.appendChild(tdSize);
+
+  const tdResult = document.createElement("td");
+  tdResult.className = "result-cell";
+  tdResult.title = resultTitle;
+  const badge = document.createElement("span");
+  badge.className = `badge badge-${statusTone(status)}`;
+  badge.textContent = statusText;
+  const resultSpan = document.createElement("span");
+  resultSpan.className = "result-text";
+  resultSpan.textContent = sentence;
+  tdResult.append(badge, resultSpan);
+  tr.appendChild(tdResult);
+
+  const tdSource = document.createElement("td");
+  tdSource.className = "source-cell";
+  tdSource.title = sourceUrl || "来源未记录";
+  const sourceLine = document.createElement("div");
+  sourceLine.className = "source-line";
+  const tag = document.createElement("span");
+  tag.className = `tag tag-${sourceKindClass(item.source_kind)}`;
+  tag.textContent = sourceKindLabel(item.source_kind);
+  const srcSpan = document.createElement("span");
+  srcSpan.className = "source-url";
+  srcSpan.textContent = sourceUrl ? shortUrl(sourceUrl, 30) : "";
+  sourceLine.append(tag, srcSpan);
+  if (safeDetailUrl) {
+    const link = document.createElement("a");
+    link.className = "detail-link";
+    link.href = safeDetailUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = "打开磁力所在详情页";
+    link.textContent = "详情";
+    sourceLine.appendChild(link);
+  }
+  tdSource.appendChild(sourceLine);
+  tr.appendChild(tdSource);
+  return tr;
 }
 
 const STATUS_FILTER_LABELS = {
@@ -1012,26 +1313,37 @@ const STATUS_FILTER_LABELS = {
 
 function renderTable() {
   const rows = visibleItems();
-  const pages = pageCountOf(rows.length);
-  if (currentPage > pages) currentPage = pages;
-  const start = (currentPage - 1) * PAGE_SIZE;
-  const pageRows = rows.slice(start, start + PAGE_SIZE);
-  document.getElementById("tbody").innerHTML = pageRows.map(rowHtml).join("");
+  const effectiveTotal =
+    serverPaged && Number.isFinite(serverTotal) ? serverTotal : rows.length;
+  let pageRows = rows;
+  if (!serverPaged) {
+    const pages = pageCountOf(rows.length);
+    if (currentPage > pages) currentPage = pages;
+    const start = (currentPage - 1) * PAGE_SIZE;
+    pageRows = rows.slice(start, start + PAGE_SIZE);
+  }
+  const tbody = document.getElementById("tbody");
+  const frag = document.createDocumentFragment();
+  for (const item of pageRows) {
+    frag.appendChild(createRowElement(item));
+  }
+  tbody.replaceChildren(frag);
   const empty = document.getElementById("emptyState");
-  empty.style.display = rows.length ? "none" : "grid";
+  empty.style.display = pageRows.length ? "none" : "grid";
+  const counts = activeCounts();
   const statusNote =
     itemState.statusFilter !== "all"
       ? `「${STATUS_FILTER_LABELS[itemState.statusFilter] || itemState.statusFilter}」状态下`
       : "";
-  document.getElementById("emptyTitle").textContent = items.size
+  document.getElementById("emptyTitle").textContent = counts.all
     ? "没有匹配结果"
     : "资源库为空";
-  document.getElementById("emptyCopy").textContent = items.size
+  document.getElementById("emptyCopy").textContent = counts.all
     ? `没有${statusNote}符合条件的资源；调整搜索词、分类或状态筛选后重试。`
     : "在 Mac 上复制磁力或网址，或从左侧提交网址采集。";
   renderFilterIndicator();
-  renderPagination(rows.length);
-  updateCounts();
+  renderPagination(effectiveTotal);
+  updateCounts(pageRows);
   initIcons();
 }
 
@@ -1046,7 +1358,7 @@ function renderFilterIndicator() {
     return;
   }
   chip.hidden = false;
-  chip.textContent = `仅看：${STATUS_FILTER_LABELS[bucket] || bucket}（${itemState.counts()[bucket] || 0}）`;
+  chip.textContent = `仅看：${STATUS_FILTER_LABELS[bucket] || bucket}（${activeCounts()[bucket] || 0}）`;
   chip.title = "点这里恢复显示全部状态";
 }
 
@@ -1060,6 +1372,7 @@ function setStatusFilter(bucket) {
     );
   });
   renderTable();
+  if (serverPaged) loadItems({ cursor: null });
 }
 
 function setFilter(category) {
@@ -1071,6 +1384,40 @@ function setFilter(category) {
       tab.classList.toggle("active", tab.dataset.cat === category)
     );
   renderTable();
+  if (serverPaged) loadItems({ cursor: null });
+}
+
+async function loadCategories() {
+  try {
+    const data = await apiClient.fetch("/api/categories", {
+      reportNetworkError: false,
+    });
+    const list = Array.isArray(data && data.categories) ? data.categories : [];
+    const nav = document.getElementById("filterTabs");
+    if (!nav || !list.length) return;
+    const existing = new Set(
+      [...nav.querySelectorAll(".filter-tab[data-cat]")].map(
+        (el) => el.dataset.cat
+      )
+    );
+    const frag = document.createDocumentFragment();
+    for (const cat of list) {
+      const name = String(cat || "").trim();
+      if (!name || existing.has(name)) continue;
+      existing.add(name);
+      const btn = document.createElement("button");
+      btn.className = "filter-tab";
+      if (itemState.category === name) btn.classList.add("active");
+      btn.dataset.cat = name;
+      btn.dataset.action = "cat-filter";
+      btn.type = "button";
+      btn.textContent = name;
+      frag.appendChild(btn);
+    }
+    if (frag.childNodes.length > 0) nav.appendChild(frag);
+  } catch {
+    /* 动态分类拉取失败时保留内置 10 项，不影响主流程 */
+  }
 }
 
 function toggleRow(hash, checked) {
@@ -1093,9 +1440,8 @@ function selectNone() {
   renderTable();
 }
 
-function updateCounts() {
-  const counts = itemState.counts();
-  const values = [...items.values()];
+function updateCounts(precomputedRows = null) {
+  const counts = activeCounts();
   const setText = (id, value) => {
     const node = document.getElementById(id);
     if (node) node.textContent = String(value);
@@ -1106,15 +1452,19 @@ function updateCounts() {
   setText("successCount", counts.done);
   setText("errorCount", counts.failed);
   setText("selCount", selected.size);
-  document.getElementById("dlBtn").disabled = selected.size === 0;
+  const readonly = authMode() === "readonly";
+  document.getElementById("dlBtn").disabled =
+    readonly ||
+    selected.size === 0 ||
+    writeActionsInFlight.has("download-selected");
   const clearButton = document.getElementById("clearBtn");
   if (clearButton) {
     clearButton.title = counts.all
       ? `清空资源库（${counts.all} 条，需要二次确认）`
       : "资源库已经是空的";
   }
-  // 状态筛选后该状态的条数可能变化：让卡片上的数字始终是"全库"口径
-  const visible = visibleItems();
+  // 复用 renderTable() 已过滤排序的结果，避免重复过滤与排序
+  const visible = precomputedRows || visibleItems();
   const selectedVisible = visible.filter((item) =>
     selected.has(item.hash)
   ).length;
@@ -1122,8 +1472,8 @@ function updateCounts() {
   header.checked = visible.length > 0 && selectedVisible === visible.length;
   header.indeterminate =
     selectedVisible > 0 && selectedVisible < visible.length;
-  document.getElementById("workspaceSubtitle").textContent = values.length
-    ? `${values.length} 个资源 · ${selected.size} 个已选${
+  document.getElementById("workspaceSubtitle").textContent = counts.all
+    ? `${counts.all} 个资源 · ${selected.size} 个已选${
         itemState.statusFilter === "all"
           ? ""
           : ` · 仅看${STATUS_FILTER_LABELS[itemState.statusFilter] || itemState.statusFilter}`
@@ -1191,18 +1541,32 @@ function formatDuration(ms) {
 }
 
 const LOG_DEDUPE_WINDOW_MS = 8000;
+const LOG_DEDUPE_MAX_ENTRIES = 500;
 const logDedupe = new Map();
 
+function pruneLogDedupe(now) {
+  for (const [k, ts] of logDedupe) {
+    if (now - ts >= LOG_DEDUPE_WINDOW_MS) logDedupe.delete(k);
+  }
+  while (logDedupe.size > LOG_DEDUPE_MAX_ENTRIES) {
+    const oldest = logDedupe.keys().next().value;
+    if (oldest === undefined) break;
+    logDedupe.delete(oldest);
+  }
+}
+
 function addLog(message, type = "") {
+  const level = type === "warning" ? "warn" : type;
   const now = Date.now();
   const dedupeKey =
-    type === "warning" &&
+    level === "warn" &&
     message.startsWith("下载中心状态异常，请在下载中心中检查该任务")
       ? "qbit-transient-retry"
-      : `${type}:${message}`;
+      : `${level}:${message}`;
   const previous = logDedupe.get(dedupeKey) || 0;
   if (now - previous < LOG_DEDUPE_WINDOW_MS) return;
   logDedupe.set(dedupeKey, now);
+  if (logDedupe.size > 200) pruneLogDedupe(now);
   const box = document.getElementById("logBox");
   const line = document.createElement("div");
   line.className = "log-line";
@@ -1212,7 +1576,7 @@ function addLog(message, type = "") {
     hour12: false,
   });
   const text = document.createElement("span");
-  text.className = `log-msg ${type}`;
+  text.className = `log-msg ${level}`;
   text.textContent = message;
   line.append(time, text);
   box.appendChild(line);
@@ -1234,20 +1598,43 @@ function logDownloadState(item, msg) {
   else if (msg.status === "success") addLog(`下载完成 · ${name}`, "found");
   else if (msg.status === "error")
     if (msg.error_msg) addLog(`下载失败 · ${name} · ${msg.error_msg}`, "error");
-    else
-      addLog(`下载中心状态异常，请在下载中心中检查该任务 · ${name}`, "warning");
+    else addLog(`下载中心状态异常，请在下载中心中检查该任务 · ${name}`, "warn");
 }
 
 function setButtonBusy(button, busy, label = "") {
-  if (!button.dataset.label)
-    button.dataset.label = button.querySelector("span")?.textContent || "";
-  button.disabled = busy;
-  button.classList.toggle("loading", busy);
-  const icon = button.querySelector("svg");
-  if (icon && busy) icon.setAttribute("data-lucide", "loader-circle");
-  const span = button.querySelector("span");
-  if (span) span.textContent = busy ? label : button.dataset.label;
-  if (!busy) initIcons();
+  if (!button) return;
+  const span = button.querySelector ? button.querySelector("span") : null;
+  if (!button.dataset.label) {
+    button.dataset.label = span ? span.textContent : button.textContent || "";
+  }
+  button.disabled = Boolean(busy);
+  button.dataset.busy = busy ? "true" : "false";
+  button.setAttribute("aria-busy", busy ? "true" : "false");
+  button.classList.toggle("loading", Boolean(busy));
+  const icon = button.querySelector
+    ? button.querySelector("i[data-lucide], .icon-glyph, svg")
+    : null;
+  if (icon && icon.dataset) {
+    if (busy) {
+      if (!button.dataset.origIcon && icon.dataset.lucide) {
+        button.dataset.origIcon = icon.dataset.lucide;
+      }
+      icon.dataset.lucide = "loader-circle";
+      icon.textContent = ICON_SYMBOLS["loader-circle"];
+    } else if (button.dataset.origIcon) {
+      icon.dataset.lucide = button.dataset.origIcon;
+      icon.textContent = ICON_SYMBOLS[button.dataset.origIcon] || "•";
+    }
+  }
+  if (span) {
+    span.textContent = busy
+      ? label || button.dataset.label
+      : button.dataset.label;
+  } else {
+    button.textContent = busy
+      ? label || button.dataset.label
+      : button.dataset.label;
+  }
 }
 
 function setCrawling(active) {
@@ -1256,7 +1643,19 @@ function setCrawling(active) {
 }
 
 function setProgress(percent) {
+  if (progressResetTimer !== null) {
+    clearTimeout(progressResetTimer);
+    progressResetTimer = null;
+  }
   document.getElementById("progressBar").style.width = `${percent}%`;
+}
+
+function scheduleProgressReset(delayMs = 900) {
+  if (progressResetTimer !== null) clearTimeout(progressResetTimer);
+  progressResetTimer = setTimeout(() => {
+    progressResetTimer = null;
+    document.getElementById("progressBar").style.width = "0%";
+  }, delayMs);
 }
 
 /* 采集（页面 /api/crawl 与 Mac 上报）只发 job_updated，不发 crawl_done；
@@ -1282,7 +1681,7 @@ function syncCrawlProgress() {
     return;
   }
   setProgress(100);
-  setTimeout(() => setProgress(0), 900);
+  scheduleProgressReset(900);
 }
 
 /* 首屏/轮询状态。三件事必须分清，不许互相冒充：
@@ -1494,20 +1893,50 @@ function jobNote(job) {
   return Number(job.duplicates || 0) ? `${job.duplicates} 条库里已有` : "";
 }
 
-function jobRowHtml(job) {
+function createJobRowElement(job) {
   const status = job.status || "queued";
   const note = jobNote(job);
-  const retry = canRetryJob(job)
-    ? `<button class="button tiny" type="button" onclick="retryJob('${esc(job.job_id)}')">重试</button>`
-    : "";
-  return `<div class="job-row" data-status="${esc(status)}">
-    <span class="job-url" title="${esc(jobUrl(job))}">${esc(shortUrl(jobUrl(job), 36))}</span>
-    <span class="badge badge-${jobTone(status)}">${esc(jobLabel(status))}</span>
-    <span class="job-counts">入库 ${esc(job.added || 0)} · 找到 ${esc(job.found || 0)} · 重复 ${esc(job.duplicates || 0)}</span>
-    <span class="job-time">${esc(formatDuration(job.elapsed_ms))}</span>
-    <span class="job-note" title="${esc(note)}">${esc(note)}</span>
-    <span class="job-action">${retry}</span>
-  </div>`;
+  const url = jobUrl(job);
+
+  const row = document.createElement("div");
+  row.className = "job-row";
+  row.dataset.status = status;
+
+  const urlSpan = document.createElement("span");
+  urlSpan.className = "job-url";
+  urlSpan.title = url;
+  urlSpan.textContent = shortUrl(url, 36);
+
+  const badge = document.createElement("span");
+  badge.className = `badge badge-${jobTone(status)}`;
+  badge.textContent = jobLabel(status);
+
+  const counts = document.createElement("span");
+  counts.className = "job-counts";
+  counts.textContent = `入库 ${job.added || 0} · 找到 ${job.found || 0} · 重复 ${job.duplicates || 0}`;
+
+  const timeSpan = document.createElement("span");
+  timeSpan.className = "job-time";
+  timeSpan.textContent = formatDuration(job.elapsed_ms);
+
+  const noteSpan = document.createElement("span");
+  noteSpan.className = "job-note";
+  noteSpan.title = note;
+  noteSpan.textContent = note;
+
+  const actionSpan = document.createElement("span");
+  actionSpan.className = "job-action";
+  if (canRetryJob(job)) {
+    const btn = document.createElement("button");
+    btn.className = "button tiny";
+    btn.type = "button";
+    btn.dataset.retryJob = String(job.job_id || "");
+    btn.textContent = "重试";
+    actionSpan.appendChild(btn);
+  }
+
+  row.append(urlSpan, badge, counts, timeSpan, noteSpan, actionSpan);
+  return row;
 }
 
 function renderJobs() {
@@ -1521,42 +1950,58 @@ function renderJobs() {
       ? `${active} 个进行中`
       : "最近任务都结束了"
     : "还没有抓取任务";
-  document.getElementById("jobsBody").innerHTML = jobs.length
-    ? jobs.map(jobRowHtml).join("")
-    : `<div class="jobs-empty">还没有抓取任务</div>`;
+  const jobsBody = document.getElementById("jobsBody");
+  if (!jobs.length) {
+    const empty = document.createElement("div");
+    empty.className = "jobs-empty";
+    empty.textContent = "还没有抓取任务";
+    jobsBody.replaceChildren(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const job of jobs) {
+    frag.appendChild(createJobRowElement(job));
+  }
+  jobsBody.replaceChildren(frag);
 }
 
-const retryingJobs = new Set();
-
-async function retryJob(jobId) {
-  if (!jobId || retryingJobs.has(jobId)) return;
-  retryingJobs.add(jobId);
-  try {
-    const data = await apiClient.fetch(
-      `/api/v1/jobs/${encodeURIComponent(jobId)}/retry`,
-      { method: "POST" }
-    );
-    if (data && data.ok === false) {
-      const reason = data.reason || "未知原因";
-      reportError(
-        {
-          message: `重试未被接受：${reason}`,
-          hint: "任务可能已经结束或在排队；刷新任务列表确认后再说。",
-          code: "job_retry_rejected",
-        },
-        { context: "重新排队失败", key: `job:retry:${jobId}` }
-      );
-      return;
-    }
-    const job = ingest.jobs.get(jobId) || {};
-    addLog(`任务已重新排队 · ${shortUrl(job.url)}`, "info");
-    toast("任务已重新排队", "success", { key: `job:retried:${jobId}` });
-    checkStatus();
-  } catch (error) {
-    reportError(error, { context: "重新排队失败", key: `job:retry:${jobId}` });
-  } finally {
-    retryingJobs.delete(jobId);
-  }
+async function retryJob(jobId, button = null) {
+  if (!jobId) return;
+  await runWriteAction(
+    `retry:${jobId}`,
+    button,
+    "重试中",
+    async () => {
+      try {
+        const data = await apiClient.fetch(
+          `/api/v1/jobs/${encodeURIComponent(jobId)}/retry`,
+          { method: "POST" }
+        );
+        if (data && data.ok === false) {
+          const reason = data.reason || "未知原因";
+          reportError(
+            {
+              message: `重试未被接受：${reason}`,
+              hint: "任务可能已经结束或在排队；刷新任务列表确认后再说。",
+              code: "job_retry_rejected",
+            },
+            { context: "重新排队失败", key: `job:retry:${jobId}` }
+          );
+          return;
+        }
+        const job = ingest.jobs.get(jobId) || {};
+        addLog(`任务已重新排队 · ${shortUrl(job.url)}`, "info");
+        toast("任务已重新排队", "success", { key: `job:retried:${jobId}` });
+        checkStatus();
+      } catch (error) {
+        reportError(error, {
+          context: "重新排队失败",
+          key: `job:retry:${jobId}`,
+        });
+      }
+    },
+    { actionLabel: "重试任务" }
+  );
 }
 
 function retryLatestJob() {
@@ -1600,15 +2045,33 @@ function ingestKindLabel(kind) {
   return kind === "magnet" ? "磁力" : kind === "url" ? "网址" : "上报";
 }
 
-function macEventHtml(event) {
+function createMacEventElement(event) {
   const meta = ingestStatusMeta(event.status);
   const reason = event.reason || event.device || "";
-  return `<div class="mac-event">
-    <span class="mac-kind">${esc(ingestKindLabel(event.kind))}</span>
-    <span class="badge badge-${meta.tone}">${esc(meta.label)}</span>
-    <span class="mac-reason" title="${esc(reason)}">${esc(reason)}</span>
-    <span class="mac-time" title="${esc(formatClock(event.created_at))}">${esc(formatRelative(event.created_at) || "刚刚")}</span>
-  </div>`;
+
+  const row = document.createElement("div");
+  row.className = "mac-event";
+
+  const kind = document.createElement("span");
+  kind.className = "mac-kind";
+  kind.textContent = ingestKindLabel(event.kind);
+
+  const badge = document.createElement("span");
+  badge.className = `badge badge-${meta.tone}`;
+  badge.textContent = meta.label;
+
+  const reasonSpan = document.createElement("span");
+  reasonSpan.className = "mac-reason";
+  reasonSpan.title = reason;
+  reasonSpan.textContent = reason;
+
+  const timeSpan = document.createElement("span");
+  timeSpan.className = "mac-time";
+  timeSpan.title = formatClock(event.created_at);
+  timeSpan.textContent = formatRelative(event.created_at) || "刚刚";
+
+  row.append(kind, badge, reasonSpan, timeSpan);
+  return row;
 }
 
 function renderMacStatus() {
@@ -1637,9 +2100,19 @@ function renderMacStatus() {
     sub.textContent = statusSnapshotOk ? "还没有收到上报" : "等待上报";
   }
   const events = ingest.events.slice(0, 5);
-  document.getElementById("macEvents").innerHTML = events.length
-    ? events.map(macEventHtml).join("")
-    : `<div class="mac-empty">还没有收到上报。在 Mac 上复制磁力或网址即可。</div>`;
+  const macEventsEl = document.getElementById("macEvents");
+  if (!events.length) {
+    const empty = document.createElement("div");
+    empty.className = "mac-empty";
+    empty.textContent = "还没有收到上报。在 Mac 上复制磁力或网址即可。";
+    macEventsEl.replaceChildren(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const ev of events) {
+    frag.appendChild(createMacEventElement(ev));
+  }
+  macEventsEl.replaceChildren(frag);
 }
 
 function toggleMacPanel() {
@@ -1670,10 +2143,11 @@ function applyJobUpdate(job) {
   if (isNew) fieldPulse(0.5);
   renderJobs();
   renderBatchBar();
-  if (job.status === "done" || job.status === "failed") {
+  const isTerminalError = job.status === "error" || job.status === "failed";
+  if (job.status === "done" || isTerminalError) {
     addLog(
       `${jobLabel(job.status)} · ${job.summary || shortUrl(job.url)}`,
-      job.status === "failed" ? "error" : "found"
+      isTerminalError ? "error" : "found"
     );
     // 抓取结束意味着可能有新条目入库，刷新一次列表（按 newest 排序）
     scheduleItemsRefresh(400);
@@ -1767,49 +2241,61 @@ function applyStatusSnapshot(data) {
   syncCrawlProgress();
 }
 
-/* ---- 资源列表刷新（order=newest） ---- */
-function scheduleItemsRefresh(delay = 600) {
+/* ---- 资源列表刷新（order=newest + 服务端 Keyset 游标分页） ---- */
+function scheduleItemsRefresh(delay = 300) {
   clearTimeout(itemsRefreshTimer);
   itemsRefreshTimer = setTimeout(() => {
     loadItems();
   }, delay);
 }
 
-async function loadItems() {
+async function loadItems({ cursor = undefined } = {}) {
   const seq = ++itemsRequestSeq;
-  const startedAt = Date.now();
+  const activeCursor =
+    cursor !== undefined ? cursor : (cursorStack[currentPage - 1] ?? null);
+  const params = new URLSearchParams({
+    order: "newest",
+    limit: String(PAGE_SIZE),
+  });
+  if (itemState.category && itemState.category !== "all") {
+    params.set("category", itemState.category);
+  }
+  if (itemState.statusFilter && itemState.statusFilter !== "all") {
+    params.set("status_bucket", itemState.statusFilter);
+  }
+  if (itemState.query) {
+    params.set("q", itemState.query);
+  }
+  if (activeCursor) {
+    params.set("cursor", activeCursor);
+  }
   try {
-    // order=newest：新入库的条目排在最前，Mac 复制后立刻能在表头看到
-    const data = await apiClient.fetch("/api/items?order=newest&limit=500");
+    const data = await apiClient.fetch(`/api/items?${params.toString()}`, {
+      reportNetworkError: false,
+    });
     if (seq !== itemsRequestSeq) return; // 并发刷新：只认最后一次
-    const list = Array.isArray(data.items) ? data.items.slice() : null;
+    const list = Array.isArray(data.items) ? data.items : null;
     if (!list) return;
     const total = Number.isFinite(Number(data.total))
       ? Number(data.total)
       : list.length;
-    let offset = list.length;
-    // 分页补齐：筛选与计数要按全库算，不能只看前 500 条（上限 2000 防失控）
-    while (offset < total && offset < 2000) {
-      const page = await apiClient.fetch(
-        `/api/items?order=newest&limit=500&offset=${offset}`
-      );
-      if (seq !== itemsRequestSeq) return;
-      const pageItems = Array.isArray(page.items) ? page.items : [];
-      if (!pageItems.length) break;
-      list.push(...pageItems);
-      offset += pageItems.length;
-    }
-    if (seq !== itemsRequestSeq) return;
-    if (list.length >= total) {
-      // 全量快照：服务端已删除的条目必须消失；请求期间收到的新事件不被覆盖
-      itemState.reconcile(list, { since: startedAt });
-    } else {
-      itemState.upsertMany(list);
-    }
+    nextCursor = typeof data.next_cursor === "string" ? data.next_cursor : null;
+    serverTotal = total;
+    serverCounts =
+      data.counts && typeof data.counts === "object" ? data.counts : null;
+    serverPaged = Boolean(nextCursor) || total > list.length || currentPage > 1;
+    // 服务端返回当前页视图，保留用户跨页选区
+    itemState.setPage(list);
     renderTable();
   } catch (error) {
     if (seq !== itemsRequestSeq) return;
     if (error && error.status === 401) return; // 鉴权问题统一由 handleAuthFailure 说明
+    if (error && error.status === 422 && activeCursor) {
+      // 游标失效时自动回退第 1 页重拉
+      resetPage();
+      loadItems({ cursor: null });
+      return;
+    }
     addLog(
       `资源库刷新失败：${error.message}${error.hint ? `（${error.hint}）` : ""}`,
       "error"
@@ -1984,6 +2470,32 @@ function canWriteNow() {
   return mode === "trusted" || mode === "unknown";
 }
 
+function applyAuthControls() {
+  const readonly = authMode() === "readonly";
+  const readonlyTitle = readonly ? "这台设备当前只读：NAS 要求 API Key" : "";
+  const writeButtons = [
+    ["saveConfigBtn", "save-config"],
+    ["crawlBtn", "start-crawl"],
+    ["torrentBtn", "import-torrent"],
+    ["classifyBtn", "reclassify-selected"],
+    ["clearBtn", "clear-all"],
+  ];
+  for (const [id, key] of writeButtons) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.disabled = readonly || writeActionsInFlight.has(key);
+    if (readonlyTitle) btn.title = readonlyTitle;
+  }
+  const dlBtn = document.getElementById("dlBtn");
+  if (dlBtn) {
+    dlBtn.disabled =
+      readonly ||
+      selected.size === 0 ||
+      writeActionsInFlight.has("download-selected");
+  }
+  if (trackerController) trackerController.syncControls();
+}
+
 function renderAuthState() {
   const state = document.getElementById("authState");
   const hint = document.getElementById("authHint");
@@ -1997,13 +2509,7 @@ function renderAuthState() {
     hint.hidden = !copy.hint;
   }
   document.body.dataset.authMode = mode;
-  // 只读时把唯一常驻的写按钮禁掉；其余写操作在点击时由 ensureWriteAuth 说人话。
-  const save = document.getElementById("saveConfigBtn");
-  if (save) {
-    save.disabled = mode === "readonly";
-    save.title =
-      mode === "readonly" ? "这台设备当前只读：NAS 要求 API Key" : "";
-  }
+  applyAuthControls();
 }
 
 function setRealtimeReadOnly() {
@@ -2024,15 +2530,15 @@ function syncRealtimeChannel() {
     mode === "trusted" || mode === "unknown" || mode === "checking";
   if (allowed) {
     if (!ws) {
-      wsReconnectAttempt = 0;
       connectWS();
     }
     return;
   }
-  clearTimeout(reconnectTimer);
+  teardownWsTimers();
   if (ws) {
     const old = ws;
     ws = null;
+    wsAuthed = false;
     try {
       old.close(4001, "readonly");
     } catch (error) {
@@ -2129,6 +2635,12 @@ document.getElementById("searchInput").addEventListener("input", (event) => {
   itemState.setQuery(event.target.value);
   resetPage();
   renderTable();
+  if (serverPaged) {
+    clearTimeout(searchFetchTimer);
+    searchFetchTimer = setTimeout(() => {
+      loadItems({ cursor: null });
+    }, 200);
+  }
 });
 document.addEventListener("keydown", (event) => {
   if (
@@ -2143,14 +2655,135 @@ document.addEventListener("keydown", (event) => {
     closeMacPanel();
   }
 });
-// 点空白处收起 Mac 上报浮层
+// 统一事件委托：消灭全部 HTML 内联 onclick/onchange/onkeydown，支撑严格 CSP script-src 'self'
 document.addEventListener("click", (event) => {
   if (!event.target.closest || !event.target.closest(".mac-status"))
     closeMacPanel();
+
+  const retryBtn =
+    event.target.closest && event.target.closest("[data-retry-job]");
+  if (retryBtn) {
+    retryJob(retryBtn.dataset.retryJob, retryBtn);
+    return;
+  }
+
+  const actionEl =
+    event.target.closest && event.target.closest("[data-action]");
+  if (!actionEl) return;
+  switch (actionEl.dataset.action) {
+    case "toggle-mac-panel":
+      toggleMacPanel();
+      break;
+    case "start-crawl":
+      startCrawl();
+      break;
+    case "import-torrent":
+      importTorrent();
+      break;
+    case "status-filter":
+      setStatusFilter(actionEl.dataset.status || "all");
+      break;
+    case "clear-log":
+      clearLog();
+      break;
+    case "select-all-visible":
+      selectAllVisible();
+      break;
+    case "select-none":
+      selectNone();
+      break;
+    case "reclassify-selected":
+      reclassifySelected();
+      break;
+    case "download-selected":
+      downloadSelected();
+      break;
+    case "open-clear-dialog":
+      openClearDialog();
+      break;
+    case "cat-filter":
+      setFilter(actionEl.dataset.cat || "all");
+      break;
+    case "retry-latest-job":
+      retryLatestJob();
+      break;
+    case "open-jobs-panel":
+      openJobsPanel();
+      break;
+    case "dismiss-batch":
+      dismissBatch();
+      break;
+    case "toggle-jobs-panel":
+      toggleJobsPanel();
+      break;
+    case "prev-page":
+      goToPage(currentPage - 1);
+      break;
+    case "next-page":
+      goToPage(currentPage + 1);
+      break;
+    case "save-config":
+      saveConfig();
+      break;
+    case "load-tracker-settings":
+      loadTrackerSettings();
+      break;
+    case "refresh-trackers":
+      refreshTrackers();
+      break;
+    case "mobile-view":
+      setMobileView(actionEl.dataset.view || "library");
+      break;
+    case "close-clear-dialog":
+      closeClearDialog();
+      break;
+    case "clear-all":
+      clearAll();
+      break;
+    default:
+      break;
+  }
 });
-// 切回标签页时对账一次：后台标签的轮询可能被浏览器节流
+
+document.addEventListener("change", (event) => {
+  const target = event.target;
+  if (!target || !target.dataset) return;
+  if (target.dataset.rowHash !== undefined) {
+    toggleRow(target.dataset.rowHash, Boolean(target.checked));
+    return;
+  }
+  switch (target.dataset.change) {
+    case "toggle-visible":
+      toggleVisible(Boolean(target.checked));
+      break;
+    case "save-tracker-settings":
+      saveTrackerSettings();
+      break;
+    case "sync-clear-confirm":
+      syncClearConfirm();
+      break;
+    default:
+      break;
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  const chip =
+    event.target &&
+    event.target.closest &&
+    event.target.closest("#statusFilterChip");
+  if (chip && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    setStatusFilter("all");
+  }
+});
+// 切回标签页时恢复磁场动画并对账一次；切到后台时暂停 Canvas 省电（P2-11）
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) return;
+  if (document.hidden) {
+    stopFieldAnimation();
+    return;
+  }
+  if (!fieldReducedMotion) startFieldAnimation();
   checkStatus({ force: true });
   loadItems();
 });
@@ -2166,6 +2799,7 @@ document.addEventListener("visibilitychange", () => {
   // 连实时通道。只读设备不发起注定 4401 的握手，也不把只读画成故障。
   await loadAuthState();
   loadConfig();
+  loadCategories();
   checkStatus();
   loadItems();
 })();

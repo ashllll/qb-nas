@@ -3,7 +3,7 @@
 
 测量 Magnet Harvester 爬虫同步解析路径在事件循环内的耗时：
 1. extract_from_text — 多正则全扫 + Base64 解码（magnet_parser.py）
-2. HTML 链接提取近似 — 模拟 scrapling_spider.py 的 css 选择器开销
+2. HTML 链接提取近似 — 模拟 site_walker.py 的选择器开销
 
 用法:
     .venv/bin/python scripts/bench_crawl_parse.py
@@ -11,7 +11,7 @@
 输出: 0.5/1/5MB HTML 三种规模的解析耗时（ms）。
 
 阈值: 若 5MB 规模单次解析 > 100ms，应评估将解析移入 asyncio.to_thread
-（见 doc/specs/2026-08-05-fakeip-bench-hardening.md 决策 4）。
+（见 docs/specs/2026-08-05-fakeip-bench-hardening.md 决策 4）。
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from magnet_harvester.magnet_parser import extract_from_text
 
 _MAGNET = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
 
-# 近似 scrapling_spider.py:149 的 css 选择器开销：对全部 <a href> 提取
+# 近似 site_walker.py 的 <a href> 提取开销
 _LINK_RE = re.compile(rb'<a[^>]*href="([^"]*)"')
 
 

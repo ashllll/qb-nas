@@ -19,6 +19,7 @@ from magnet_harvester.transitions import (
 from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.store import ItemStore
 from magnet_harvester.utils.infohash import normalize_infohash
+from magnet_harvester.utils.url_validator import sanitize_detail_url
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 
 log = logging.getLogger(__name__)
@@ -123,16 +124,19 @@ class HarvestPipeline:
             log.warning("infohash 无法归一，按原值入库: %s", fallback[:64])
             normalized = fallback
         page_url = str(raw.get("source_url") or "").strip()
-        detail_url = str(raw.get("detail_url") or "").strip()
-        if not detail_url and page_url and page_url != root_url:
-            detail_url = page_url
+        raw_detail_url = str(raw.get("detail_url") or "").strip()
+        if not raw_detail_url and page_url and page_url != root_url:
+            raw_detail_url = page_url
+        detail_url = sanitize_detail_url(raw_detail_url)
+        if raw_detail_url and detail_url is None:
+            log.warning("拦截不安全或无效的 detail_url: %s", raw_detail_url[:120])
         return MagnetItem(
             hash=normalized,
             name=str(raw.get("name") or f"Unknown_{normalized[:8]}"),
             magnet=str(raw.get("magnet") or f"magnet:?xt=urn:btih:{normalized}"),
             size=raw.get("size"),
             source_url=root_url,
-            detail_url=detail_url or None,
+            detail_url=detail_url,
             batch_id=raw.get("batch_id"),
             source_kind=str(raw.get("source_kind") or "crawl"),
         )
@@ -298,15 +302,29 @@ class HarvestPipeline:
 
         try:
             await self._classifier.classify_stream_batch(classify_input, on_result=on_result)
-        except Exception as exc:
-            log.exception("classify_stream_batch 失败, 取消 %d 个 spawned task", len(result_events))
+        except (Exception, asyncio.CancelledError) as exc:
+            is_cancel = isinstance(exc, asyncio.CancelledError)
+            if is_cancel:
+                log.warning(
+                    "classify_stream_batch 被取消, 取消 %d 个 spawned task 并安全回滚",
+                    len(result_events),
+                )
+            else:
+                log.exception(
+                    "classify_stream_batch 失败, 取消 %d 个 spawned task", len(result_events)
+                )
             for t in result_events.values():
                 if not t.done():
                     t.cancel()
-            # 等待已取消的 task 完成, 避免资源泄漏
             if result_events:
-                await asyncio.gather(*result_events.values(), return_exceptions=True)
-            await self._rollback_unclassified(items, result_events, str(exc))
+                await asyncio.shield(
+                    asyncio.gather(*result_events.values(), return_exceptions=True)
+                )
+            await asyncio.shield(
+                self._rollback_unclassified(
+                    items, result_events, "分类任务被取消" if is_cancel else str(exc)
+                )
+            )
             raise
         if result_events:
             results = await asyncio.gather(*result_events.values(), return_exceptions=True)
@@ -388,30 +406,37 @@ class HarvestPipeline:
         self._submitting_hashes.add(hash_key)
         try:
             async with semaphore:
-                try:
-                    if not await self._classification.started(hash_key):
+                latest = await self._store.get(hash_key) or item
+                if latest.category_locked and latest.category:
+                    # 尊重用户手动分类：跳过提交前自动重分类，避免抹除手动设置与路径。
+                    classified = latest
+                else:
+                    try:
+                        if not await self._classification.started(hash_key):
+                            return
+                        result: dict | None = None
+
+                        def on_result(index: int, value: dict) -> None:
+                            nonlocal result
+                            if index == 0 and result is None:
+                                result = value
+
+                        await self._classifier.classify_stream_batch(
+                            [{"index": 0, "name": latest.name}], on_result=on_result
+                        )
+                        category = result.get("category") if result is not None else None
+                        if not isinstance(category, str) or not category.strip():
+                            raise ValueError("提交前分类结果缺少 category")
+                        classified = await self._classification.classified(hash_key, result)
+                        if classified is None:
+                            raise ValueError("提交前分类结果未能保存")
+                    except (Exception, asyncio.CancelledError) as exc:
+                        await asyncio.shield(
+                            self._classification.failed(hash_key, f"提交前分类失败：{exc}")
+                        )
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
                         return
-                    result: dict | None = None
-
-                    def on_result(index: int, value: dict) -> None:
-                        nonlocal result
-                        if index == 0 and result is None:
-                            result = value
-
-                    await self._classifier.classify_stream_batch(
-                        [{"index": 0, "name": item.name}], on_result=on_result
-                    )
-                    category = result.get("category") if result is not None else None
-                    if not isinstance(category, str) or not category.strip():
-                        raise ValueError("提交前分类结果缺少 category")
-                    classified = await self._classification.classified(hash_key, result)
-                    if classified is None:
-                        raise ValueError("提交前分类结果未能保存")
-                except (Exception, asyncio.CancelledError) as exc:
-                    await self._classification.failed(hash_key, f"提交前分类失败：{exc}")
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
-                    return
 
                 try:
                     if not await self._downloads.submitting(hash_key):
@@ -428,10 +453,12 @@ class HarvestPipeline:
                             expected_statuses={TaskStatus.adding},
                         )
                 except (Exception, asyncio.CancelledError) as exc:
-                    await self._downloads.failed(
-                        hash_key,
-                        str(exc) or "下载被取消",
-                        expected_statuses={TaskStatus.adding},
+                    await asyncio.shield(
+                        self._downloads.failed(
+                            hash_key,
+                            str(exc) or "下载被取消",
+                            expected_statuses={TaskStatus.adding},
+                        )
                     )
                     if isinstance(exc, asyncio.CancelledError):
                         raise

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local mirror of .github/workflows/gates.yml; run before commit or push.
+# Local mirror of .github/workflows/gates.yml; cross-platform (Linux / macOS / Windows Git Bash).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,10 +21,36 @@ case "${1:-}" in
     ;;
 esac
 
-RUFF=.venv/bin/ruff
-[[ -x "$RUFF" ]] || RUFF=ruff
-PYTHON=.venv/bin/python
-[[ -x "$PYTHON" ]] || PYTHON=python
+# 跨平台定位虚拟环境 Python 与 Ruff（兼容 POSIX .venv/bin 与 Windows .venv/Scripts）
+if [[ -x ".venv/bin/python" ]]; then
+  PYTHON=".venv/bin/python"
+elif [[ -x ".venv/Scripts/python.exe" ]]; then
+  PYTHON=".venv/Scripts/python.exe"
+elif command -v uv >/dev/null 2>&1; then
+  PYTHON=""
+else
+  PYTHON="python"
+fi
+
+run_py() {
+  if [[ -n "$PYTHON" ]]; then
+    "$PYTHON" "$@"
+  else
+    uv run --locked python "$@"
+  fi
+}
+
+run_ruff() {
+  if [[ -x ".venv/bin/ruff" ]]; then
+    .venv/bin/ruff "$@"
+  elif [[ -x ".venv/Scripts/ruff.exe" ]]; then
+    .venv/Scripts/ruff.exe "$@"
+  elif [[ -n "$PYTHON" ]]; then
+    "$PYTHON" -m ruff "$@"
+  else
+    uv run --locked ruff "$@"
+  fi
+}
 
 step() { printf '\n==> %s\n' "$1"; }
 
@@ -45,18 +71,18 @@ if [[ "$MODE" == staged ]]; then
   fi
 fi
 
-PY_VERSION="$("$PYTHON" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+PY_VERSION="$(run_py -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
 if [[ "$PY_VERSION" != "3.11" ]]; then
   printf '检测到 Python %s，项目按 3.11 验证（.python-version）。\n' "${PY_VERSION:-unknown}" >&2
-  printf '重建：uv sync --extra dev --locked；或 python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/pip install ruff pytest pytest-asyncio pytest-cov\n' >&2
+  printf '重建：uv sync --python 3.11 --extra dev --extra browser --locked\n' >&2
   exit 1
 fi
 
 step "ruff check"
-"$RUFF" check "${TARGETS[@]}"
+run_ruff check "${TARGETS[@]}"
 
 step "ruff format --check"
-"$RUFF" format --check "${TARGETS[@]}"
+run_ruff format --check "${TARGETS[@]}"
 
 if [[ "$MODE" != full ]]; then
   printf '\n%s gate passed\n' "$MODE"
@@ -71,6 +97,6 @@ else
 fi
 
 step "pytest (coverage)"
-"$PYTHON" -m pytest tests -q --cov --cov-report=term-missing
+run_py -m pytest tests -q --cov --cov-report=term-missing
 
 printf '\nfull gate passed\n'

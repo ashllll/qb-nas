@@ -6,6 +6,7 @@ can be overridden in tests or extended without touching the full wiring.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass
 from functools import partial
@@ -16,7 +17,7 @@ from magnet_harvester.services.trackers import TrackerService
 from magnet_harvester.api.websocket import WSBroadcaster
 from magnet_harvester.bus import MessageBus
 from magnet_harvester.classifier import LocalClassifier
-from magnet_harvester.config import settings
+from magnet_harvester.config import read_secret, settings
 from magnet_harvester.context.app_context import (
     AppContext,
     AppServices,
@@ -25,7 +26,9 @@ from magnet_harvester.context.app_context import (
     RuntimeState,
 )
 from magnet_harvester.crawler import MagnetCrawler
+from magnet_harvester.db import SQLiteDatabase
 from magnet_harvester.errors import ErrorHandler
+from magnet_harvester.services.probe import CachedProbe
 from magnet_harvester.transitions import (
     ClassificationTransitions,
     DiscoveryTransitions,
@@ -53,6 +56,13 @@ class AppRuntime:
     sync_loop: QBitSyncLoop
 
     async def start(self):
+        eh = self.ctx.runtime.error_handler
+        if isinstance(eh, logging.Handler):
+            pkg_logger = logging.getLogger("magnet_harvester")
+            if eh not in pkg_logger.handlers:
+                pkg_logger.addHandler(eh)
+        if self.ctx.runtime.db is not None:
+            await self.ctx.runtime.db.ensure_initialized()
         trackers = self.ctx.app_services.trackers
         if trackers is not None:
             await trackers.load()
@@ -102,10 +112,13 @@ class AppRuntime:
             except Exception as e:
                 log.error("bg_manager 关闭失败: %s", e)
 
-        # 广播器退订 MessageBus，断开强引用允许 GC 回收
         if self.ctx.app_services.broadcaster is not None:
             try:
-                self.ctx.app_services.broadcaster.shutdown()
+                aclose = getattr(self.ctx.app_services.broadcaster, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+                else:
+                    self.ctx.app_services.broadcaster.shutdown()
             except Exception as e:
                 log.error("broadcaster 关闭失败: %s", e)
 
@@ -119,42 +132,57 @@ class AppRuntime:
         except Exception as e:
             log.error("qbit 关闭失败: %s", e)
 
+        if self.ctx.runtime.db is not None:
+            try:
+                await self.ctx.runtime.db.dispose()
+            except Exception as e:
+                log.error("SQLiteDatabase 关闭失败: %s", e)
+
+        eh = self.ctx.runtime.error_handler
+        if isinstance(eh, logging.Handler):
+            logging.getLogger("magnet_harvester").removeHandler(eh)
+
 
 # ── Sub-builders ────────────────────────────────
 
 
-def _build_store():
+def _build_store(db: SQLiteDatabase | None = None):
     """Create the ItemStore backend based on configuration."""
     if settings.STORE_BACKEND == "sqlite":
-        backend = SQLiteItemStore(db_path=settings.STORE_DB_PATH)
+        backend = SQLiteItemStore(db_path=settings.STORE_DB_PATH, db=db)
         log.info("使用 SQLite 持久化存储: %s", settings.STORE_DB_PATH)
     elif settings.STORE_BACKEND == "memory":
         backend = InMemoryItemStore()
         log.info("使用内存存储")
     else:
-        # 配置层已经用 Literal 拦住非法值；这里再 fail-closed，防止运行时改坏配置后静默丢数据。
         raise ValueError(
             f"STORE_BACKEND={settings.STORE_BACKEND!r} 无效，只支持 'sqlite' 或 'memory'"
         )
     return AsyncItemStore(backend)
 
 
-def _build_job_store() -> JobStore:
-    """抓取任务与上报事件的持久化（和资源库共用同一个 SQLite 文件）。
-
-    内存存储模式下任务也落 SQLite（默认路径），保证「重启后未完成的活能接着做」；
-    测试/临时实例通过 STORE_DB_PATH 指到临时库。
-    """
-    return JobStore(db_path=settings.STORE_DB_PATH)
+def _build_job_store(db: SQLiteDatabase | None = None) -> JobStore:
+    """抓取任务与上报事件的持久化（和资源库共用同一个 SQLiteDatabase 引擎）。"""
+    return JobStore(db_path=settings.STORE_DB_PATH, db=db)
 
 
-def _build_core():
+def _build_qbit_client(db: SQLiteDatabase | None = None):
+    try:
+        params = inspect.signature(Aria2BridgeClient).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "db" in params:
+        return Aria2BridgeClient(config=settings.aria2, db=db)
+    return Aria2BridgeClient(config=settings.aria2)
+
+
+def _build_core(db: SQLiteDatabase | None = None):
     """Fundamental singletons: infrastructure layer components."""
-    site_auth = SiteAuth.from_raw(settings.SITE_COOKIES)
+    site_auth = SiteAuth.from_raw(read_secret(settings.SITE_COOKIES))
     crawler = MagnetCrawler(config=settings.crawler, site_auth=site_auth)
-    qbit = Aria2BridgeClient(config=settings.aria2)
+    qbit = _build_qbit_client(db=db)
     classifier = LocalClassifier()
-    store = _build_store()
+    store = _build_store(db=db)
     bus = MessageBus()
     bg_manager = BGTaskManager()
     return site_auth, crawler, qbit, classifier, store, bus, bg_manager
@@ -201,9 +229,17 @@ def _build_services(
     error_handler,
     crawler=None,
     jobs=None,
+    qbit_probe=None,
 ):
     """Application services: observability, actions, sync, ingest."""
-    broadcaster = WSBroadcaster(bus=bus, store=store)
+    try:
+        ws_params = inspect.signature(WSBroadcaster).parameters
+    except (TypeError, ValueError):
+        ws_params = {}
+    if "task_manager" in ws_params:
+        broadcaster = WSBroadcaster(bus=bus, store=store, task_manager=bg_manager)
+    else:
+        broadcaster = WSBroadcaster(bus=bus, store=store)
     observability = ObservabilitySnapshot(
         store=store,
         qbit=qbit,
@@ -211,6 +247,7 @@ def _build_services(
         broadcaster=broadcaster,
         error_handler=error_handler,
         classifier=classifier,
+        probe=qbit_probe,
     )
     action_executor = UserActionExecutor(
         store=store,
@@ -251,13 +288,16 @@ def _build_services(
 
 
 def build_runtime() -> AppRuntime:
-    """Build the full application runtime with all components wired.
-
-    Uses modular sub-builders for readability and testability.
-    """
-    site_auth, crawler, qbit, classifier, store, bus, bg_manager = _build_core()
+    """Build the full application runtime with all components wired."""
+    db = SQLiteDatabase(settings.STORE_DB_PATH)
+    site_auth, crawler, qbit, classifier, store, bus, bg_manager = _build_core(db=db)
+    tracker_cache = (
+        Path(settings.STORE_DB_PATH).with_suffix(".trackers.json")
+        if str(settings.STORE_DB_PATH) != ":memory:"
+        else Path.home() / ".cache" / "magnet-harvester" / "trackers.json"
+    )
     trackers = TrackerService(
-        Path(settings.STORE_DB_PATH).with_suffix(".trackers.json"),
+        tracker_cache,
         enabled=settings.TRACKER_AUTO_UPDATE,
     )
     qbit.trackers = trackers
@@ -276,7 +316,8 @@ def build_runtime() -> AppRuntime:
     )
 
     stats = SystemStats()
-    jobs = _build_job_store()
+    jobs = _build_job_store(db=db)
+    qbit_probe = CachedProbe(ttl=10.0, timeout=1.5)
     observability, action_executor, sync_loop, ingest, broadcaster = _build_services(
         store=store,
         bus=bus,
@@ -291,6 +332,7 @@ def build_runtime() -> AppRuntime:
         error_handler=error_handler,
         crawler=crawler,
         jobs=jobs,
+        qbit_probe=qbit_probe,
     )
 
     ctx = AppContext(
@@ -311,19 +353,18 @@ def build_runtime() -> AppRuntime:
             trackers=trackers,
         ),
         runtime=RuntimeState(
-            api_key=settings.API_KEY,
+            api_key=read_secret(settings.API_KEY),
             stats=stats,
             bg_manager=bg_manager,
             error_handler=error_handler,
             qbit_sync=sync_loop,
+            db=db,
+            qbit_probe=qbit_probe,
         ),
     )
-    # QBitRuntime 只依赖从 AppContext 提取的 QBitReplacementTarget
-    # （热替换所需的最窄依赖：qbit/pipeline/qbit_sync/observability），
-    # 不再持有完整容器回引用。
     ctx.runtime.qbit_runtime = QBitRuntime.from_context(
         ctx,
         settings=settings,
-        client_factory=partial(Aria2BridgeClient, trackers=trackers),
+        client_factory=partial(Aria2BridgeClient, db=db, trackers=trackers),
     )
     return AppRuntime(ctx=ctx, sync_loop=sync_loop)

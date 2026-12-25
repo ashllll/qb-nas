@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""部署脚本纯标准库辅助（无第三方依赖，兼容 fnOS/Debian/macOS 宿主机 Python 3）。
+
+提供三项安全能力：
+1. ``render_template``：单遍正则白名单替换 ``@@KEY@@``，彻底免疫 sed/envsubst 的
+   ``|`` / ``&`` / ``\\`` / ``$`` / 递归占位符注入。
+2. ``parse_dotenv``：与 ``python-dotenv 1.2.3 (interpolate=False)`` 语义对齐的
+   轻量解码器（不使用 shlex，正确处理单引号 ``\\'`` 与双引号转义）。
+3. ``validate_no_ctrl``：拒绝换行/回车/空字节等控制字符，防止 ``.env`` 换行注入。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+_PLACEHOLDER_RE = re.compile(r"@@([A-Z0-9_]+)@@")
+_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+_DOUBLE_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    '"': '"',
+    "'": "'",
+    "\\": "\\",
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "v": "\v",
+}
+
+
+def validate_no_ctrl(value: str, label: str = "value") -> str:
+    """拒绝控制字符（含 \\n / \\r / NUL），阻断 .env 与 compose 换行注入。"""
+    if _CTRL_RE.search(value):
+        raise ValueError(f"{label} 包含非法控制字符或换行符")
+    return value
+
+
+def render_template(template_text: str, mapping: dict[str, str]) -> str:
+    """单遍安全替换白名单 ``@@KEY@@`` 占位符；替换值不会二次展开。"""
+    for key, val in mapping.items():
+        validate_no_ctrl(val, key)
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        return mapping[name] if name in mapping else match.group(0)
+
+    return _PLACEHOLDER_RE.sub(_replace, template_text)
+
+
+_SINGLE_QUOTED_VALUE = re.compile(r"^'((?:\\.|[^'\\])*)'", re.DOTALL)
+_DOUBLE_QUOTED_VALUE = re.compile(r'^"((?:\\.|[^"\\])*)"', re.DOTALL)
+_SINGLE_QUOTE_ESCAPES = re.compile(r"\\([\\'])")
+_DOUBLE_QUOTE_ESCAPES = re.compile(r"\\([\\'\"abfnrtv])")
+
+
+def decode_dotenv_value(raw: str) -> str:
+    """解码单行 .env 等号右侧的值（与 python-dotenv 1.2.x interpolate=False 严格等价）。"""
+    s = raw.strip()
+    if not s:
+        return ""
+    if s[0] == "'":
+        m = _SINGLE_QUOTED_VALUE.match(s)
+        if m:
+            return _SINGLE_QUOTE_ESCAPES.sub(lambda mm: mm.group(1), m.group(1))
+    elif s[0] == '"':
+        m = _DOUBLE_QUOTED_VALUE.match(s)
+        if m:
+            return _DOUBLE_QUOTE_ESCAPES.sub(lambda mm: _DOUBLE_ESCAPES[mm.group(1)], m.group(1))
+    # 未加引号：遇到「空白 + #」视为行尾注释
+    comment = re.search(r"\s+#", s)
+    if comment:
+        s = s[: comment.start()].rstrip()
+    return s
+
+
+def parse_dotenv(text: str) -> dict[str, str]:
+    """解析 .env 文本为键值字典（后出现覆盖先出现，与 python-dotenv 一致）。"""
+    result: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[6:].lstrip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not _KEY_RE.match(key):
+            continue
+        result[key] = decode_dotenv_value(raw_val)
+    return result
+
+
+def format_dotenv_value(value: str) -> str:
+    """将值安全格式化为单行单引号/双引号字面量（与 python-dotenv 兼容）。"""
+    validate_no_ctrl(value, "env_value")
+    if value == "":
+        return ""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _cli(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("usage: lib_env.py <render|get|get-first-nonempty|format|validate>", file=sys.stderr)
+        return 2
+    cmd = argv[1]
+    if cmd == "render":
+        if len(argv) < 4:
+            print("usage: lib_env.py render <template> <output> [KEY=VAL ...]", file=sys.stderr)
+            return 2
+        tpl_path = Path(argv[2])
+        out_path = Path(argv[3])
+        mapping: dict[str, str] = {}
+        for pair in argv[4:]:
+            if "=" not in pair:
+                print(f"invalid mapping: {pair}", file=sys.stderr)
+                return 2
+            k, v = pair.split("=", 1)
+            mapping[k] = v
+        rendered = render_template(tpl_path.read_text(encoding="utf-8"), mapping)
+        out_path.write_text(rendered, encoding="utf-8")
+        return 0
+
+    if cmd == "get":
+        if len(argv) != 4:
+            return 2
+        env_path = Path(argv[2])
+        key = argv[3]
+        if not env_path.exists():
+            return 0
+        values = parse_dotenv(env_path.read_text(encoding="utf-8", errors="replace"))
+        sys.stdout.write(values.get(key, ""))
+        return 0
+
+    if cmd == "get-first-nonempty":
+        if len(argv) < 4:
+            return 2
+        key = argv[2]
+        for file_arg in argv[3:]:
+            p = Path(file_arg)
+            if not p.exists():
+                continue
+            values = parse_dotenv(p.read_text(encoding="utf-8", errors="replace"))
+            val = values.get(key, "")
+            if val:
+                sys.stdout.write(val)
+                return 0
+        return 0
+
+    if cmd == "format":
+        if len(argv) != 4:
+            return 2
+        key, val = argv[2], argv[3]
+        if not _KEY_RE.match(key):
+            print(f"invalid key: {key}", file=sys.stderr)
+            return 2
+        sys.stdout.write(f"{key}={format_dotenv_value(val)}\n")
+        return 0
+
+    if cmd == "validate":
+        if len(argv) != 4:
+            return 2
+        validate_no_ctrl(argv[3], argv[2])
+        return 0
+
+    if cmd == "dump-json":
+        if len(argv) != 3:
+            return 2
+        env_path = Path(argv[2])
+        values = (
+            parse_dotenv(env_path.read_text(encoding="utf-8", errors="replace"))
+            if env_path.exists()
+            else {}
+        )
+        print(json.dumps(values, ensure_ascii=False))
+        return 0
+
+    print(f"unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(_cli(sys.argv))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1)

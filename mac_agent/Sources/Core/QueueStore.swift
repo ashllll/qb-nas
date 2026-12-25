@@ -1,62 +1,379 @@
 import Foundation
+import GRDB
 
-struct QueueEntry: Codable, Equatable {
-    let id: String            // event_id（uuid），NAS 侧按它幂等
+public struct QueueEntry: Codable, Equatable, Sendable {
+    public let id: String            // event_id（uuid），NAS 侧按它幂等
+    public let kind: ClipKind
+    public let value: String
+    public let infohash: String?     // 归一化 40 位小写十六进制 infohash（磁力唯一去重键）
+    public let capturedAt: String    // ISO8601
+    public var attempts: Int
+    public var nextAttemptAt: Double // epoch 秒
+    public var lastError: String?
+
+    public init(
+        id: String,
+        kind: ClipKind,
+        value: String,
+        infohash: String? = nil,
+        capturedAt: String,
+        attempts: Int,
+        nextAttemptAt: Double,
+        lastError: String?
+    ) {
+        self.id = id
+        self.kind = kind
+        self.value = value
+        self.infohash = infohash
+        self.capturedAt = capturedAt
+        self.attempts = attempts
+        self.nextAttemptAt = nextAttemptAt
+        self.lastError = lastError
+    }
+}
+
+public struct ResultRecord: Codable, Equatable, Sendable {
+    public let at: Double
+    public let kind: String
+    public let status: String        // accepted / duplicate / rejected / done / error
+    public let detail: String        // 短摘要：哈希前缀、域名、条目数、原因
+
+    public init(at: Double, kind: String, status: String, detail: String) {
+        self.at = at
+        self.kind = kind
+        self.status = status
+        self.detail = detail
+    }
+}
+
+public struct TrackedJob: Codable, Equatable, Sendable {
+    public let id: String
+    public let server: String
+    public var createdAt: Double = Date().timeIntervalSince1970
+    public var nextCheckAt: Double = 0
+    public var attempts: Int = 0
+
+    public init(
+        id: String,
+        server: String,
+        createdAt: Double = Date().timeIntervalSince1970,
+        nextCheckAt: Double = 0,
+        attempts: Int = 0
+    ) {
+        self.id = id
+        self.server = server
+        self.createdAt = createdAt
+        self.nextCheckAt = nextCheckAt
+        self.attempts = attempts
+    }
+
+    public var key: String { Classifier.sha256(server + "|" + id) }
+}
+
+private struct LegacyPersistedState: Codable {
+    var version: Int?
+    var entries: [LegacyQueueEntry] = []
+    var history: [String: Double] = [:]
+    var results: [ResultRecord] = []
+    var jobs: [LegacyTrackedJob]?
+}
+
+private struct LegacyQueueEntry: Codable {
+    let id: String
     let kind: ClipKind
     let value: String
-    let capturedAt: String    // ISO8601
-    var attempts: Int
-    var nextAttemptAt: Double // epoch 秒
-    var lastError: String?
+    let capturedAt: String
+    let attempts: Int
+    let nextAttemptAt: Double
+    let lastError: String?
 }
 
-struct ResultRecord: Codable, Equatable {
-    let at: Double
-    let kind: String
-    let status: String        // accepted / duplicate / rejected / done / error
-    let detail: String        // 短摘要：哈希前缀、域名、条目数、原因
-}
-
-struct TrackedJob: Codable, Equatable {
+private struct LegacyTrackedJob: Codable {
     let id: String
     let server: String
-    var nextCheckAt: Double = 0
-    var attempts: Int = 0
-
-    var key: String { Classifier.sha256(server + "|" + id) }
+    let nextCheckAt: Double?
+    let attempts: Int?
 }
 
-private struct PersistedState: Codable {
-    var version: Int = 1
-    var entries: [QueueEntry] = []
-    var history: [String: Double] = [:]   // 去重键 -> 最近一次收下的时间
-    var results: [ResultRecord] = []
-    // Optional 保证旧队列原样读取，不因新字段缺失把待发条目丢掉。
-    var jobs: [TrackedJob]?
-}
+/// 基于 GRDB.swift（SQLite WAL + FULLFSYNC）的持久化队列存储（P1-20）：
+/// - supportDir 创建时即设 POSIX 0o700，根治文件权限 TOCTOU；
+/// - 归一化 40 位小写 infohash 唯一索引，杜绝 Base32 / 大小写磁力重复入队；
+/// - 队列硬上限 1000 条（超限裁剪最旧条目）+ 结果/历史有界；
+/// - 首次启动自动执行老用户 state.json 一次性单事务无损迁移（成功后改名 .migrated，损坏改名 .corrupt.<ts> 绝不静默清零）。
+public final class QueueStore: @unchecked Sendable {
+    public static let maxEntries = 1000
 
-/// 队列只保存匹配到的 magnet / 网址，不保存剪贴板全文。
-/// 全部状态写在同一个 JSON 里，原子替换 + 0600 权限。
-final class QueueStore {
-    private let fileURL: URL
-    private(set) var entries: [QueueEntry] = []
+    private let dir: URL
+    private let dbURL: URL
+    private let legacyJSONURL: URL
+    private var dbQueue: DatabaseQueue?
+
+    public private(set) var entries: [QueueEntry] = []
     private var history: [String: Double] = [:]
-    private(set) var results: [ResultRecord] = []
-    private(set) var jobs: [TrackedJob] = []
-    private(set) var persistenceFailed = false
+    public private(set) var results: [ResultRecord] = []
+    public private(set) var jobs: [TrackedJob] = []
+    public private(set) var persistenceFailed = false
+    public private(set) var migrationWarning: String?
 
     /// 同一个东西在这么短时间内重复复制，不再重复上报。
-    var dedupeWindow: TimeInterval = 300
+    public var dedupeWindow: TimeInterval = 300
     private let maxHistory = 500
     private let maxResults = 20
 
-    init(dir: URL) {
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.fileURL = dir.appendingPathComponent("state.json")
-        load()
+    public init(dir: URL) {
+        self.dir = dir
+        self.dbURL = dir.appendingPathComponent("agent.sqlite3")
+        self.legacyJSONURL = dir.appendingPathComponent("state.json")
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: dir.path
+        )
+        openDatabaseAndMigrate()
+        reloadFromDB()
     }
 
-    var queueCount: Int { entries.count }
+    public var queueCount: Int { entries.count }
+
+    // MARK: - 数据库初始化与老用户 state.json 无损迁移
+
+    private func openDatabaseAndMigrate() {
+        do {
+            var config = Configuration()
+            config.prepareDatabase { db in
+                try db.execute(sql: "PRAGMA journal_mode = WAL")
+                try db.execute(sql: "PRAGMA synchronous = FULL")
+                try db.execute(sql: "PRAGMA fullfsync = ON")
+                try db.execute(sql: "PRAGMA foreign_keys = ON")
+                try db.execute(sql: "PRAGMA busy_timeout = 5000")
+            }
+            let queue = try DatabaseQueue(path: dbURL.path, configuration: config)
+            var migrator = DatabaseMigrator()
+            migrator.registerMigration("v1_initial") { db in
+                try db.execute(sql: """
+                    CREATE TABLE IF NOT EXISTS queue_entries (
+                        id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        infohash TEXT,
+                        captured_at TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_attempt_at REAL NOT NULL,
+                        last_error TEXT,
+                        created_seq INTEGER NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_entries_infohash
+                        ON queue_entries(infohash)
+                        WHERE infohash IS NOT NULL;
+                    CREATE TABLE IF NOT EXISTS dedupe_history (
+                        dedupe_key TEXT PRIMARY KEY,
+                        accepted_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS result_records (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        at REAL NOT NULL,
+                        kind TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        detail TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS tracked_jobs (
+                        job_key TEXT PRIMARY KEY,
+                        id TEXT NOT NULL,
+                        server TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        next_check_at REAL NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0
+                    );
+                    """)
+            }
+            try migrator.migrate(queue)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: dbURL.path
+            )
+            self.dbQueue = queue
+            self.persistenceFailed = false
+            migrateLegacyStateJSONIfNeeded(queue)
+        } catch {
+            self.dbQueue = nil
+            self.persistenceFailed = true
+            self.migrationWarning = "SQLite 初始化失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func migrateLegacyStateJSONIfNeeded(_ queue: DatabaseQueue) {
+        guard FileManager.default.fileExists(atPath: legacyJSONURL.path) else { return }
+        do {
+            let isEmpty: Bool = try queue.read { db in
+                let e = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM queue_entries") ?? 0
+                let h = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM dedupe_history") ?? 0
+                let r = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM result_records") ?? 0
+                let j = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tracked_jobs") ?? 0
+                return e == 0 && h == 0 && r == 0 && j == 0
+            }
+            guard isEmpty else { return }
+
+            let data = try Data(contentsOf: legacyJSONURL)
+            let legacy: LegacyPersistedState
+            do {
+                legacy = try JSONDecoder().decode(LegacyPersistedState.self, from: data)
+            } catch {
+                // 损坏文件绝不静默清零：改名保留取证副本并记录告警
+                let ts = Int(Date().timeIntervalSince1970)
+                let corruptURL = dir.appendingPathComponent("state.json.corrupt.\(ts)")
+                try? FileManager.default.moveItem(at: legacyJSONURL, to: corruptURL)
+                migrationWarning = "旧队列文件 state.json 损坏，已备份至 \(corruptURL.lastPathComponent)"
+                return
+            }
+
+            let nowEpoch = Date().timeIntervalSince1970
+            try queue.write { db in
+                var seenHashes = Set<String>()
+                var seq = 1
+                for item in legacy.entries.suffix(Self.maxEntries) {
+                    let ih = Self.extractNormalizedInfohash(kind: item.kind, value: item.value)
+                    if let ih {
+                        if seenHashes.contains(ih) { continue }
+                        seenHashes.insert(ih)
+                    }
+                    try db.execute(
+                        sql: """
+                            INSERT OR IGNORE INTO queue_entries
+                                (id, kind, value, infohash, captured_at, attempts, next_attempt_at, last_error, created_seq)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                        arguments: [
+                            item.id,
+                            item.kind.rawValue,
+                            item.value,
+                            ih,
+                            item.capturedAt,
+                            item.attempts,
+                            item.nextAttemptAt,
+                            item.lastError,
+                            seq,
+                        ]
+                    )
+                    seq += 1
+                }
+                for (k, v) in legacy.history.sorted(by: { $0.value > $1.value }).prefix(maxHistory) {
+                    try db.execute(
+                        sql: "INSERT OR REPLACE INTO dedupe_history (dedupe_key, accepted_at) VALUES (?, ?)",
+                        arguments: [k, v]
+                    )
+                }
+                for rec in legacy.results.suffix(maxResults) {
+                    try db.execute(
+                        sql: "INSERT INTO result_records (at, kind, status, detail) VALUES (?, ?, ?, ?)",
+                        arguments: [rec.at, rec.kind, rec.status, rec.detail]
+                    )
+                }
+                for job in (legacy.jobs ?? []) {
+                    let tracked = TrackedJob(
+                        id: job.id,
+                        server: job.server,
+                        createdAt: nowEpoch,
+                        nextCheckAt: job.nextCheckAt ?? 0,
+                        attempts: job.attempts ?? 0
+                    )
+                    try db.execute(
+                        sql: """
+                            INSERT OR REPLACE INTO tracked_jobs
+                                (job_key, id, server, created_at, next_check_at, attempts)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                        arguments: [
+                            tracked.key,
+                            tracked.id,
+                            tracked.server,
+                            tracked.createdAt,
+                            tracked.nextCheckAt,
+                            tracked.attempts,
+                        ]
+                    )
+                }
+            }
+            let migratedURL = dir.appendingPathComponent("state.json.migrated")
+            try? FileManager.default.removeItem(at: migratedURL)
+            try? FileManager.default.moveItem(at: legacyJSONURL, to: migratedURL)
+        } catch {
+            migrationWarning = "迁移旧 state.json 失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func reloadFromDB() {
+        guard let queue = dbQueue else { return }
+        do {
+            try queue.read { db in
+                let entryRows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT * FROM queue_entries ORDER BY created_seq ASC"
+                )
+                self.entries = entryRows.compactMap { row in
+                    guard let kindRaw: String = row["kind"],
+                          let kind = ClipKind(rawValue: kindRaw) else { return nil }
+                    return QueueEntry(
+                        id: row["id"],
+                        kind: kind,
+                        value: row["value"],
+                        infohash: row["infohash"],
+                        capturedAt: row["captured_at"],
+                        attempts: row["attempts"],
+                        nextAttemptAt: row["next_attempt_at"],
+                        lastError: row["last_error"]
+                    )
+                }
+
+                let histRows = try Row.fetchAll(db, sql: "SELECT dedupe_key, accepted_at FROM dedupe_history")
+                var loadedHistory: [String: Double] = [:]
+                for row in histRows {
+                    let k: String = row["dedupe_key"]
+                    let v: Double = row["accepted_at"]
+                    loadedHistory[k] = v
+                }
+                self.history = loadedHistory
+
+                let resultRows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT at, kind, status, detail FROM result_records ORDER BY seq ASC"
+                )
+                self.results = resultRows.map { row in
+                    ResultRecord(
+                        at: row["at"],
+                        kind: row["kind"],
+                        status: row["status"],
+                        detail: row["detail"]
+                    )
+                }
+
+                let jobRows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT id, server, created_at, next_check_at, attempts FROM tracked_jobs"
+                )
+                self.jobs = jobRows.map { row in
+                    TrackedJob(
+                        id: row["id"],
+                        server: row["server"],
+                        createdAt: row["created_at"],
+                        nextCheckAt: row["next_check_at"],
+                        attempts: row["attempts"]
+                    )
+                }
+            }
+            persistenceFailed = false
+        } catch {
+            persistenceFailed = true
+        }
+    }
+
+    public static func extractNormalizedInfohash(kind: ClipKind, value: String) -> String? {
+        guard kind == .magnet else { return nil }
+        return Classifier.classify(value)?.infohash
+    }
 
     // MARK: - 去重
 
@@ -66,33 +383,43 @@ final class QueueStore {
         return keys
     }
 
-    func shouldAccept(_ item: ClipItem, now: Double) -> Bool {
+    public func shouldAccept(_ item: ClipItem, now: Double) -> Bool {
         for key in dedupeKeys(for: item) {
             if let last = history[key], now - last < dedupeWindow { return false }
         }
-        // 队列里还没发出去的同一个 infohash，也不要重复入队
+        // 使用归一化 40 位小写 infohash 精准去重（修复 Base32 与十六进制重复入队）
         if let infohash = item.infohash,
-           entries.contains(where: { $0.kind == .magnet && $0.value.lowercased().contains(infohash) }) {
+           entries.contains(where: { $0.infohash == infohash }) {
             return false
         }
         return true
     }
 
-    func noteAccepted(_ item: ClipItem, now: Double) {
+    public func noteAccepted(_ item: ClipItem, now: Double) {
         for key in dedupeKeys(for: item) { history[key] = now }
         trimHistory(now: now)
     }
 
     @discardableResult
-    func enqueue(_ item: ClipItem, now: Double, nextAttemptAt: Double) -> QueueEntry {
-        let entry = QueueEntry(id: UUID().uuidString,
-                               kind: item.kind,
-                               value: item.value,
-                               capturedAt: ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: now)),
-                               attempts: 0,
-                               nextAttemptAt: nextAttemptAt,
-                               lastError: nil)
+    public func enqueue(_ item: ClipItem, now: Double, nextAttemptAt: Double) -> QueueEntry {
+        // 若同 infohash 已在队中，直接返回已有记录，保证唯一索引不变量
+        if let ih = item.infohash, let existing = entries.first(where: { $0.infohash == ih }) {
+            return existing
+        }
+        let entry = QueueEntry(
+            id: UUID().uuidString,
+            kind: item.kind,
+            value: item.value,
+            infohash: item.infohash,
+            capturedAt: Date(timeIntervalSince1970: now).formatted(.iso8601),
+            attempts: 0,
+            nextAttemptAt: nextAttemptAt,
+            lastError: nil
+        )
         entries.append(entry)
+        if entries.count > Self.maxEntries {
+            entries.removeFirst(entries.count - Self.maxEntries)
+        }
         noteAccepted(item, now: now)
         save()
         return entry
@@ -100,12 +427,12 @@ final class QueueStore {
 
     // MARK: - 发送
 
-    func nextReady(now: Double) -> QueueEntry? {
+    public func nextReady(now: Double) -> QueueEntry? {
         entries.filter { $0.nextAttemptAt <= now }.min(by: { $0.nextAttemptAt < $1.nextAttemptAt })
     }
 
     @discardableResult
-    func markSent(_ id: String, result: ResultRecord, tracking job: TrackedJob? = nil) -> Bool {
+    public func markSent(_ id: String, result: ResultRecord, tracking job: TrackedJob? = nil) -> Bool {
         let previous = (entries, results, jobs)
         if let job, !jobs.contains(where: { $0.key == job.key }) { jobs.append(job) }
         entries.removeAll { $0.id == id }
@@ -117,11 +444,11 @@ final class QueueStore {
         return true
     }
 
-    func nextJob(server: String, now: Double) -> TrackedJob? {
+    public func nextJob(server: String, now: Double) -> TrackedJob? {
         jobs.filter { $0.server == server && $0.nextCheckAt <= now }.min { $0.nextCheckAt < $1.nextCheckAt }
     }
 
-    func deferJob(_ key: String, until: Double, failed: Bool) {
+    public func deferJob(_ key: String, until: Double, failed: Bool) {
         guard let index = jobs.firstIndex(where: { $0.key == key }) else { return }
         jobs[index].nextCheckAt = until
         jobs[index].attempts = failed ? jobs[index].attempts + 1 : 0
@@ -129,7 +456,7 @@ final class QueueStore {
     }
 
     @discardableResult
-    func finishJob(_ key: String, result: ResultRecord) -> Bool {
+    public func finishJob(_ key: String, result: ResultRecord) -> Bool {
         let previous = (jobs, results)
         jobs.removeAll { $0.key == key }
         append(result)
@@ -140,7 +467,7 @@ final class QueueStore {
         return true
     }
 
-    func markFailed(_ id: String, error: String, now: Double, retryIn: TimeInterval) {
+    public func markFailed(_ id: String, error: String, now: Double, retryIn: TimeInterval) {
         guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[idx].attempts += 1
         entries[idx].lastError = error
@@ -149,13 +476,13 @@ final class QueueStore {
     }
 
     /// 让一整个队列立刻可以重试（用户点“现在重试”）。
-    func kickAll(now: Double) {
+    public func kickAll(now: Double) {
         for idx in entries.indices { entries[idx].nextAttemptAt = now }
         for idx in jobs.indices { jobs[idx].nextCheckAt = now }
         save()
     }
 
-    func record(_ result: ResultRecord) {
+    public func record(_ result: ResultRecord) {
         append(result)
         save()
     }
@@ -166,29 +493,81 @@ final class QueueStore {
     }
 
     private func trimHistory(now: Double) {
+        _ = now
         if history.count <= maxHistory { return }
         let sorted = history.sorted { $0.value > $1.value }
         history = Dictionary(uniqueKeysWithValues: sorted.prefix(maxHistory).map { ($0.key, $0.value) })
     }
 
-    // MARK: - 落盘
-
-    private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let state = try? JSONDecoder().decode(PersistedState.self, from: data) else { return }
-        entries = state.entries
-        history = state.history
-        results = state.results
-        jobs = state.jobs ?? []
-    }
+    // MARK: - 事务化 ACID 落盘
 
     @discardableResult
-    func save() -> Bool {
-        let state = PersistedState(version: 1, entries: entries, history: history, results: results, jobs: jobs)
+    public func save() -> Bool {
+        guard let queue = dbQueue else {
+            persistenceFailed = true
+            return false
+        }
         do {
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: fileURL, options: [.atomic])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            try queue.write { db in
+                try db.execute(sql: "DELETE FROM queue_entries")
+                var seq = 1
+                for entry in entries.suffix(Self.maxEntries) {
+                    try db.execute(
+                        sql: """
+                            INSERT OR REPLACE INTO queue_entries
+                                (id, kind, value, infohash, captured_at, attempts, next_attempt_at, last_error, created_seq)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                        arguments: [
+                            entry.id,
+                            entry.kind.rawValue,
+                            entry.value,
+                            entry.infohash,
+                            entry.capturedAt,
+                            entry.attempts,
+                            entry.nextAttemptAt,
+                            entry.lastError,
+                            seq,
+                        ]
+                    )
+                    seq += 1
+                }
+
+                try db.execute(sql: "DELETE FROM dedupe_history")
+                for (k, v) in history {
+                    try db.execute(
+                        sql: "INSERT INTO dedupe_history (dedupe_key, accepted_at) VALUES (?, ?)",
+                        arguments: [k, v]
+                    )
+                }
+
+                try db.execute(sql: "DELETE FROM result_records")
+                for rec in results.suffix(maxResults) {
+                    try db.execute(
+                        sql: "INSERT INTO result_records (at, kind, status, detail) VALUES (?, ?, ?, ?)",
+                        arguments: [rec.at, rec.kind, rec.status, rec.detail]
+                    )
+                }
+
+                try db.execute(sql: "DELETE FROM tracked_jobs")
+                for job in jobs {
+                    try db.execute(
+                        sql: """
+                            INSERT INTO tracked_jobs
+                                (job_key, id, server, created_at, next_check_at, attempts)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                        arguments: [
+                            job.key,
+                            job.id,
+                            job.server,
+                            job.createdAt,
+                            job.nextCheckAt,
+                            job.attempts,
+                        ]
+                    )
+                }
+            }
             persistenceFailed = false
             return true
         } catch {
@@ -198,7 +577,7 @@ final class QueueStore {
     }
 
     // 仅测试用：确认历史里有什么。
-    func hasHistory(_ item: ClipItem) -> Bool {
+    public func hasHistory(_ item: ClipItem) -> Bool {
         dedupeKeys(for: item).contains { history[$0] != nil }
     }
 }

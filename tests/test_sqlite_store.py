@@ -380,7 +380,10 @@ class TestSQLiteItemStore:
 def test_add_raises_instead_of_silently_dropping_on_write_failure(tmp_path):
     """写库失败（locked/IO）不能返回 False：上报入口会把它当成「库里已有」，
     用户收到「已入库」但条目消失。必须抛出去走失败路径，让重试补上。"""
+    from contextlib import contextmanager
     import sqlite3
+
+    from sqlalchemy.exc import OperationalError as SAOperationalError
 
     from magnet_harvester.models import MagnetItem
     from magnet_harvester.store import SQLiteItemStore
@@ -391,23 +394,18 @@ def test_add_raises_instead_of_silently_dropping_on_write_failure(tmp_path):
     class LockedConnection:
         """连接可用，但一执行就报 database is locked（真实竞争时的形态）。"""
 
-        def __init__(self, conn):
-            self._conn = conn
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc_info):
-            self._conn.close()
-
         def execute(self, *args, **kwargs):
-            raise sqlite3.OperationalError("database is locked")
+            raise SAOperationalError(
+                "INSERT",
+                {},
+                sqlite3.OperationalError("database is locked"),
+            )
 
-        def commit(self):
-            return None
+    @contextmanager
+    def locked_tx():
+        yield LockedConnection()
 
-    real_connect = sqlite3.connect
-    store._connect = lambda: LockedConnection(real_connect(str(tmp_path / "items.db")))
+    store._db.sync_write_tx = locked_tx
 
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises((sqlite3.OperationalError, SAOperationalError)):
         store.add(item)

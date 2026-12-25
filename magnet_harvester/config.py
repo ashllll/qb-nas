@@ -5,7 +5,6 @@ import os
 import ipaddress
 import re
 import shutil
-import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -13,11 +12,22 @@ from typing import Literal, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
-from pydantic import field_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from pydantic_settings.sources import DotEnvSettingsSource
 
+from magnet_harvester.utils.atomic_io import atomic_update_env_file, atomic_write_text
+
 log = logging.getLogger(__name__)
+
+
+def read_secret(value: str | SecretStr | None) -> str:
+    """统一读取 SecretStr 或明文 str（兼容测试 monkeypatch），严禁对 SecretStr 调 str()。"""
+    if value is None:
+        return ""
+    if isinstance(value, SecretStr):
+        return value.get_secret_value()
+    return str(value)
 
 
 # ── 配置事实源与优先级 ──────────────────────────────────────────────────────
@@ -93,6 +103,8 @@ class CrawlerConfig:
     browser_max_pages: int = 2
     # mihomo/Clash fake-IP (198.18.0.0/15) 放行开关，开启后 SSRF 检查豁免该网段
     allow_fake_ip: bool = False
+    # 可选受控 SSRF 出口代理（如 Stripe smokescreen：http://smokescreen:4750）
+    egress_proxy: str = ""
 
     def __post_init__(self) -> None:
         self.timeout = max(1, int(self.timeout))
@@ -183,7 +195,7 @@ class _LiteralEnvFileSource(DotEnvSettingsSource):
 
 class Settings(BaseSettings):
     ARIA2_RPC_URL: str = ""
-    ARIA2_SECRET: str = ""
+    ARIA2_SECRET: SecretStr = SecretStr("")
     ARIA2_SAVE_PATH: str = ""
     ARIA2_SYNC_INTERVAL: float = 2.0
     TRACKER_AUTO_UPDATE: bool = True
@@ -216,6 +228,7 @@ class Settings(BaseSettings):
     CRAWLER_PER_HOST_CONCURRENCY: int = 4
     CRAWLER_BROWSER_MAX_PAGES: int = 2
     CRAWLER_ALLOW_FAKE_IP: bool = False  # mihomo/Clash fake-IP(198.18.0.0/15) SSRF 豁免
+    CRAWLER_EGRESS_PROXY: str = ""  # 可选 SSRF 出口代理（如 Stripe smokescreen）
 
     FS_BASE_PATH: str = ""  # 脚本可创建目录的真实路径（如 Z:\downloads），为空则跳过 mkdir
 
@@ -234,7 +247,7 @@ class Settings(BaseSettings):
     INGEST_JOB_CONCURRENCY: int = 2
     INGEST_JOB_MAX_ATTEMPTS: int = 2
 
-    API_KEY: str = ""  # 程序通道（Mac 代理等）的 X-API-Key；浏览器永远不保存它
+    API_KEY: SecretStr = SecretStr("")  # 程序通道（Mac 代理等）的 X-API-Key；浏览器永远不保存它
     ALLOW_INSECURE_WRITE_API: bool = False
     # 授权模型（N23）：trusted = 局域网内页面直接读写（默认，升级即用）；
     # strict = 写接口必须带正确 X-API-Key（给未来暴露到局域网之外的部署）。
@@ -245,7 +258,7 @@ class Settings(BaseSettings):
     TRUSTED_HOSTS: str = ""
     CORS_ALLOWED_ORIGINS: str = ""  # 为空则禁用 CORS（只允许同域），逗号分隔多个域名
 
-    SITE_COOKIES: str = "{}"  # JSON: {"domain": "cookie1=val1; cookie2=val2"}
+    SITE_COOKIES: SecretStr = SecretStr("{}")  # JSON: {"domain": "cookie1=val1; cookie2=val2"}
 
     # 配置文件的指针（不是配置值本身）：容器内由 compose 指定 ENV_FILE=/config/.env，
     # 本地开发默认仓库根的 .env。除这一个指针外，compose 不再向进程环境注入任何配置键。
@@ -253,7 +266,19 @@ class Settings(BaseSettings):
         "env_file": os.environ.get("ENV_FILE")
         or str(Path(__file__).resolve().parent.parent / ".env"),
         "env_file_encoding": "utf-8",
+        "extra": "ignore",
     }
+
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_unknown_keys(cls, data: object) -> object:
+        """忽略未知配置键但只告警键名（绝不打印值），防止拼写错误静默失效。"""
+        if isinstance(data, dict):
+            known = {name.lower() for name in cls.model_fields}
+            unknown = sorted(str(k) for k in data if str(k).lower() not in known)
+            if unknown:
+                log.warning("配置中存在未识别的键（已忽略）：%s", ", ".join(unknown))
+        return data
 
     @classmethod
     def settings_customise_sources(
@@ -398,23 +423,20 @@ class Settings(BaseSettings):
 
     @classmethod
     def _read_env_file(cls, path: Path) -> dict[str, str]:
-        """读简单 KEY=VALUE（与 _write_env_values 的解析范围一致），值原样保留。"""
+        """用 python-dotenv 逐字解析 .env（关闭 ${VAR} 展开），确保与写盘语义 100% 一致。"""
+        if not path.exists():
+            return {}
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            raw = dotenv_values(path, encoding="utf-8", interpolate=False)
         except (OSError, UnicodeDecodeError):
             return {}
-        values: dict[str, str] = {}
-        for line in lines:
-            key = cls._env_line_key(line)
-            if key:
-                values[key] = line.split("=", 1)[1]
-        return values
+        return {k: v for k, v in raw.items() if v is not None}
 
     @property
     def aria2(self) -> Aria2Config:
         return Aria2Config(
             rpc_url=self.ARIA2_RPC_URL,
-            secret=self.ARIA2_SECRET,
+            secret=read_secret(self.ARIA2_SECRET),
             save_path=self.ARIA2_SAVE_PATH,
             state_db_path=self.STORE_DB_PATH,
         )
@@ -427,7 +449,7 @@ class Settings(BaseSettings):
     ) -> Aria2Config:
         candidate = Aria2Config(
             rpc_url=self.ARIA2_RPC_URL if rpc_url is None else rpc_url,
-            secret=self.ARIA2_SECRET if secret is None else secret,
+            secret=read_secret(self.ARIA2_SECRET) if secret is None else secret,
             save_path=self.ARIA2_SAVE_PATH if save_path is None else save_path,
             state_db_path=self.STORE_DB_PATH,
         )
@@ -436,7 +458,7 @@ class Settings(BaseSettings):
 
     def commit_aria2_config(self, config: Aria2Config) -> None:
         self.ARIA2_RPC_URL = config.rpc_url
-        self.ARIA2_SECRET = config.secret
+        self.ARIA2_SECRET = SecretStr(config.secret)
         self.ARIA2_SAVE_PATH = config.save_path
 
     def persist_aria2_config(self, config: Aria2Config) -> None:
@@ -481,6 +503,7 @@ class Settings(BaseSettings):
                 per_host_concurrency=self.CRAWLER_PER_HOST_CONCURRENCY,
                 browser_max_pages=self.CRAWLER_BROWSER_MAX_PAGES,
                 allow_fake_ip=self.CRAWLER_ALLOW_FAKE_IP,
+                egress_proxy=self.CRAWLER_EGRESS_PROXY.strip(),
             )
         return self._crawler_config
 
@@ -514,8 +537,9 @@ class Settings(BaseSettings):
             except ValueError:
                 loopback = False
 
+        api_key_plain = read_secret(self.API_KEY).strip()
         if self.auth_mode_normalized() == "trusted":
-            if not loopback and not self.API_KEY.strip():
+            if not loopback and not api_key_plain:
                 log.warning(
                     "AUTH_MODE=trusted：写接口在局域网内直接放行（无 API_KEY）。"
                     "信任边界是端口绑定范围 + Host/Origin/Sec-Fetch-Site 校验；"
@@ -523,12 +547,12 @@ class Settings(BaseSettings):
                 )
             return
 
-        if not self.API_KEY.strip() and not self.ALLOW_INSECURE_WRITE_API:
+        if not api_key_plain and not self.ALLOW_INSECURE_WRITE_API:
             log.warning(
                 "AUTH_MODE=strict 且未配置 API_KEY：所有写接口返回 401（fail-closed）。"
                 "请在 config/.env 配置 API_KEY；仅本地开发可临时设 ALLOW_INSECURE_WRITE_API=true。"
             )
-        if loopback or self.API_KEY.strip() or self.ALLOW_INSECURE_WRITE_API:
+        if loopback or api_key_plain or self.ALLOW_INSECURE_WRITE_API:
             return
         raise RuntimeError(
             "Refusing to expose unauthenticated write endpoints on a non-loopback address. "
@@ -573,75 +597,21 @@ class Settings(BaseSettings):
     @classmethod
     def _write_env_values(cls, path: Path, updates: dict[str, str]) -> None:
         try:
-            lines = (
-                path.read_text(encoding="utf-8").splitlines(keepends=True) if path.exists() else []
-            )
-        except OSError as exc:
-            raise ConfigPersistError(cls._persist_hint(path, "读取现有配置失败", exc)) from exc
-        remaining = dict(updates)
-        rendered: list[str] = []
-
-        for line in lines:
-            key = cls._env_line_key(line)
-            if key in remaining:
-                newline = "\n" if line.endswith("\n") else ""
-                rendered.append(f"{key}={cls._format_env_value(remaining.pop(key))}{newline}")
-            else:
-                rendered.append(line)
-
-        if remaining:
-            if rendered and not rendered[-1].endswith("\n"):
-                rendered[-1] += "\n"
-            for key, value in remaining.items():
-                rendered.append(f"{key}={cls._format_env_value(value)}\n")
-
-        if not rendered:
-            rendered = [f"{k}={cls._format_env_value(v)}\n" for k, v in updates.items()]
-
-        cls._atomic_write(path, "".join(rendered))
-
-    @classmethod
-    def _atomic_write(cls, path: Path, text: str) -> None:
-        """同目录临时文件 → fsync → 原子 rename，权限固定 600。
-
-        三条都是现场踩出来的：
-        · 必须与目标同目录：跨目录 rename 不是原子替换；
-        · 权限必须显式 600：mkstemp 之后按 umask 会是 600 没错，但历史上
-          write_text 走的是 644，密钥对同机其他用户可读；
-        · 目录 fsync：断电/崩溃后 rename 不会退回旧内容（尽力而为）。
-        单文件 bind mount 上的 rename 会 EBUSY，所以部署侧挂的是整个 config/ 目录。
-        """
-        directory = path.parent
-        fd: int | None = None
-        tmp_path: Path | None = None
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=directory)
-            tmp_path = Path(tmp_name)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                fd = None
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, path)
-            tmp_path = None
-            try:
-                dir_fd = os.open(directory, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass  # 目录 fsync 在部分文件系统/平台上不支持，不影响正确性
+            atomic_update_env_file(path, updates, mode=0o600)
         except OSError as exc:
             raise ConfigPersistError(
                 cls._persist_hint(path, exc.strerror or "写入失败", exc)
             ) from exc
-        finally:
-            if fd is not None:
-                os.close(fd)
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+
+    @classmethod
+    def _atomic_write(cls, path: Path, text: str) -> None:
+        """同目录临时文件 → fsync → 原子 rename，POSIX 权限固定 600。"""
+        try:
+            atomic_write_text(path, text, mode=0o600)
+        except OSError as exc:
+            raise ConfigPersistError(
+                cls._persist_hint(path, exc.strerror or "写入失败", exc)
+            ) from exc
 
     @staticmethod
     def _persist_hint(path: Path, reason: str, exc: OSError | None = None) -> str:

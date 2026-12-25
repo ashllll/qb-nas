@@ -1,8 +1,11 @@
 import Foundation
+#if canImport(QBNASCore)
+import QBNASCore
+#endif
 
 setvbuf(stdout, nil, _IONBF, 0)
 
-// 纯逻辑自测：分类、归一化、去重、队列落盘、菜单文案、登录项 plist、卸载脚本。
+// 纯逻辑自测与属性测试：分类、Unicode 边界、归一化、去重、队列落盘、菜单文案、SMAppService 嵌入式 plist、进程排他锁、actor AgentCore。
 // 不碰网络、不碰剪贴板、不碰钥匙串，可以随时跑。
 
 var failures = 0
@@ -24,6 +27,21 @@ func tempDir(_ tag: String) -> URL {
     return url
 }
 
+/// 同步桥接异步调用（供顶层命令行自测使用）。
+func runSync<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T {
+    final class Box: @unchecked Sendable { var value: T? }
+    let box = Box()
+    let semaphore = DispatchSemaphore(value: 0)
+    Task {
+        box.value = await operation()
+        semaphore.signal()
+    }
+    while semaphore.wait(timeout: .now() + 0.005) == .timedOut {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+    }
+    return box.value!
+}
+
 let hex = "abcdef0123456789abcdef0123456789abcdef01"
 
 print("== 分类：磁力")
@@ -43,6 +61,30 @@ check(Classifier.classify("这是一段文字\n\(magnet)\n还有别的")?.infoha
 check(Classifier.classify(magnet + "。")?.value.hasSuffix("。") == false, "末尾中文标点会被去掉")
 check(Classifier.classify("magnet:?dn=没有btih") == nil, "没有 btih 的 magnet 不算")
 check(Classifier.classify("magnet:?xt=urn:btih:1234") == nil, "infohash 太短不算")
+
+print("== 属性测试：P0-8 Unicode 大小写字节变化前置文本绝不越界崩溃")
+let trickyUnicodeTokens = ["İ", "K", "ß", "ﬃ", "🚀", "👨‍👩‍👧‍👦", "中文İK", "Ω", "\u{0301}", "A\u{030A}"]
+let schemeVariants = ["magnet:?", "MAGNET:?", "MaGnEt:?", "Magnet:?"]
+var unicodePropOK = true
+for i in 0..<120 {
+    let prefixCount = (i % 7) + 1
+    var prefix = ""
+    for j in 0..<prefixCount {
+        prefix += trickyUnicodeTokens[(i + j * 3) % trickyUnicodeTokens.count]
+    }
+    let scheme = schemeVariants[i % schemeVariants.count]
+    let m = "\(scheme)xt=urn:btih:\(hex.uppercased())&dn=Clip\(i)"
+    let payload = "\(prefix) \(m) \(prefix)"
+    guard let parsed = Classifier.classify(payload),
+          parsed.kind == .magnet,
+          parsed.infohash == hex,
+          parsed.value == m else {
+        unicodePropOK = false
+        print("  FAIL Unicode 样本 \(i): payload=\(payload)")
+        break
+    }
+}
+check(unicodePropOK, "120 组含 İ/K/ß/Emoji/组合音标前缀随机组合磁力解析零崩溃且精确还原")
 
 print("== 分类：网址")
 let url = "https://example.com/torrents/details/12345"
@@ -134,41 +176,150 @@ check(notInstalledRows.contains { $0.title.contains("安装到") }, "未安装�
 let line = MenuBuilder.resultLine(ResultRecord(at: 1_700_000_000, kind: "magnet", status: "accepted", detail: "已入库 · abcdef01…"))
 check(line.contains("磁力") && line.contains("已入库") && line.contains("·"), "最近结果一行写清时间/类型/结果", detail: line)
 
-print("== 登录项与安装")
+print("== P0-6 / P1-21 SMAppService 嵌入式登录项、路径精确判定与 flock 进程锁")
 let paths = LaunchAgent.Paths(home: URL(fileURLWithPath: "/tmp/fake-home"))
-check(paths.plist.lastPathComponent == "com.qbnas.macagent.plist", "登录项文件名固定")
+check(paths.legacyPlist.lastPathComponent == "com.qbnas.macagent.plist", "登录项文件名固定")
 check(paths.app.lastPathComponent == "NAS 剪贴板代理.app", "app 安装名固定")
-let plist = LaunchAgent.plistObject(binaryPath: paths.binary.path)
+let plist = LaunchAgent.embeddedPlistObject()
 check(plist["Label"] as? String == "com.qbnas.macagent", "Label 固定")
-check((plist["ProgramArguments"] as? [String])?.first == paths.binary.path, "ProgramArguments 指向安装后的可执行文件")
+check(plist["BundleProgram"] as? String == "Contents/MacOS/QBNASAgent", "BundleProgram 指向相对二进制路径")
+check((plist["ProgramArguments"] as? [String]) == ["Contents/MacOS/QBNASAgent", "--launchd-agent"], "ProgramArguments 携带 --launchd-agent")
 check((plist["RunAtLoad"] as? Bool) == true, "RunAtLoad")
 check((plist["KeepAlive"] as? [String: Bool])?["SuccessfulExit"] == false, "崩溃才重启（菜单退出不会拉起）")
-let data = LaunchAgent.plistData(binaryPath: paths.binary.path)!
-let parsed = try! PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
-check(parsed?["Label"] as? String == "com.qbnas.macagent", "plist 能序列化成合法 XML")
-let script = Installer.uninstallScript(paths: paths, uid: 501)
-check(script.contains("bootout gui/501/com.qbnas.macagent"), "卸载脚本摘登录项")
-check(script.contains(paths.plist.path) && script.contains(paths.app.path), "卸载脚本删 plist 与 app")
-check(script.contains(paths.supportDir.path), "卸载脚本删本地数据")
-let stalePlist = tempDir("stale-plist").appendingPathComponent("com.qbnas.macagent.plist")
-try! LaunchAgent.plistData(binaryPath: "/tmp/qbnas-selftest-gone/QBNASAgent")!.write(to: stalePlist)
-check(!LaunchAgent.plistMatchesBinary(at: stalePlist, expected: paths.binary.path),
-      "旧 plist 指向已不存在的下载/构建路径时不算匹配")
-let goodPlist = tempDir("good-plist").appendingPathComponent("com.qbnas.macagent.plist")
-try! LaunchAgent.plistData(binaryPath: paths.binary.path)!.write(to: goodPlist)
-check(LaunchAgent.plistMatchesBinary(at: goodPlist, expected: paths.binary.path), "指向当前安装路径时算匹配")
-check(!LaunchAgent.plistMatchesBinary(at: goodPlist, expected: "/Applications/NAS 剪贴板代理.app/Contents/MacOS/QBNASAgent"),
-      "换安装位置后旧 plist 不再算匹配")
+let plistXML = try! PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+let parsedPlist = try! PropertyListSerialization.propertyList(from: plistXML, options: [], format: nil) as? [String: Any]
+check(parsedPlist?["Label"] as? String == "com.qbnas.macagent", "嵌入式 plist 能序列化成合法 XML")
+
+// 精确判断 launchd 受管状态：Finder 带有 application.<bundle>.<inode> 绝不可误判为受管
+check(!LaunchAgent.isManagedByLaunchd(arguments: ["QBNASAgent"], environment: ["XPC_SERVICE_NAME": "application.com.qbnas.macagent.123456"]),
+      "Finder 启动的 application.* XPC_SERVICE_NAME 不误判为 launchd 受管")
+check(LaunchAgent.isManagedByLaunchd(arguments: ["QBNASAgent", "--launchd-agent"], environment: [:]),
+      "--launchd-agent 参数识别为受管")
+check(LaunchAgent.isManagedByLaunchd(arguments: ["QBNASAgent"], environment: ["XPC_SERVICE_NAME": "com.qbnas.macagent"]),
+      "精确 Label 匹配的 XPC_SERVICE_NAME 识别为受管")
+
+// 精确安装路径判定：防 .app.bak 前缀误判
+check(Installer.isInstalledPath(paths.app, paths: paths), "用户 Applications 精确路径匹配")
+check(Installer.isInstalledPath(URL(fileURLWithPath: "/Applications/NAS 剪贴板代理.app"), paths: paths), "系统 /Applications 精确路径匹配")
+check(!Installer.isInstalledPath(URL(fileURLWithPath: "/Applications/NAS 剪贴板代理.app.bak"), paths: paths), ".app.bak 绝不误判为已安装")
+check(!Installer.isInstalledPath(URL(fileURLWithPath: "/tmp/NAS 剪贴板代理.app"), paths: paths), "临时目录不误判为已安装")
+
+// 单实例排他锁互斥与释放重获
+let lockDir = tempDir("lock")
+let lock1 = InstanceLock(supportDir: lockDir)
+let lock2 = InstanceLock(supportDir: lockDir)
+check(lock1.acquire(retryFor: 0), "首个实例获取 flock 成功")
+check(!lock2.acquire(retryFor: 0), "第二个实例非阻塞抢锁失败")
+lock1.release()
+check(lock2.acquire(retryFor: 0.2), "原实例放锁后第二个实例可立即接管")
+lock2.release()
 
 print("== 摘要工具")
 check(Redact.hashPrefix(hex).count == 9, "哈希只露前 8 位")
 check(Redact.host("https://example.com/a/b?c=d") == "example.com", "日志里只写域名")
+check(Redact.urlSummary("https://user:pass@nas.example.com:8443/secret?k=1") == "https://nas.example.com:8443", "urlSummary 剥离凭据、路径与查询串")
 
-func item2DigestEntryId(_ store: QueueStore) -> String {
-    store.nextReady(now: 1_000_000_000)?.id ?? "missing"
+print("== 属性测试：P1-18 / P2-12 URL 归一化、ATS 协议默认与重定向安全")
+let localHosts = ["localhost", "127.0.0.1:8899", "192.168.20.193:8899", "10.0.0.5", "172.16.1.2:8899", "100.64.0.1:8899", "nas.local:8899", "fnos:8899"]
+for host in localHosts {
+    let parsed = Settings.normalizedBaseURL(from: host)
+    check(parsed?.scheme == "http", "局域网地址默认 http：\(host)", detail: parsed?.absoluteString ?? "nil")
+}
+let publicHosts = ["nas.example.com", "home.my-domain.org:8443", "8.8.8.8:8443"]
+for host in publicHosts {
+    let parsed = Settings.normalizedBaseURL(from: host)
+    check(parsed?.scheme == "https", "公网地址默认 https：\(host)", detail: parsed?.absoluteString ?? "nil")
+}
+let forbiddenURLs = [
+    "http://user:pass@192.168.1.1:8899",
+    "https://admin@nas.example.com",
+    "user:pass@192.168.1.1:8899",
+    "ftp://192.168.1.1:21",
+    "javascript:alert(1)",
+    "http://nas.local/a b",
+    "",
+]
+for bad in forbiddenURLs {
+    check(Settings.normalizedBaseURL(from: bad) == nil, "拒绝非法或含凭据地址：\(bad)")
 }
 
-// 网络与剪贴板是外部 seam；使用真实 APIClient / AgentCore / QueueStore。
+// 重定向守卫属性：禁止跨源与 HTTPS -> HTTP 降级，且任何允许重定向均剥离 X-API-Key
+let origHTTPS = URLRequest(url: URL(string: "https://nas.example.com:8443/api/v1/ingest")!)
+var sameOriginNext = URLRequest(url: URL(string: "https://nas.example.com:8443/api/v1/ingest/")!)
+sameOriginNext.setValue("top-secret", forHTTPHeaderField: "X-API-Key")
+sameOriginNext.setValue("Bearer tok", forHTTPHeaderField: "Authorization")
+let sanitized = SafeRedirectDelegate.sanitizedRedirectRequest(from: origHTTPS, to: sameOriginNext)
+check(sanitized != nil && sanitized?.value(forHTTPHeaderField: "X-API-Key") == nil && sanitized?.value(forHTTPHeaderField: "Authorization") == nil,
+      "同源重定向剥离 X-API-Key 与 Authorization")
+let downgradeNext = URLRequest(url: URL(string: "http://nas.example.com:8443/api/v1/ingest")!)
+check(SafeRedirectDelegate.sanitizedRedirectRequest(from: origHTTPS, to: downgradeNext) == nil, "阻止 HTTPS → HTTP 降级重定向")
+let crossHostNext = URLRequest(url: URL(string: "https://evil.example.com:8443/steal")!)
+check(SafeRedirectDelegate.sanitizedRedirectRequest(from: origHTTPS, to: crossHostNext) == nil, "阻止跨主机重定向")
+
+print("== 属性测试：P1-19 HealthInfo / AuthStatusInfo 强类型解码与 P2-15 AgentSnapshot Equatable")
+let emptyJSONHealth = try? JSONDecoder().decode(HealthInfo.self, from: Data("{}".utf8))
+check(emptyJSONHealth?.ok == false, "空 JSON 健康响应 ok 默认 false（不误判健康）")
+let htmlHealth = try? JSONDecoder().decode(HealthInfo.self, from: Data("<html>portal</html>".utf8))
+check(htmlHealth == nil, "HTML 劫持页 200 被 Codable 拒绝")
+let legacyHealthy = try? JSONDecoder().decode(HealthInfo.self, from: Data("{\"healthy\":true}".utf8))
+check(legacyHealthy?.ok == true, "兼容旧接口 healthy=true")
+let authReadonly = try? JSONDecoder().decode(AuthStatusInfo.self, from: Data("{\"mode\":\"strict\",\"trusted\":false,\"write\":false,\"key\":\"invalid\"}".utf8))
+check(authReadonly?.isWritableOrValidKey == false, "strict + invalid Key 明确不可写")
+let authValid = try? JSONDecoder().decode(AuthStatusInfo.self, from: Data("{\"mode\":\"strict\",\"trusted\":false,\"write\":true,\"key\":\"valid\"}".utf8))
+check(authValid?.isWritableOrValidKey == true, "strict + valid Key 明确可写")
+
+var snapA = AgentSnapshot()
+var snapB = AgentSnapshot()
+check(snapA == snapB, "初始快照相等")
+snapB.trackedJobCount = 1
+check(snapA != snapB, "trackedJobCount 变化触发快照不等")
+snapB = snapA
+snapB.lastCaptureAt = 12345.0
+check(snapA != snapB, "lastCaptureAt 变化触发快照不等")
+snapB = snapA
+snapB.version = "2.0.0"
+check(snapA != snapB, "version 变化触发快照不等")
+
+print("== 属性测试：P1-20 GRDB SQLite Base32 去重、队列上限、state.json 无损迁移与损坏保留")
+let b32Dir = tempDir("base32-dedupe")
+let b32Store = QueueStore(dir: b32Dir)
+let b32Hex = Classifier.normalizeInfohash(base32)!
+let hexMagnet = Classifier.classify("magnet:?xt=urn:btih:\(b32Hex)&dn=HexForm")!
+let b32Magnet = Classifier.classify("magnet:?xt=urn:btih:\(base32)&dn=Base32Form")!
+b32Store.enqueue(hexMagnet, now: now, nextAttemptAt: now)
+check(!b32Store.shouldAccept(b32Magnet, now: now + 5), "队列内已有 Hex infohash 时拒绝等价 Base32 磁力入队")
+b32Store.enqueue(b32Magnet, now: now + 5, nextAttemptAt: now + 5)
+check(b32Store.queueCount == 1, "即使绕过 shouldAccept，唯一 infohash 仍防止重复入队")
+
+// 老用户 state.json 无损迁移
+let migrateDir = tempDir("legacy-migrate")
+let legacyPayload = """
+{
+  "version": 1,
+  "entries": [
+    {"id": "e1", "kind": "magnet", "value": "magnet:?xt=urn:btih:\(hex.uppercased())&dn=Old", "capturedAt": "2026-01-01T00:00:00Z", "attempts": 1, "nextAttemptAt": 1000, "lastError": null}
+  ],
+  "history": {"ih:\(hex)": 1000},
+  "results": [{"at": 1000, "kind": "magnet", "status": "accepted", "detail": "ok"}],
+  "jobs": [{"id": "j1", "server": "http://nas.test", "nextCheckAt": 1000, "attempts": 0}]
+}
+"""
+try! Data(legacyPayload.utf8).write(to: migrateDir.appendingPathComponent("state.json"))
+let migratedStore = QueueStore(dir: migrateDir)
+check(migratedStore.queueCount == 1 && migratedStore.entries.first?.infohash == hex, "老用户 state.json 迁移补齐归一化 infohash")
+check(migratedStore.jobs.count == 1 && migratedStore.results.count == 1, "老用户 jobs 与 results 无损迁入 SQLite")
+check(FileManager.default.fileExists(atPath: migrateDir.appendingPathComponent("state.json.migrated").path), "迁移后原 state.json 改名为 state.json.migrated")
+
+// 损坏 state.json 绝不静默清零，改名 .corrupt.<ts> 保留取证副本
+let corruptDir = tempDir("legacy-corrupt")
+try! Data("{broken json".utf8).write(to: corruptDir.appendingPathComponent("state.json"))
+let corruptStore = QueueStore(dir: corruptDir)
+let corruptFiles = (try? FileManager.default.contentsOfDirectory(atPath: corruptDir.path)) ?? []
+check(corruptFiles.contains { $0.hasPrefix("state.json.corrupt.") }, "损坏 state.json 改名 .corrupt.<ts> 保留而不静默丢失")
+check(corruptStore.migrationWarning != nil, "损坏迁移记录明确告警")
+
+// 网络与剪贴板是外部 seam；使用真实 APIClient / actor AgentCore / QueueStore。
+@MainActor
 final class TestPasteboard: PasteboardSource {
     var changeCount = 1
     var text: String?
@@ -176,18 +327,25 @@ final class TestPasteboard: PasteboardSource {
     func copy(_ value: String) { text = value; changeCount += 1 }
 }
 
-final class TestNAS: URLProtocol {
+final class TestNAS: URLProtocol, @unchecked Sendable {
     static let lock = NSLock()
-    static var responses: [String: (Int, [String: Any])] = [:]
+    nonisolated(unsafe) static var responses: [String: (Int, [String: Any])] = [:]
+    nonisolated(unsafe) static var recordedHeaders: [String: [String: String]] = [:]
     static func respond(_ path: String, _ body: [String: Any], code: Int = 200) {
         lock.lock(); defer { lock.unlock() }
         responses[path] = (code, body)
     }
+    static func header(for path: String, name: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return recordedHeaders[path]?[name]
+    }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        let path = request.url!.path
         Self.lock.lock()
-        let result = Self.responses[request.url!.path] ?? (404, [:])
+        Self.recordedHeaders[path] = request.allHTTPHeaderFields ?? [:]
+        let result = Self.responses[path] ?? (404, [:])
         Self.lock.unlock()
         let data = try! JSONSerialization.data(withJSONObject: result.1)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: result.0,
@@ -198,13 +356,15 @@ final class TestNAS: URLProtocol {
     override func stopLoading() {}
 }
 
+@MainActor
 @discardableResult
-func until(_ predicate: () -> Bool, timeout: Double = 3) -> Bool {
+func until(_ predicate: @MainActor () -> Bool, timeout: Double = 3) -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while !predicate(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     return predicate()
 }
 
+@MainActor
 final class TestAgent {
     let pasteboard = TestPasteboard()
     let store: QueueStore
@@ -221,24 +381,57 @@ final class TestAgent {
         let client = APIClient(baseURLProvider: { URL(string: "http://nas.test") },
                                apiKeyProvider: { key }, session: URLSession(configuration: config))
         core = AgentCore(settings: settings, store: store, client: client, log: AgentLog(dir: nil))
-        core.onNotice = { [weak self] in self?.notices.append($0) }
-        core.attach(pasteboard: pasteboard)
-        core.start()
-        core.tick()
-        _ = until { self.core.snapshot().online }
+        let pb = pasteboard
+        let actorCore = core
+        runSync { [weak self] in
+            await actorCore.setHandlers(onNotice: { [weak self] notice in
+                self?.notices.append(notice)
+            })
+            await actorCore.attach(pasteboard: pb)
+            await actorCore.start()
+            await actorCore.tick()
+        }
+        _ = until { self.snapshot().online }
     }
-    func copy(_ text: String) { pasteboard.copy(text); core.tick() }
-    func stop() { core.stop() }
+    func snapshot() -> AgentSnapshot {
+        let actorCore = core
+        return runSync { await actorCore.snapshot() }
+    }
+    func copy(_ text: String) {
+        pasteboard.copy(text)
+        let actorCore = core
+        runSync { await actorCore.tick() }
+    }
+    func retryNow() {
+        let actorCore = core
+        runSync { await actorCore.retryNow() }
+    }
+    func stop() {
+        let actorCore = core
+        runSync { await actorCore.stop() }
+    }
 }
 
-print("== 真实提交才报成功")
+print("== 真实提交才报成功与免鉴权健康检查不发 Key")
 TestNAS.respond("/api/v1/health", ["ok": true])
 TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "accepted", "item_id": hex, "download_status": "queued"])
 let confirmedAgent = TestAgent()
+check(TestNAS.header(for: "/api/v1/health", name: "X-API-Key") == nil, "免鉴权 /api/v1/health 绝不携带 X-API-Key")
 confirmedAgent.copy(magnet)
 check(until { confirmedAgent.notices.contains { $0.title == "已添加到下载中心" } }, "确认提交后才通知添加成功")
 check(confirmedAgent.notices.allSatisfy { !$0.body.contains(hex) && !$0.body.contains("Movie") }, "系统通知隐藏磁力和文件名")
+check(TestNAS.header(for: "/api/v1/ingest", name: "X-API-Key") == "fake-key", "写接口 /api/v1/ingest 正确携带 X-API-Key")
 confirmedAgent.stop()
+
+print("== P1-20 404 僵尸任务自动收敛出队")
+let zombieJobID = "zombie-404-job"
+TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "accepted", "job_id": zombieJobID])
+TestNAS.respond("/api/v1/jobs/\(zombieJobID)", ["detail": "not found"], code: 404)
+let zombieAgent = TestAgent(dir: tempDir("zombie-404"))
+zombieAgent.copy("https://example.com/gone")
+check(until { zombieAgent.snapshot().lastSentAt != nil }, "僵尸测试任务入队跟踪")
+check(until({ zombieAgent.store.jobs.isEmpty }, timeout: 4), "服务端返回 404 后自动出队停止僵尸轮询")
+zombieAgent.stop()
 
 print("== 网页重启续查与部分失败")
 let jobID = "test-job"
@@ -247,7 +440,7 @@ TestNAS.respond("/api/v1/jobs/\(jobID)", ["job_id": jobID, "status": "running"])
 let trackingDir = tempDir("restart-job")
 let webAgent = TestAgent(dir: trackingDir)
 webAgent.copy("https://example.com/private?token=secret")
-check(until { webAgent.core.snapshot().lastSentAt != nil }, "网页接收并保存后续跟踪")
+check(until { webAgent.snapshot().lastSentAt != nil }, "网页接收并保存后续跟踪")
 check(!webAgent.notices.contains { $0.title == "已添加到下载中心" }, "网页接收不冒充提交")
 webAgent.stop()
 TestNAS.respond("/api/v1/jobs/\(jobID)", ["job_id": jobID, "status": "done", "found": 2,
@@ -273,16 +466,16 @@ TestNAS.respond("/api/v1/ingest", ["detail": "https://private.test/token=secret"
 let retryAgent = TestAgent()
 retryAgent.copy(magnet)
 check(until { retryAgent.notices.contains { $0.body.contains("自动重试") } }, "临时失败保留队列并告知自动重试")
-check(retryAgent.core.snapshot().queueCount == 1, "HTTP503 不出队")
-check(!(retryAgent.core.snapshot().lastError ?? "").contains("secret"), "原始错误不进入状态文案")
+check(retryAgent.snapshot().queueCount == 1, "HTTP503 不出队")
+check(!(retryAgent.snapshot().lastError ?? "").contains("secret"), "原始错误不进入状态文案")
 let beforeRetry = retryAgent.notices.count
-retryAgent.core.retryNow()
+retryAgent.retryNow()
 _ = until({ retryAgent.store.entries.first?.attempts == 2 })
 check(retryAgent.notices.count == beforeRetry, "同一故障重复重试不刷通知")
 TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "duplicate", "item_id": hex, "download_status": "queued"])
-retryAgent.core.retryNow()
+retryAgent.retryNow()
 check(until({ retryAgent.notices.contains { $0.title.contains("恢复") || $0.body.contains("恢复") } }, timeout: 8), "有积压才通知恢复并补发")
-check(retryAgent.core.snapshot().queueCount == 0, "恢复后真正补发成功")
+check(retryAgent.snapshot().queueCount == 0, "恢复后真正补发成功")
 retryAgent.stop()
 let unconfiguredAgent = TestAgent(key: " ")
 unconfiguredAgent.copy(magnet)
@@ -290,7 +483,7 @@ check(until { unconfiguredAgent.notices.contains { $0.destination == "settings" 
 unconfiguredAgent.stop()
 let duplicateAgent = TestAgent()
 duplicateAgent.copy(magnet)
-_ = until { duplicateAgent.core.snapshot().lastSentAt != nil }
+_ = until { duplicateAgent.snapshot().lastSentAt != nil }
 duplicateAgent.copy(magnet)
 check(until({ duplicateAgent.notices.contains { $0.title.contains("本地重复") || $0.body.contains("本地重复") } }, timeout: 8), "本地去重也解释没有再次上报")
 duplicateAgent.stop()

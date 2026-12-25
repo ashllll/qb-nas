@@ -113,7 +113,7 @@ def test_reload_rules_uses_updated_keyword_file(tmp_path):
         encoding="utf-8",
     )
 
-    assert clf.reload_rules() == {"status": "reloaded", "rules_reloaded": 2}
+    assert clf.reload_rules() == {"status": "reloaded", "rules_reloaded": 1}
     assert clf.classify_one("OldKey.Release")["category"] == "其他"
     assert clf.classify_one("NewKey.Release")["category"] == "游戏"
 
@@ -136,7 +136,7 @@ def test_reload_failure_keeps_old_keywords(tmp_path):
 
     assert result == {
         "status": "failed",
-        "rules_reloaded": 1,
+        "rules_reloaded": 0,
         "failed_rules": ["KeywordRule"],
     }
     assert clf.classify_one("OldKey.Release")["category"] == "电影"
@@ -159,7 +159,7 @@ def test_reload_after_fix_applies_new_keywords(tmp_path):
     _write_keyword_file(
         rules_file, [{"keyword": "NewKey", "category": "游戏", "save_path": "游戏"}]
     )
-    assert clf.reload_rules() == {"status": "reloaded", "rules_reloaded": 2}
+    assert clf.reload_rules() == {"status": "reloaded", "rules_reloaded": 1}
     assert clf.classify_one("NewKey.Release")["category"] == "游戏"
     assert clf.classify_one("OldKey.Release")["category"] == "其他"
 
@@ -174,7 +174,7 @@ def test_reload_with_empty_keywords_clears_old_rules(tmp_path):
     assert clf.classify_one("OldKey.Release")["category"] == "电影"
 
     _write_keyword_file(rules_file, [])
-    assert clf.reload_rules() == {"status": "reloaded", "rules_reloaded": 2}
+    assert clf.reload_rules() == {"status": "reloaded", "rules_reloaded": 1}
     assert clf.classify_one("OldKey.Release")["category"] == "其他"
 
 

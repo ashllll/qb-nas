@@ -29,9 +29,13 @@ services:
     stop_grace_period: 20s
     # 容器层只读：配置在结构上不可能再落进镜像层（「重建即丢」这条根因被堵死）。
     # 可写面只有三个卷 + /tmp：/config（配置）、/data（SQLite）、/logs（可选日志文件）。
+    # 若开启 WITH_BROWSER=1（启用 Playwright Chromium），建议将 /tmp 调至 256m 并添加 shm_size: "256m"，
+    # 且可在同 Compose 网络加挂 Stripe smokescreen 侧车并在 config/.env 配置 CRAWLER_EGRESS_PROXY
+    # （若 NAS 启用 CRAWLER_ALLOW_FAKE_IP=1，须给 smokescreen 传 --allow-range=198.18.0.0/15）。
     read_only: true
+    shm_size: "256m"
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=256m,mode=1777
     security_opt:
       - no-new-privileges:true
     environment:
@@ -39,6 +43,7 @@ services:
       SERVICE_HOST: 0.0.0.0
       SERVICE_PORT: "8899"
       STORE_DB_PATH: /data/magnet_items.db
+      APP_ROOT: /app
       # 配置文件的指针（不是配置值本身）：容器读它，界面保存也写它
       ENV_FILE: /config/.env
       # 只影响日志与容器内本地钟；数据/接口时间戳一律 UTC-aware（约定 §1）

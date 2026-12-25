@@ -1,16 +1,22 @@
 """
 SiteAuth — 站点 Cookie 注入与自动登录支持。
 
-从 .env SITE_COOKIES 读取站点 cookie，注入到 Scrapling 浏览器会话。
+使用 Pydantic TypeAdapter(dict[str, str]) 校验 JSON 结构，使用标准库
+http.cookies.SimpleCookie 解析 Cookie，畸形项记告警跳过不打挂启动，
+并补齐安全的浏览器默认标志（secure / httpOnly / sameSite）。
 """
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
+from http.cookies import CookieError, SimpleCookie
+
+from pydantic import TypeAdapter, ValidationError
 
 log = logging.getLogger(__name__)
+
+_SITE_COOKIES_ADAPTER: TypeAdapter[dict[str, str]] = TypeAdapter(dict[str, str])
 
 
 @dataclass(frozen=True)
@@ -35,16 +41,27 @@ class SiteAuth:
 
 
 def parse_site_cookies(raw: str) -> dict[str, str]:
-    """解析 SITE_COOKIES JSON 配置。"""
-    try:
-        return json.loads(raw) if raw and raw.strip() else {}
-    except json.JSONDecodeError:
-        log.warning("SITE_COOKIES JSON 解析失败")
+    """用 Pydantic TypeAdapter(dict[str, str]) 严格校验 SITE_COOKIES JSON 结构。"""
+    if not raw or not isinstance(raw, str) or not raw.strip():
         return {}
+    try:
+        parsed = _SITE_COOKIES_ADAPTER.validate_json(raw)
+    except ValidationError:
+        log.warning("SITE_COOKIES JSON 解析或类型校验失败（需为 {域名: Cookie串} 映射）")
+        return {}
+    clean: dict[str, str] = {}
+    for domain, cookie_str in parsed.items():
+        d = domain.strip()
+        c = cookie_str.strip()
+        if not d or not c or any(ord(ch) < 32 or ord(ch) == 127 for ch in d + c):
+            log.warning("SITE_COOKIES 跳过畸形域名项：%r", domain[:64])
+            continue
+        clean[d] = c
+    return clean
 
 
 def build_browser_cookies(site_cookies: dict[str, str]) -> list[dict]:
-    """Build all configured site cookies in Playwright format."""
+    """Build all configured site cookies in Playwright format with safe defaults."""
     cookies: list[dict] = []
     for domain, cookie_str in site_cookies.items():
         if not domain or not cookie_str:
@@ -54,23 +71,41 @@ def build_browser_cookies(site_cookies: dict[str, str]) -> list[dict]:
 
 
 def _parse_cookie_string(raw: str, domain: str) -> list[dict]:
-    """将 Cookie 字符串解析为 Playwright 格式的 cookie 列表。"""
+    """基于标准库 SimpleCookie 解析 Cookie 串，并为每个 Cookie 补齐安全标志。"""
+    jar = SimpleCookie()
+    try:
+        jar.load(raw)
+    except CookieError:
+        # 兼容部分站点含非标准字符的 Cookie 值：逐段容错解析
+        jar = SimpleCookie()
+        for segment in raw.split(";"):
+            segment = segment.strip()
+            if "=" not in segment:
+                continue
+            try:
+                jar.load(segment)
+            except CookieError:
+                name, _, value = segment.partition("=")
+                name = name.strip()
+                value = value.strip()
+                if name and not any(ch.isspace() for ch in name):
+                    jar[name] = value
+
+    is_local = domain.lstrip(".").lower() in {"localhost", "127.0.0.1", "::1"}
     result: list[dict] = []
-    for item in raw.split(";"):
-        item = item.strip()
-        if "=" not in item:
-            continue
-        name, _, value = item.partition("=")
-        name = name.strip()
-        value = value.strip()
-        if not name:
+    for name, morsel in jar.items():
+        clean_name = name.strip()
+        if not clean_name:
             continue
         result.append(
             {
-                "name": name,
-                "value": value,
+                "name": clean_name,
+                "value": morsel.value,
                 "domain": domain,
                 "path": "/",
+                "secure": not is_local,
+                "httpOnly": True,
+                "sameSite": "Lax",
             }
         )
     return result

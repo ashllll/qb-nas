@@ -39,10 +39,17 @@ def test_frontend_handles_crawl_error_and_sends_ws_heartbeat():
     # error 分支兼容 msg/message 字段；crawl_error 对嵌套 dict 的 msg 做类型守卫
     assert "msg.msg || msg.message" in app_js
     assert 'typeof msg.msg === "string"' in app_js
-    # 30s 心跳：发送文本 ping（连接级闭包 sock）并在 onclose 清理
+    # ReconnectingWebSocket（partysocket/ws）且禁队列防 ping 抢跑 auth 首帧
+    assert "ReconnectingWebSocket" in app_js
+    assert "maxEnqueuedMessages: 0" in app_js
+    assert "connectionTimeout: 10000" in app_js
+    # 30s 心跳：发送文本 ping（仅认证后）并在 close/reconnect 清理
     assert 'sock.send("ping")' in app_js
     assert "30000" in app_js
     assert "clearInterval(heartbeatTimer)" in app_js
+    # P3-3：下载异常兜底使用统一 "warn" 级别（对齐 styles.css .log-msg.warn）
+    assert 'level === "warn"' in app_js
+    assert '下载中心状态异常，请在下载中心中检查该任务 · ${name}`, "warn"' in app_js
 
 
 def test_frontend_handles_crawl_progress_event():

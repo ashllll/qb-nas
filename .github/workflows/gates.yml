@@ -22,30 +22,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@0c5e2b8115b80b4c7c5ddf6ffdd634974642d182 # v5.4.1
         with:
-          python-version-file: ".python-version"
-          cache: pip
-          cache-dependency-path: requirements.txt
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
-      # 项目脚本（scripts/run-python.cjs、npm run check）固定用仓库内 .venv；
-      # CI 也建 .venv，保证测试里的启动器用例与本地同构。
-      - name: Install dependencies
-        run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install -r requirements.txt
-          # requirements.txt holds runtime deps only; the gate tools live in the pyproject dev extra.
-          .venv/bin/pip install ruff==0.15.21 pytest pytest-asyncio pytest-cov
-          .venv/bin/pip install uv
+      - name: Sync locked environment (.venv, Python 3.11 + dev + browser)
+        run: uv sync --python 3.11 --extra dev --extra browser --locked
 
-      - name: Install Playwright browser
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+
+      - name: Install Playwright Chromium
         run: .venv/bin/python -m playwright install --with-deps chromium
 
       - name: uv lock --check
-        run: .venv/bin/uv lock --check
+        run: uv lock --check
 
       - name: ruff check
         run: .venv/bin/ruff check magnet_harvester tests
@@ -53,38 +51,121 @@ jobs:
       - name: ruff format --check
         run: .venv/bin/ruff format --check magnet_harvester tests
 
-      # fail_under=79 在 pyproject.toml，pytest-cov 会按该配置卡阈值，与 npm run check 同构。
-      - name: pytest
+      - name: pip-audit (dependency vulnerability scan)
+        # orjson (scrapling 传递依赖) 上游尚无修复版本，显式豁免无修复版通告并保留其他漏洞阻断
+        run: >
+          uvx pip-audit --no-deps --disable-pip -r requirements.txt
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
+
+      - name: ShellCheck deploy & workflow scripts
+        run: |
+          shellcheck -S warning \
+            deploy/install.sh \
+            deploy/uninstall.sh \
+            deploy/verify.sh \
+            deploy/打包-导入包.sh \
+            scripts/preflight.sh \
+            scripts/worktree.sh \
+            mac_agent/build.sh
+
+      - name: pytest (coverage >= 79%)
         run: .venv/bin/python -m pytest tests -q --cov --cov-report=term-missing
 
   docker-build:
     name: docker-build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Build image
-        run: >
-          docker build
-          -f deploy/docker/Dockerfile
-          --build-arg GIT_COMMIT=${{ github.sha }}
-          -t qb-nas-center:ci
-          .
+      - name: Hadolint Dockerfile
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
+        with:
+          dockerfile: deploy/docker/Dockerfile
+          failure-threshold: warning
 
-      - name: Import the app inside the image
-        run: docker run --rm qb-nas-center:ci python -c "import magnet_harvester.main; print('ok')"
+      - name: Set up QEMU (for multi-arch builds)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Build & smoke-test image (WITH_BROWSER=0)
+        run: |
+          docker build \
+            -f deploy/docker/Dockerfile \
+            --build-arg WITH_BROWSER=0 \
+            --build-arg GIT_COMMIT=${{ github.sha }} \
+            -t qb-nas-center:ci-http \
+            .
+          docker run --rm qb-nas-center:ci-http python -c "
+          import importlib.metadata
+          import magnet_harvester.main
+          from magnet_harvester.api.pages import STATIC_DIR
+          from magnet_harvester.classifier.keyword_recognizer import KEYWORD_FILE
+          from magnet_harvester.version import get_version
+          assert STATIC_DIR.exists(), f'missing {STATIC_DIR}'
+          assert KEYWORD_FILE.exists(), f'missing {KEYWORD_FILE}'
+          ver = importlib.metadata.version('magnet-harvester')
+          assert ver == get_version(), f'{ver} != {get_version()}'
+          print('WITH_BROWSER=0 ok:', ver)
+          "
+
+      - name: Build & smoke-test image (WITH_BROWSER=1)
+        run: |
+          docker build \
+            -f deploy/docker/Dockerfile \
+            --build-arg WITH_BROWSER=1 \
+            --build-arg GIT_COMMIT=${{ github.sha }} \
+            -t qb-nas-center:ci-browser \
+            .
+          docker run --rm qb-nas-center:ci-browser python -c "
+          import importlib.metadata
+          import playwright.async_api
+          import magnet_harvester.main
+          from magnet_harvester.api.pages import STATIC_DIR
+          from magnet_harvester.classifier.keyword_recognizer import KEYWORD_FILE
+          assert STATIC_DIR.exists() and KEYWORD_FILE.exists()
+          print('WITH_BROWSER=1 ok:', importlib.metadata.version('magnet-harvester'))
+          "
+
+      - name: Publish multi-arch image to GHCR on main push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            WITH_BROWSER=0
+            GIT_COMMIT=${{ github.sha }}
 
   mac-agent:
-    name: mac-agent-selftest
+    name: mac-agent-swiftpm
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Compile and run pure-logic selftests
+      - name: Cache SwiftPM packages & build artifacts
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            mac_agent/.build
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('mac_agent/Package.swift', 'mac_agent/Package.resolved') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+
+      - name: Build QBNASCore, QBNASAgent (Sources/App), and run QBNASSelftest
+        working-directory: mac_agent
         run: |
-          cd mac_agent
-          mkdir -p build
-          swiftc -O -swift-version 5 Sources/Core/*.swift Sources/Tests/main.swift -o build/selftest
-          ./build/selftest
+          swift build
+          swift run QBNASSelftest

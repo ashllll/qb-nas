@@ -14,6 +14,8 @@ from fastapi import Request
 from magnet_harvester.config import Aria2Config, Settings, settings as default_settings
 
 if TYPE_CHECKING:
+    from magnet_harvester.db import SQLiteDatabase
+    from magnet_harvester.services.probe import CachedProbe
     from magnet_harvester.services.trackers import TrackerService
     from magnet_harvester.store import ItemStore
     from magnet_harvester.bus import MessageBus
@@ -51,8 +53,12 @@ class UserActionExecutorLike(Protocol):
     async def download(
         self, hashes: list[str], *, task_name: str = "download_selected"
     ) -> dict: ...
+    async def download_filtered(
+        self, item_filter, *, task_name: str = "download_filtered"
+    ) -> dict: ...
     async def download_pending(self) -> dict: ...
     async def reclassify(self, hashes: list[str]) -> dict: ...
+    async def reclassify_filtered(self, item_filter) -> dict: ...
     async def manually_reclassify(self, hash_prefix: str, category: str) -> dict: ...
     async def clear_items(self) -> dict: ...
     async def remove_item(self, hash_key: str) -> bool: ...
@@ -109,9 +115,9 @@ class IngestServiceLike(Protocol):
     async def resume_pending(self) -> int: ...
     async def shutdown(self) -> None: ...
     async def retry_job(self, job_id: str) -> dict: ...
-    def list_jobs(self, *, limit: int = 20, status: str | None = None) -> list[dict]: ...
-    def job_counts(self) -> dict: ...
-    def get_job(self, job_id: str) -> dict | None: ...
+    async def list_jobs(self, *, limit: int = 20, status: str | None = None) -> list[dict]: ...
+    async def job_counts(self) -> dict: ...
+    async def get_job(self, job_id: str) -> dict | None: ...
     async def status_snapshot(self, *, jobs_limit: int = 10) -> dict: ...
 
 
@@ -133,8 +139,12 @@ class ItemQueryLike(Protocol):
         *,
         category: str | None = None,
         status: str = "all",
+        status_bucket: str | None = None,
+        q: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        order: str = "name",
+        cursor: str | None = None,
     ) -> dict: ...
     async def search_items(self, *, query: str, limit: int = 20) -> dict: ...
 
@@ -168,7 +178,7 @@ class AppServices:
 
 @dataclass
 class RuntimeState:
-    """运行时协调层：生命周期、热替换、错误处理。"""
+    """运行时协调层：生命周期、热替换、错误处理与共享数据库连接。"""
 
     api_key: str = ""
     stats: StatsTracker | None = None
@@ -176,6 +186,8 @@ class RuntimeState:
     error_handler: ErrorHandlerLike | None = None
     qbit_sync: QBitSyncLike | None = None
     qbit_runtime: QBitRuntimeLike | None = None
+    db: SQLiteDatabase | None = None
+    qbit_probe: CachedProbe | None = None
 
 
 # ── AppContext — semantic container root ─────────
@@ -201,24 +213,20 @@ class AppContext:
             pipeline=self.core.pipeline,
             qbit_sync=self.runtime.qbit_sync,
             observability=self.app_services.observability,
+            qbit_probe=self.runtime.qbit_probe,
             on_qbit_replaced=lambda new_qbit: setattr(self.core, "qbit", new_qbit),
         )
 
 
 @dataclass
 class QBitReplacementTarget:
-    """热替换下载器客户端所需的最窄依赖集合。
-
-    字段说明：
-    - qbit: 当前生效的下载器客户端（替换操作从它回滚）。
-    - pipeline / qbit_sync / observability: 需要对齐新客户端的运行时依赖。
-    - on_qbit_replaced: 可选回调，替换成功后写回主容器（如 core.qbit）。
-    """
+    """热替换下载器客户端所需的最窄依赖集合。"""
 
     qbit: QBitClientLike | None = None
     pipeline: HarvestPipeline | None = None
     qbit_sync: QBitSyncLike | None = None
     observability: ObservabilityLike | None = None
+    qbit_probe: CachedProbe | None = None
     on_qbit_replaced: Callable[[QBitClientLike], None] | None = None
 
 
@@ -273,7 +281,7 @@ class QBitRuntime:
             return {"status": "failed", "connected": False}
 
         try:
-            persist(candidate)
+            await asyncio.to_thread(persist, candidate)
         except OSError:
             await new_qbit.close()
             raise
@@ -286,7 +294,7 @@ class QBitRuntime:
             await new_qbit.close()
             if old_config is not None:
                 try:
-                    persist(old_config)
+                    await asyncio.to_thread(persist, old_config)
                     commit(old_config)
                 except OSError:
                     log.exception("热替换失败后回滚下载器配置持久化失败")
@@ -295,6 +303,10 @@ class QBitRuntime:
             raise RuntimeError("热替换下载器客户端失败") from exc
 
         commit(candidate)
+        if self.target.qbit_probe is not None:
+            invalidate = getattr(self.target.qbit_probe, "invalidate", None)
+            if callable(invalidate):
+                invalidate()
         # 新配置和依赖已共同提交；旧连接清理被取消时不能再回滚或关闭当前客户端。
         await self._close_replaced_client(old_qbit, new_qbit)
         return {"status": "ok", "connected": True}

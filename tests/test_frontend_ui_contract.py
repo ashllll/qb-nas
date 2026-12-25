@@ -19,22 +19,34 @@ from playwright.async_api import async_playwright
 
 WS_STUB = """
 window.__ws = { urls: [], sent: [], closed: [], last: null };
-window.WebSocket = class {
+window.WebSocket = class extends EventTarget {
+  static CONNECTING = 0;
   static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
   constructor(url) {
+    super();
+    this.url = url;
     window.__ws.urls.push(url);
     window.__ws.last = this;
     this.readyState = 0;
     setTimeout(() => {
+      if (this.readyState !== 0) return;
       this.readyState = 1;
-      this.onopen?.();
+      const ev = new Event("open");
+      this.onopen?.(ev);
+      this.dispatchEvent(ev);
     }, 0);
   }
   send(data) { window.__ws.sent.push(data); }
   close(code = 1000, reason = "") {
     window.__ws.closed.push([code, reason]);
     this.readyState = 3;
-    this.onclose?.({ code, reason });
+    const ev = typeof CloseEvent === "function"
+      ? new CloseEvent("close", { code, reason })
+      : Object.assign(new Event("close"), { code, reason });
+    this.onclose?.(ev);
+    this.dispatchEvent(ev);
   }
 };
 """
@@ -343,7 +355,7 @@ async def test_ws_frame_carries_no_key_and_4401_stops_reconnect(static_server_ur
         await page.evaluate(
             """
             () => {
-              window.__ws.last.onclose({code: 4401, reason: 'api_key_missing'});
+              window.__ws.last.close(4401, 'api_key_missing');
             }
             """
         )

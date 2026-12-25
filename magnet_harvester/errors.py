@@ -1,4 +1,4 @@
-"""统一错误处理模块"""
+"""统一错误处理模块（P3-1）：作为标准 logging.Handler 挂载，防递归且深拷贝防竞态。"""
 
 from __future__ import annotations
 
@@ -52,15 +52,56 @@ class ErrorRecord:
             "category": self.category.value,
             "severity": self.severity.value,
             "message": self.message,
-            "details": self.details,
+            "details": copy.deepcopy(self.details),
             "timestamp": self.timestamp.isoformat(),
             "count": self.count,
             "resolved": self.resolved,
         }
 
 
-class ErrorHandler:
-    def __init__(self):
+def _category_from_logger_name(name: str) -> ErrorCategory:
+    low = (name or "").lower()
+    if any(k in low for k in ("crawl", "page_fetch", "site_walker", "dynamic_page", "magnet")):
+        return ErrorCategory.CRAWLER
+    if "classifier" in low:
+        return ErrorCategory.CLASSIFIER
+    if any(k in low for k in ("store", "jobs", "db")):
+        return ErrorCategory.STORAGE
+    if "config" in low:
+        return ErrorCategory.CONFIG
+    if any(k in low for k in ("aria2", "qbit", "http", "tracker", "websocket", "sync")):
+        return ErrorCategory.NETWORK
+    return ErrorCategory.UNKNOWN
+
+
+def _severity_from_levelno(levelno: int) -> ErrorSeverity:
+    if levelno >= logging.CRITICAL:
+        return ErrorSeverity.CRITICAL
+    if levelno >= logging.ERROR:
+        return ErrorSeverity.ERROR
+    if levelno >= logging.WARNING:
+        return ErrorSeverity.WARNING
+    if levelno >= logging.INFO:
+        return ErrorSeverity.INFO
+    return ErrorSeverity.DEBUG
+
+
+def _format_exception_tb(exc: BaseException | None) -> Optional[str]:
+    if exc is None:
+        return None
+    formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+    return formatted or None
+
+
+class ErrorHandler(logging.Handler):
+    """结构化错误收集器（标准 logging.Handler 子类，默认只收集 WARNING 及以上日志）。
+
+    ``__init__`` 不自动挂载到根 logger，避免单测实例间互相串扰；
+    应用运行期由 ``AppRuntime.start()`` 挂载、``AppRuntime.stop()`` 显式卸载。
+    """
+
+    def __init__(self, level: int = logging.WARNING):
+        super().__init__(level=level)
         self._errors: dict[str, ErrorRecord] = {}
         self._max_errors = 1000
         self._lock = threading.Lock()
@@ -74,6 +115,40 @@ class ErrorHandler:
             key += ":" + ":".join(detail_parts)
         return hashlib.sha256(key.encode()).hexdigest()[:12]
 
+    def _store(
+        self,
+        category: ErrorCategory,
+        severity: ErrorSeverity,
+        message: str,
+        details: dict[str, object] | None = None,
+        tb_text: Optional[str] = None,
+    ) -> ErrorRecord:
+        copied_details = copy.deepcopy(details) if details else {}
+        error_id = self._generate_error_id(category, message, copied_details)
+        with self._lock:
+            if error_id in self._errors:
+                record = self._errors[error_id]
+                record.count += 1
+                record.details.update(copied_details)
+                record.timestamp = utc_now()
+                # BUG-26: 只在第一次出现时记录 traceback，重复时不覆盖
+                if tb_text and record.traceback is None:
+                    record.traceback = tb_text
+            else:
+                record = ErrorRecord(
+                    error_id=error_id,
+                    category=category,
+                    severity=severity,
+                    message=message,
+                    details=copied_details,
+                    traceback=tb_text,
+                )
+                self._errors[error_id] = record
+
+                if len(self._errors) > self._max_errors:
+                    self._cleanup_old_errors()
+            return copy.deepcopy(record)
+
     def record(
         self,
         category: ErrorCategory,
@@ -82,42 +157,38 @@ class ErrorHandler:
         details: dict[str, object] | None = None,
         exc: Optional[Exception] = None,
     ) -> str:
-        error_id = self._generate_error_id(category, message, details)
+        tb_text = _format_exception_tb(exc)
+        stored = self._store(category, severity, message, details, tb_text)
 
-        with self._lock:
-            if error_id in self._errors:
-                record = self._errors[error_id]
-                record.count += 1
-                record.details.update(details or {})
-                record.timestamp = utc_now()
-                # BUG-26: 只在第一次出现时记录 traceback，重复时不覆盖
-                if exc and record.traceback is None:
-                    record.traceback = traceback.format_exc()
-            else:
-                record = ErrorRecord(
-                    error_id=error_id,
-                    category=category,
-                    severity=severity,
-                    message=message,
-                    details=details or {},
-                    traceback=traceback.format_exc() if exc else None,
-                )
-                self._errors[error_id] = record
-
-                if len(self._errors) > self._max_errors:
-                    self._cleanup_old_errors()
-
+        # 附带 _error_handler_internal 防重入标记，杜绝挂载到 logger 后无限递归与双计
+        internal_extra = {"details": stored.details, "_error_handler_internal": True}
         if severity == ErrorSeverity.ERROR:
-            log.error(
-                f"Error [{record.error_id}]: {record.message}", extra={"details": record.details}
-            )
+            log.error("Error [%s]: %s", stored.error_id, stored.message, extra=internal_extra)
         elif severity == ErrorSeverity.CRITICAL:
             log.critical(
-                f"Critical error [{record.error_id}]: {record.message}",
-                extra={"details": record.details},
+                "Critical error [%s]: %s", stored.error_id, stored.message, extra=internal_extra
             )
 
-        return error_id
+        return stored.error_id
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """标准 logging.Handler 入口：过滤自身内部日志防递归，收口 WARNING+ 日志到内存错误表。"""
+        if getattr(record, "_error_handler_internal", False) or record.name == __name__:
+            return
+        try:
+            message = record.getMessage()
+            category = _category_from_logger_name(record.name)
+            severity = _severity_from_levelno(record.levelno)
+            tb_text: Optional[str] = None
+            if record.exc_info and record.exc_info[1] is not None:
+                tb_text = "".join(traceback.format_exception(*record.exc_info)).strip() or None
+            details: dict[str, object] = {"logger": record.name}
+            extra_details = getattr(record, "details", None)
+            if isinstance(extra_details, dict):
+                details.update(extra_details)
+            self._store(category, severity, message, details, tb_text)
+        except Exception:
+            self.handleError(record)
 
     def _cleanup_old_errors(self):
         """调用方必须已持有 self._lock"""
@@ -132,7 +203,7 @@ class ErrorHandler:
         limit: int = 50,
     ) -> List[ErrorRecord]:
         with self._lock:
-            errors = [copy.copy(e) for e in self._errors.values()]
+            errors = [copy.deepcopy(e) for e in self._errors.values()]
         if category:
             errors = [e for e in errors if e.category == category]
         if severity:
@@ -143,8 +214,8 @@ class ErrorHandler:
     def get_error_stats(self) -> dict:
         with self._lock:
             records = list(self._errors.values())
-        by_category = {}
-        by_severity = {}
+        by_category: dict[str, int] = {}
+        by_severity: dict[str, int] = {}
         for record in records:
             cat = record.category.value
             sev = record.severity.value
@@ -161,4 +232,4 @@ class ErrorHandler:
         with self._lock:
             count = len(self._errors)
             self._errors.clear()
-        log.info(f"已清理 {count} 个错误记录")
+        log.info("已清理 %d 个错误记录", count, extra={"_error_handler_internal": True})

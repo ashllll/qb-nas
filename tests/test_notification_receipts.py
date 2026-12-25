@@ -111,7 +111,7 @@ async def test_job_counts_confirmed_unique_items_separately_from_library(tmp_pat
     try:
         created = await service.ingest_url(ROOT_URL, source=source, auto_start=False)
         await service._run_job(created["job_id"])
-        job = service.get_job(created["job_id"])
+        job = await service.get_job(created["job_id"])
         assert job["added"] == 1
         assert job["duplicates"] == 1
         assert job["submitted"] == (1 if source == "mac" else 0)
@@ -140,7 +140,7 @@ async def test_partial_failure_retains_earlier_receipt_and_error(tmp_path):
     try:
         created = await service.ingest_url(ROOT_URL, auto_start=False)
         await service._run_job(created["job_id"])
-        result = service.get_job(created["job_id"])
+        result = await service.get_job(created["job_id"])
         assert result["status"] == "error"
         assert result["submitted"] == 1
         assert "桥接不可用" in result["reason"]
@@ -160,7 +160,7 @@ async def test_no_result_and_page_errors_never_prove_submission(tmp_path, events
     try:
         created = await service.ingest_url(ROOT_URL, auto_start=False)
         await service._run_job(created["job_id"])
-        result = service.get_job(created["job_id"])
+        result = await service.get_job(created["job_id"])
         assert result["status"] == "done"
         assert result["submitted"] == 0
         assert result["submission_unknown"] is False
@@ -197,7 +197,7 @@ async def test_reopened_job_keeps_unique_receipts_across_resume_and_retry(
     try:
         assert await restarted.resume_pending() == 1
         await new_manager.drain()
-        result = restarted.get_job(created["job_id"])
+        result = await restarted.get_job(created["job_id"])
         assert result["submitted"] == 2
         assert result["added"] == 1  # Existing counters remain per-attempt library counts.
         assert result["duplicates"] == 1

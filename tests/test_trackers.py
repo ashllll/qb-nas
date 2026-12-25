@@ -100,6 +100,7 @@ async def test_missing_cache_and_persist_failure(tmp_path, monkeypatch):
         (500, "", False),
         (200, "x" * 262145, False),
     ],
+    ids=["ok", "html-body", "redirect-302", "http-500", "oversized-body"],
 )
 async def test_fixed_source_fetch_validation(tmp_path, monkeypatch, status, text, success):
     original = httpx.AsyncClient

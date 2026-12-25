@@ -85,7 +85,13 @@
   }
 
   class ApiError extends Error {
-    constructor({ status = 0, code = "", detail = "", hint = "", cause = null } = {}) {
+    constructor({
+      status = 0,
+      code = "",
+      detail = "",
+      hint = "",
+      cause = null,
+    } = {}) {
       super(detail || "请求失败");
       this.name = "ApiError";
       this.status = status;
@@ -101,18 +107,25 @@
 
     /* 持久化到日志/界面标题时用，绝不带 key */
     describe() {
-      const head = this.status ? `HTTP ${this.status} · ${this.code}` : this.code;
-      return this.hint ? `${this.message}（${head}；${this.hint}）` : `${this.message}（${head}）`;
+      const head = this.status
+        ? `HTTP ${this.status} · ${this.code}`
+        : this.code;
+      return this.hint
+        ? `${this.message}（${head}；${this.hint}）`
+        : `${this.message}（${head}）`;
     }
   }
 
   class MagnetApiClient {
-    constructor({ onUnauthorized = () => {}, onNetworkError = () => {}, timeoutMs = 10000 } = {}) {
+    constructor({
+      onUnauthorized = () => {},
+      onNetworkError = () => {},
+      timeoutMs = 10000,
+    } = {}) {
       this.onUnauthorized = onUnauthorized;
       this.onNetworkError = onNetworkError;
       this.timeoutMs = timeoutMs;
       this.requestCount = 0;
-      this.lastRequestAt = 0;
     }
 
     /* N23：浏览器零密钥。这里没有 getKey/setKey，也不碰任何浏览器存储：
@@ -121,8 +134,25 @@
       return { ...extra };
     }
 
-    /* 网络层失败统一出口：超时与连不上分开说，页面不会把「NAS 卡住」画成「网络断了」。 */
-    _networkError(cause, timedOut, timeoutMs) {
+    /* 网络层失败统一出口：区分调用方主动取消、单请求超时与真实网络离线。 */
+    _networkError(
+      cause,
+      {
+        callerAborted = false,
+        timedOut = false,
+        timeoutMs = 0,
+        reportNetworkError = true,
+      } = {}
+    ) {
+      if (callerAborted && !timedOut) {
+        return new ApiError({
+          status: 0,
+          code: "aborted",
+          detail: "请求已取消",
+          hint: "",
+          cause,
+        });
+      }
       const error = new ApiError({
         status: 0,
         code: timedOut ? "request_timeout" : "network_unreachable",
@@ -132,45 +162,101 @@
           : `检查 NAS 是否在线、${global.location.host || "服务地址"} 是否可达；网络恢复后页面会自动重连。`,
         cause,
       });
-      this.onNetworkError(error);
+      if (!timedOut && reportNetworkError) {
+        this.onNetworkError(error);
+      }
       return error;
     }
 
-    async fetch(url, options = {}) {
-      const { timeoutMs = this.timeoutMs, signal, ...rest } = options;
-      const controller = new AbortController();
+    /* 组合超时信号与外部 AbortSignal：优先使用原生 AbortSignal.timeout + AbortSignal.any，
+       低版本 Safari (< 17.4) 优雅回退并在 finally 彻底卸载事件监听器杜绝泄漏。 */
+    _composeSignal(signal, timeoutMs) {
       let timedOut = false;
-      const timer =
-        timeoutMs > 0
-          ? setTimeout(() => {
-              timedOut = true;
-              controller.abort();
-            }, timeoutMs)
-          : null;
-      if (signal) {
-        if (signal.aborted) controller.abort();
-        else signal.addEventListener("abort", () => controller.abort(), { once: true });
+      const supportsNative =
+        typeof AbortSignal !== "undefined" &&
+        typeof AbortSignal.timeout === "function" &&
+        typeof AbortSignal.any === "function";
+
+      if (supportsNative && timeoutMs > 0) {
+        const timeoutSignal = AbortSignal.timeout(timeoutMs);
+        const combined = signal
+          ? AbortSignal.any([signal, timeoutSignal])
+          : timeoutSignal;
+        return {
+          signal: combined,
+          isTimedOut: () => timeoutSignal.aborted,
+          cleanup: () => {},
+        };
       }
+
+      if (!signal && !(timeoutMs > 0)) {
+        return {
+          signal: undefined,
+          isTimedOut: () => false,
+          cleanup: () => {},
+        };
+      }
+
+      const controller = new AbortController();
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort(new DOMException("Timeout", "TimeoutError"));
+        }, timeoutMs);
+      }
+      let onCallerAbort = null;
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort(signal.reason);
+        } else {
+          onCallerAbort = () => controller.abort(signal.reason);
+          signal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+      }
+      return {
+        signal: controller.signal,
+        isTimedOut: () => timedOut,
+        cleanup: () => {
+          if (timer) clearTimeout(timer);
+          if (signal && onCallerAbort) {
+            signal.removeEventListener("abort", onCallerAbort);
+          }
+        },
+      };
+    }
+
+    async fetch(url, options = {}) {
+      const {
+        timeoutMs = this.timeoutMs,
+        signal,
+        reportNetworkError = true,
+        ...rest
+      } = options;
+      this.requestCount += 1;
+      const composed = this._composeSignal(signal, timeoutMs);
       let response;
+      let text;
       try {
         response = await global.fetch(url, {
           ...rest,
           headers: this.headers(rest.headers || {}),
-          signal: controller.signal,
+          signal: composed.signal,
         });
-      } catch (cause) {
-        if (timer) clearTimeout(timer);
-        throw this._networkError(cause, timedOut, timeoutMs);
-      }
-
-      let text;
-      try {
         text = await response.text();
       } catch (cause) {
-        if (timer) clearTimeout(timer);
-        throw this._networkError(cause, timedOut, timeoutMs);
+        const isTimeout =
+          composed.isTimedOut() || (cause && cause.name === "TimeoutError");
+        const callerAborted = Boolean(signal && signal.aborted);
+        throw this._networkError(cause, {
+          callerAborted,
+          timedOut: isTimeout,
+          timeoutMs,
+          reportNetworkError,
+        });
+      } finally {
+        composed.cleanup();
       }
-      if (timer) clearTimeout(timer);
       let data = null;
       if (text) {
         try {
@@ -187,14 +273,17 @@
         let detail =
           bodyDetail ||
           (typeof body.message === "string" && body.message) ||
-          (text && !data && response.status !== 500 ? text.slice(0, 200) : "") ||
+          (text && !data && response.status !== 500
+            ? text.slice(0, 200)
+            : "") ||
           `${response.status} ${response.statusText || "请求失败"}`.trim();
         let code = String(body.code || fallback.code || "");
         let hint = body.hint || fallback.hint;
         if (response.status === 401) {
           // 旧服务端只回 "Invalid or missing API key"：对用户没有信息量，
           // 换成能说给用户听的「这台设备只读」。这是授权，不是故障。
-          const legacy = !body.code && /invalid or missing api key/i.test(bodyDetail);
+          const legacy =
+            !body.code && /invalid or missing api key/i.test(bodyDetail);
           if (!bodyDetail || legacy) detail = "这台设备当前没有写权限（只读）";
           code = body.code || "api_key_missing";
           hint =

@@ -82,6 +82,8 @@ def extract_studio(name: str) -> Optional[str]:
     同样作为分类返回，避免同类内容因白名单覆盖不全而一半归厂牌、
     一半落「其他」。纯数字或过短的前缀视为误匹配（如 "1917 19 12 25"）。
     """
+    if not isinstance(name, str):
+        return None
     # 清理常见噪音前缀；超长输入在这里就截断（规则上界之外的部分不参与判类）
     cleaned = clip_name(name.strip())
 

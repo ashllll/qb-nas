@@ -8,33 +8,7 @@
     />
     <meta name="color-scheme" content="light dark" />
     <title>Magnet Harvester</title>
-    <script>
-      /* N23：浏览器零密钥。进入页面的第一件事是清掉旧版本可能留下的钥匙：
-         只清不读（不 getItem、不解析），之后整页不再写任何浏览器存储。
-         旧版的 #key= 片段交接已作废：地址栏里若还带着片段，整段去掉，
-         不解析内容（片段本来就不会发给服务器，但也不该留在历史里）。 */
-      (function dropLegacySecrets() {
-        try {
-          /* 旧版本只写过 localStorage/sessionStorage；cookie 与 IndexedDB 从未用过，
-             这里也就不碰，免得「清理」本身变成一次存储写入。 */
-          window.localStorage.removeItem("magnet-api-key");
-          window.sessionStorage.removeItem("magnet-api-key");
-        } catch (error) {
-          /* 存储不可用：本来也没打算写 */
-        }
-        try {
-          if (window.location.hash) {
-            window.history.replaceState(
-              null,
-              "",
-              window.location.pathname + window.location.search
-            );
-          }
-        } catch (error) {
-          /* 忽略 */
-        }
-      })();
-    </script>
+    <script src="/static/boot.js"></script>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
@@ -102,7 +76,7 @@
           >
         </div>
         <div class="title-status">
-          <div class="status-chip" title="实时连接状态">
+          <div class="status-chip" id="wsChip" title="实时连接状态">
             <span class="dot checking" id="dotWs"></span
             ><span class="status-label" id="wsStatus">连接中</span>
           </div>
@@ -115,7 +89,7 @@
               class="status-chip"
               id="macChip"
               type="button"
-              onclick="toggleMacPanel()"
+              data-action="toggle-mac-panel"
               aria-expanded="false"
               aria-controls="macPanel"
               title="Mac 上报：最近一次收到的时间"
@@ -168,7 +142,7 @@
                 class="button primary full"
                 id="crawlBtn"
                 type="button"
-                onclick="startCrawl()"
+                data-action="start-crawl"
               >
                 <i data-lucide="play"></i><span>开始采集</span>
               </button>
@@ -196,7 +170,7 @@
                 class="button primary full"
                 id="torrentBtn"
                 type="button"
-                onclick="importTorrent()"
+                data-action="import-torrent"
               >
                 <i data-lucide="download"></i><span>导入并下载</span>
               </button>
@@ -209,8 +183,8 @@
                 class="stat active"
                 type="button"
                 data-status="all"
+                data-action="status-filter"
                 aria-pressed="true"
-                onclick="setStatusFilter('all')"
                 title="显示全部状态"
               >
                 <span class="stat-value" id="totalCount">0</span>
@@ -220,8 +194,8 @@
                 class="stat"
                 type="button"
                 data-status="active"
+                data-action="status-filter"
                 aria-pressed="false"
-                onclick="setStatusFilter('active')"
                 title="只看正在提交/排队的条目"
               >
                 <span class="stat-value" id="activeCount">0</span>
@@ -231,8 +205,8 @@
                 class="stat"
                 type="button"
                 data-status="paused"
+                data-action="status-filter"
                 aria-pressed="false"
-                onclick="setStatusFilter('paused')"
                 title="只看已加入下载中心、当前暂停的条目"
               >
                 <span class="stat-value" id="pausedCount">0</span>
@@ -242,8 +216,8 @@
                 class="stat"
                 type="button"
                 data-status="done"
+                data-action="status-filter"
                 aria-pressed="false"
-                onclick="setStatusFilter('done')"
                 title="只看已完成"
               >
                 <span class="stat-value" id="successCount">0</span>
@@ -253,8 +227,8 @@
                 class="stat stat-wide"
                 type="button"
                 data-status="failed"
+                data-action="status-filter"
                 aria-pressed="false"
-                onclick="setStatusFilter('failed')"
                 title="只看失败（带原因）"
               >
                 <span class="stat-value" id="errorCount">0</span>
@@ -265,11 +239,11 @@
         </div>
         <section class="activity">
           <div class="activity-head">
-            <h2 class="section-heading" style="margin: 0">活动记录</h2>
+            <h2 class="section-heading section-heading-flush">活动记录</h2>
             <button
               class="button icon-only"
               type="button"
-              onclick="clearLog()"
+              data-action="clear-log"
               title="清空活动记录"
               aria-label="清空活动记录"
             >
@@ -297,7 +271,7 @@
           <button
             class="button icon-only"
             type="button"
-            onclick="selectAllVisible()"
+            data-action="select-all-visible"
             title="选择当前结果"
             aria-label="选择当前结果"
           >
@@ -306,7 +280,7 @@
           <button
             class="button icon-only"
             type="button"
-            onclick="selectNone()"
+            data-action="select-none"
             title="取消选择"
             aria-label="取消选择"
           >
@@ -316,7 +290,7 @@
             class="button"
             id="classifyBtn"
             type="button"
-            onclick="reclassifySelected()"
+            data-action="reclassify-selected"
           >
             <i data-lucide="tags"></i><span>重新分类</span>
           </button>
@@ -324,7 +298,7 @@
             class="button primary"
             id="dlBtn"
             type="button"
-            onclick="downloadSelected()"
+            data-action="download-selected"
             disabled
           >
             <i data-lucide="download"></i><span>下载</span>
@@ -333,7 +307,7 @@
             class="button danger"
             id="clearBtn"
             type="button"
-            onclick="openClearDialog()"
+            data-action="open-clear-dialog"
             title="清空资源库（需要二次确认）"
           >
             <i data-lucide="trash-2"></i><span>清空</span>
@@ -345,92 +319,87 @@
           hidden
           role="button"
           tabindex="0"
-          onclick="setStatusFilter('all')"
-          onkeydown="
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              setStatusFilter('all');
-            }
-          "
+          data-action="status-filter"
+          data-status="all"
         ></div>
-        <nav class="filter-tabs" aria-label="资源分类">
+        <nav class="filter-tabs" id="filterTabs" aria-label="资源分类">
           <button
             class="filter-tab active"
             data-cat="all"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('all')"
           >
             全部
           </button>
           <button
             class="filter-tab"
             data-cat="电影"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('电影')"
           >
             电影
           </button>
           <button
             class="filter-tab"
             data-cat="电视剧"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('电视剧')"
           >
             电视剧
           </button>
           <button
             class="filter-tab"
             data-cat="动漫"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('动漫')"
           >
             动漫
           </button>
           <button
             class="filter-tab"
             data-cat="音乐"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('音乐')"
           >
             音乐
           </button>
           <button
             class="filter-tab"
             data-cat="游戏"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('游戏')"
           >
             游戏
           </button>
           <button
             class="filter-tab"
             data-cat="软件"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('软件')"
           >
             软件
           </button>
           <button
             class="filter-tab"
             data-cat="综艺"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('综艺')"
           >
             综艺
           </button>
           <button
             class="filter-tab"
             data-cat="纪录片"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('纪录片')"
           >
             纪录片
           </button>
           <button
             class="filter-tab"
             data-cat="其他"
+            data-action="cat-filter"
             type="button"
-            onclick="setFilter('其他')"
           >
             其他
           </button>
@@ -444,7 +413,7 @@
               class="button tiny"
               id="batchRetry"
               type="button"
-              onclick="retryLatestJob()"
+              data-action="retry-latest-job"
               hidden
             >
               <i data-lucide="refresh-cw"></i><span>重试</span>
@@ -453,14 +422,14 @@
               class="button tiny"
               id="batchJobsBtn"
               type="button"
-              onclick="openJobsPanel()"
+              data-action="open-jobs-panel"
             >
               查看任务
             </button>
             <button
               class="button icon-only tiny"
               type="button"
-              onclick="dismissBatch()"
+              data-action="dismiss-batch"
               title="关闭提示"
               aria-label="关闭提示"
             >
@@ -472,7 +441,7 @@
           <button
             class="jobs-head"
             type="button"
-            onclick="toggleJobsPanel()"
+            data-action="toggle-jobs-panel"
             aria-expanded="false"
             aria-controls="jobsBody"
           >
@@ -488,20 +457,20 @@
           <table>
             <thead>
               <tr>
-                <th style="width: 38px">
+                <th class="col-check">
                   <input
                     class="checkbox"
                     id="headerCheckbox"
                     type="checkbox"
-                    onchange="toggleVisible(this.checked)"
+                    data-change="toggle-visible"
                     aria-label="选择当前结果"
                   />
                 </th>
                 <th>资源名称</th>
-                <th style="width: 84px">分类</th>
-                <th style="width: 72px">大小</th>
-                <th style="width: 22%">结果 · 原因</th>
-                <th style="width: 25%">来源</th>
+                <th class="col-cat">分类</th>
+                <th class="col-size">大小</th>
+                <th class="col-result">结果 · 原因</th>
+                <th class="col-source">来源</th>
               </tr>
             </thead>
             <tbody id="tbody"></tbody>
@@ -522,7 +491,7 @@
             class="button"
             id="prevPageBtn"
             type="button"
-            onclick="goToPage(currentPage - 1)"
+            data-action="prev-page"
           >
             上一页
           </button>
@@ -530,7 +499,7 @@
             class="button"
             id="nextPageBtn"
             type="button"
-            onclick="goToPage(currentPage + 1)"
+            data-action="next-page"
           >
             下一页
           </button>
@@ -581,7 +550,7 @@
                 class="button primary full"
                 id="saveConfigBtn"
                 type="button"
-                onclick="saveConfig()"
+                data-action="save-config"
               >
                 <i data-lucide="plug-zap"></i><span>保存并测试</span>
               </button>
@@ -607,7 +576,7 @@
                   type="checkbox"
                   id="trackerEnabled"
                   disabled
-                  onchange="saveTrackerSettings()"
+                  data-change="save-tracker-settings"
                 />
               </label>
               <p class="security-note">
@@ -626,7 +595,7 @@
                 class="button full"
                 id="reloadTrackersBtn"
                 type="button"
-                onclick="loadTrackerSettings()"
+                data-action="load-tracker-settings"
               >
                 读取状态
               </button>
@@ -635,7 +604,7 @@
                 id="refreshTrackersBtn"
                 type="button"
                 disabled
-                onclick="refreshTrackers()"
+                data-action="refresh-trackers"
               >
                 立即刷新
               </button>
@@ -676,26 +645,18 @@
       </aside>
 
       <nav class="mobile-nav" aria-label="移动端视图">
-        <button
-          type="button"
-          data-view="control"
-          onclick="setMobileView('control')"
-        >
+        <button type="button" data-view="control" data-action="mobile-view">
           <i data-lucide="radar"></i><span>采集</span>
         </button>
         <button
           class="active"
           type="button"
           data-view="library"
-          onclick="setMobileView('library')"
+          data-action="mobile-view"
         >
           <i data-lucide="library"></i><span>资源库</span>
         </button>
-        <button
-          type="button"
-          data-view="config"
-          onclick="setMobileView('config')"
-        >
+        <button type="button" data-view="config" data-action="mobile-view">
           <i data-lucide="settings-2"></i><span>设置</span>
         </button>
       </nav>
@@ -720,21 +681,21 @@
             class="checkbox"
             type="checkbox"
             id="clearConfirmCheck"
-            onchange="syncClearConfirm()"
+            data-change="sync-clear-confirm"
           />
           <span>我明白这会清空上面列出的全部记录，且不可撤销</span>
         </label>
         <p class="dialog-error" id="clearError" hidden></p>
       </div>
       <div class="dialog-actions">
-        <button class="button" type="button" onclick="closeClearDialog()">
+        <button class="button" type="button" data-action="close-clear-dialog">
           取消
         </button>
         <button
           class="button danger"
           type="button"
           id="clearConfirmBtn"
-          onclick="clearAll()"
+          data-action="clear-all"
           disabled
         >
           清空全部
@@ -742,9 +703,11 @@
       </div>
     </dialog>
 
+    <script src="/static/vendor/reconnecting-websocket.iife.js"></script>
     <script src="/static/time_format.js"></script>
     <script src="/static/api_client.js"></script>
     <script src="/static/item_state.js"></script>
+    <script src="/static/tracker_ui.js"></script>
     <script src="/static/app.js"></script>
   </body>
 </html>

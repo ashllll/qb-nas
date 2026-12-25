@@ -362,7 +362,7 @@ async def test_resume_pending_reruns_interrupted_job(tmp_path):
     await asyncio.gather(*restarted._running.values(), return_exceptions=True)
     await manager.shutdown()
 
-    job = restarted.get_job(created["job_id"])
+    job = await restarted.get_job(created["job_id"])
     assert job is not None
     assert job["status"] == JobStatus.done
     assert job["added"] == 1

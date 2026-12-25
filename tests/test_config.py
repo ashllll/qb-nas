@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from magnet_harvester.config import ConfigPersistError, CrawlerConfig, Settings
+from magnet_harvester.config import ConfigPersistError, CrawlerConfig, Settings, read_secret
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "memory"])
@@ -123,11 +123,12 @@ def test_persist_aria2_config_updates_env_without_dropping_other_values(tmp_path
     )
 
     text = env_path.read_text(encoding="utf-8")
+    parsed = dotenv_values(env_path, encoding="utf-8", interpolate=False)
     assert "# existing config" in text
-    assert 'ARIA2_RPC_URL="http://new.example:6800/jsonrpc"' in text
-    assert 'ARIA2_SECRET="pa\\"ss word"' in text
-    assert 'ARIA2_SAVE_PATH="/vol3/1000/Download"' in text
-    assert "LOG_LEVEL=DEBUG" in text
+    assert parsed["ARIA2_RPC_URL"] == "http://new.example:6800/jsonrpc"
+    assert parsed["ARIA2_SECRET"] == 'pa"ss word'
+    assert parsed["ARIA2_SAVE_PATH"] == "/vol3/1000/Download"
+    assert parsed["LOG_LEVEL"] == "DEBUG"
     assert "old.example" not in text
 
 
@@ -151,7 +152,7 @@ def test_aria2_secret_round_trips_through_env_file(tmp_path, secret):
     cfg.persist_aria2_config(cfg.build_aria2_config(secret=secret))
     reloaded = Settings(_env_file=env_path)
 
-    assert reloaded.ARIA2_SECRET == secret
+    assert read_secret(reloaded.ARIA2_SECRET) == secret
     assert reloaded.build_aria2_config().secret == secret
 
 
@@ -238,7 +239,7 @@ def test_aria2_keys_in_config_file_win_over_process_env(tmp_path, monkeypatch):
     cfg = Settings(_env_file=str(env_path))
 
     assert cfg.ARIA2_RPC_URL == "http://from-file:8085/jsonrpc"
-    assert cfg.ARIA2_SECRET == "file-secret"
+    assert read_secret(cfg.ARIA2_SECRET) == "file-secret"
 
 
 def test_aria2_keys_fall_back_to_process_env_when_file_has_none(tmp_path, monkeypatch):
@@ -285,14 +286,21 @@ def test_persist_aria2_config_keeps_file_private_and_leaves_no_residue(tmp_path)
         )
     )
 
-    assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
     assert list(config_dir.glob("*.tmp")) == []
     text = env_path.read_text(encoding="utf-8")
+    parsed = dotenv_values(env_path, encoding="utf-8", interpolate=False)
     assert "API_KEY=secret-key" in text
-    assert 'ARIA2_RPC_URL="http://nas:6800/jsonrpc"' in text
+    assert parsed["ARIA2_RPC_URL"] == "http://nas:6800/jsonrpc"
+    assert parsed["ARIA2_SECRET"] == "rpc-secret"
+    assert parsed["ARIA2_SAVE_PATH"] == "/vol3/1000/Download"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root 不受目录权限限制")
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+    reason="root 或 Windows 不受 POSIX 目录权限限制",
+)
 def test_persist_aria2_config_error_names_path_uid_and_directory_mode(tmp_path):
     """写不进去时，错误里带路径/uid/目录权限——不用再猜 Permission denied 出在哪一层。"""
     config_dir = tmp_path / "config"

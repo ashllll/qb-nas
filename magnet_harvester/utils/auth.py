@@ -1,50 +1,48 @@
-"""授权模型（N23）：局域网信任 + 程序 API Key + 跨源/Host 防护。
+"""授权模型（N23）：局域网信任 + 程序 API Key + 跨源/Host 防护 + 失败限流。
 
-用户定下的口径（2026-11-01 N23）：
-
-* 浏览器零密钥：页面不保存、不读取、不发送任何 key；
-* 局域网内打开即可读写；危险动作由 UI 二次确认；
-* API Key 只留给程序（Mac 代理）走 ``X-API-Key``；
-* 若日后把服务暴露到局域网之外，用显式开关切回「必须 key」。
-
-这个模块是**唯一**的授权判定点。页面（``/api/auth``）、写接口
-（``Depends(require_api_key)``）和实时通道（WS）都从这里取同一份结论，
-不各自猜。
-
-判定顺序（为什么这样排）：
-
-1. **Host 是否可接受**。正式档容器是 bridge 端口映射，容器内看到的
-   ``request.client.host`` 会被 NAT 成 docker 网关，不能拿它判「局域网来源」。
-   Host 头是端到端保留的（bridge 不改写），所以用它当信任锚：IP 字面量
-   （loopback/私网/链路本地）、``localhost``、单标签局域网名（``nas``）、
-   ``*.local`` 视为本地；带点的公网域名必须显式列进 ``TRUSTED_HOSTS``。
-   DNS rebinding 用的攻击者域名一定带点，于是被挡在门外——读和写都挡，
-   因为 rebinding 本来就是为了读数据。
-2. **浏览器发起的写必须同源**。有 ``Origin`` 时它必须与请求的 Host 同源；
-   ``Sec-Fetch-Site`` 必须是 ``same-origin`` / ``none``。没有 ``Origin`` 的
-   程序请求（curl、Mac 代理）照常放行。
-3. **模式**。``trusted``（默认）：放行，带正确 key 仍放行，错 key 不阻断；
-   ``strict``：写必须带正确 ``X-API-Key``；strict 却没配 key 时写接口默认全关
-   （fail-closed），只有显式 ``ALLOW_INSECURE_WRITE_API=true`` 的开发部署才放行。
-   两种模式都先过 1、2。
+判定顺序：
+1. **Host 是否可接受**（防 DNS rebinding，读和写与 OPTIONS 预检均受控）。
+2. **浏览器发起的跨源写/WS 必须同源**（CORS_ALLOWED_ORIGINS 优先于 Sec-Fetch-Site；
+   三元组 (scheme, host, port) 严格比对并自动归一 ws→http / wss→https）。
+3. **模式**：trusted（默认局域网免 key）/ strict（写与 WS 必须 key，无 key 时 fail-closed）；
+   strict 错误密钥尝试受 `limits` 滑动窗口限流保护防暴力爆破。
 """
 
 from __future__ import annotations
 
 import ipaddress
+import re
 import secrets
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, status
+from limits import RateLimitItemPerMinute
+from limits.aio.storage import MemoryStorage
+from limits.aio.strategies import MovingWindowRateLimiter
 
-from magnet_harvester.config import settings
+from magnet_harvester.config import read_secret, settings
 
 TRUSTED = "trusted"
 STRICT = "strict"
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+_WS_SCHEME_TO_HTTP = {"ws": "http", "wss": "https"}
+# RFC 1123 单标签主机名（禁止斜杠、空白、控制字符，且排除纯数字十进制 IP）
+_RFC1123_SINGLE_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+# 错误密钥防暴力爆破限流（仅对认证失败计数，正常局域网请求永不触发；每来源每分钟 60 次）
+_AUTH_FAIL_LIMIT = RateLimitItemPerMinute(60)
+_auth_fail_storage = MemoryStorage()
+_auth_fail_limiter = MovingWindowRateLimiter(_auth_fail_storage)
+
+
+def reset_auth_rate_limiter() -> None:
+    """测试辅助：清空内存中的认证失败限流窗口。"""
+    global _auth_fail_storage, _auth_fail_limiter
+    _auth_fail_storage = MemoryStorage()
+    _auth_fail_limiter = MovingWindowRateLimiter(_auth_fail_storage)
 
 
 def auth_mode_of(value: object) -> str:
@@ -61,16 +59,24 @@ class AuthContext:
     """一次请求的授权结论；``/api/auth`` 与写接口共用这一份。"""
 
     mode: str
-    trusted: bool  # 这份请求现在不用 key 就能写
-    write: bool  # 这份请求现在能写（trusted，或 strict 下 key 正确/未配置）
-    required: bool  # 这个部署是否要求 key（strict 且配置了 key）
+    trusted: bool
+    write: bool
+    required: bool
     key_state: str  # not_required / missing / valid / invalid
     reason: str  # trusted_lan / strict_mode / no_key_configured / untrusted_host / cross_origin
     host_ok: bool
     origin_ok: bool
+    ws_allowed: bool = True
+    ws_requires_key: bool = False
 
     def as_auth_payload(self) -> dict[str, object]:
         """``GET /api/auth`` 的公开字段：只回答状态，绝不回声任何凭据。"""
+        if not self.ws_allowed:
+            ws_mode = "closed"
+        elif self.ws_requires_key:
+            ws_mode = "first-message"
+        else:
+            ws_mode = "open"
         return {
             "mode": self.mode,
             "trusted": self.trusted,
@@ -78,50 +84,79 @@ class AuthContext:
             "required": self.required,
             "key": self.key_state,
             "reason": self.reason,
-            # 旧的字段名保留：上一轮的页面/脚本按它判断「要不要钥匙」。
             "scheme": "X-API-Key" if self.required else None,
-            "websocket": "first-message" if self.required else "open",
+            "websocket": ws_mode,
         }
 
 
 # ── Host ────────────────────────────────────────────────────────────────
 
 
-def hostname_of(host_header: str | None) -> str:
-    """从 Host 头取出小写主机名（去端口、去 IPv6 方括号）。"""
+def _parse_host_authority(host_header: str | None) -> tuple[str, int | None] | None:
+    """基于标准库 urlsplit(f"//{raw}") 严格解析 Host 头，杜绝 [::1]garbage 等畸形绕过。"""
     raw = (host_header or "").strip()
     if not raw:
-        return ""
-    if raw.startswith("["):  # [::1]:8899
-        end = raw.find("]")
-        return raw[1:end].strip().lower() if end > 0 else ""
-    if raw.count(":") == 1:
-        host, _, port = raw.partition(":")
-        if port.isdigit():
-            return host.strip().lower()
-    return raw.lower()
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    if "/" in raw or "?" in raw or "#" in raw or "@" in raw or "\\" in raw:
+        return None
+    try:
+        parts = urlsplit(f"//{raw}")
+        port = parts.port  # 触发非法端口 / [::1]garbage 的 ValueError
+    except ValueError:
+        return None
+    if parts.path or parts.query or parts.fragment or parts.username is not None:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        return None
+    return host, port
+
+
+def hostname_of(host_header: str | None) -> str:
+    """从 Host 头取出小写主机名（去端口、去 IPv6 方括号）；畸形头返回空串。"""
+    parsed = _parse_host_authority(host_header)
+    return parsed[0] if parsed is not None else ""
 
 
 def _configured_trusted_hosts() -> set[str]:
     raw = str(getattr(settings, "TRUSTED_HOSTS", "") or "")
-    return {hostname_of(item.strip()) for item in raw.split(",") if item.strip()}
+    out: set[str] = set()
+    for item in raw.split(","):
+        host = hostname_of(item.strip())
+        if host:
+            out.add(host.rstrip("."))
+    return out
+
+
+def _is_local_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        return _is_local_ip(mapped)
+    return addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_unspecified
 
 
 def _is_local_hostname(host: str) -> bool:
     if not host:
         return False
-    if host in {"localhost", "0.0.0.0", "::", "::1"}:
+    normalized = host.rstrip(".")
+    if not normalized:
+        return False
+    if normalized in {"localhost", "0.0.0.0", "::", "::1"}:
         return True
-    if host.endswith(".localhost") or host.endswith(".local"):
-        # .localhost 是保留名；.local 是 mDNS 保留后缀，都不会是攻击者注册的域名。
+    if normalized.endswith(".localhost") or normalized.endswith(".local"):
         return True
     try:
-        address = ipaddress.ip_address(host)
+        address = ipaddress.ip_address(normalized)
     except ValueError:
-        # 单标签主机名（nas / qb-nas / testserver）只能靠局域网 DNS/mDNS 解析，
-        # 不是从公网可注册的名字；DNS rebinding 的域名一定带点。
-        return "." not in host
-    return address.is_loopback or address.is_private or address.is_link_local
+        # 单标签局域网主机名：严格符合 RFC 1123 且排除纯数字十进制 IP（如 2130706433）
+        if "." in normalized or normalized.isdigit():
+            return False
+        return bool(_RFC1123_SINGLE_LABEL_RE.fullmatch(normalized))
+    return _is_local_ip(address)
 
 
 def host_allowed(host_header: str | None) -> bool:
@@ -129,7 +164,7 @@ def host_allowed(host_header: str | None) -> bool:
     host = hostname_of(host_header)
     if not host:
         return False
-    if host in _configured_trusted_hosts():
+    if host.rstrip(".") in _configured_trusted_hosts():
         return True
     return _is_local_hostname(host)
 
@@ -137,23 +172,46 @@ def host_allowed(host_header: str | None) -> bool:
 # ── Origin / Sec-Fetch-Site ─────────────────────────────────────────────
 
 
-def _authority(value: str, *, default_port: int) -> tuple[str, int] | None:
-    """把 ``host[:port]`` / ``scheme://host[:port]`` 归一成 (hostname, port)。"""
+def _normalize_scheme(scheme: str | None) -> str:
+    lowered = (scheme or "http").strip().lower()
+    return _WS_SCHEME_TO_HTTP.get(lowered, lowered)
+
+
+def _authority(value: str, *, default_scheme: str | None = None) -> tuple[str, str, int] | None:
+    """把 Origin / Host 归一成 (scheme, hostname, port) 三元组；畸形输入返回 None 绝不抛 500。"""
     text = (value or "").strip()
     if not text or text.lower() == "null":
         return None
-    if "://" in text:
-        parts = urlsplit(text)
-        scheme = (parts.scheme or "http").lower()
-        host = (parts.hostname or "").lower()
-        port = parts.port or _DEFAULT_PORTS.get(scheme, default_port)
-    else:
-        host = hostname_of(text)
-        port_text = text.rsplit(":", 1)[-1] if text.count(":") == 1 else ""
-        port = int(port_text) if port_text.isdigit() else default_port
-    if not host:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return None
-    return host, int(port)
+    if "://" in text:
+        try:
+            parts = urlsplit(text)
+            port = parts.port
+        except ValueError:
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+        scheme = _normalize_scheme(parts.scheme)
+        if scheme not in {"http", "https"}:
+            return None
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return None
+        effective_port = port if port is not None else _DEFAULT_PORTS[scheme]
+        return scheme, host, int(effective_port)
+
+    if default_scheme is None:
+        return None
+    parsed = _parse_host_authority(text)
+    if parsed is None:
+        return None
+    host, port = parsed
+    scheme = _normalize_scheme(default_scheme)
+    if scheme not in {"http", "https"}:
+        return None
+    effective_port = port if port is not None else _DEFAULT_PORTS[scheme]
+    return scheme, host.rstrip("."), int(effective_port)
 
 
 def _configured_origins() -> set[str]:
@@ -162,16 +220,21 @@ def _configured_origins() -> set[str]:
 
 
 def origin_allowed(headers, scheme: str = "http") -> bool:
-    """浏览器发起的跨源写一律拒绝；没有 Origin 的程序请求放行。
+    """浏览器发起的跨源写/WS 一律拒绝；没有 Origin 的程序请求放行。
 
-    ``headers`` 是 Host/Origin/Sec-Fetch-Site 的映射（Request.headers 或
-    ASGI 中间件里的 Headers）；``scheme`` 用来补默认端口。
-
-    ``Sec-Fetch-Site`` 是浏览器自己打的标签，攻击页面无法伪造成
-    ``same-origin``；两个信号都看，是为了覆盖只带其中一个的浏览器。
+    检查顺序：
+    1. 若显式配置了 CORS_ALLOWED_ORIGINS 白名单且 Origin 命中，直接放行（优先于 Sec-Fetch-Site）。
+    2. Sec-Fetch-Site 非 same-origin / none 一律拦截。
+    3. 无 Origin 的程序客户端放行。
+    4. Origin 与 Host 做 (scheme, hostname, port) 三元组严格比对（ws→http / wss→https 归一）。
     """
     origin = (headers.get("origin") or "").strip()
     fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+
+    if origin:
+        normalized = origin.rstrip("/").lower()
+        if normalized in _configured_origins():
+            return True
 
     if fetch_site and fetch_site not in {"same-origin", "none"}:
         return False
@@ -179,37 +242,34 @@ def origin_allowed(headers, scheme: str = "http") -> bool:
     if not origin:
         return True
 
-    normalized = origin.rstrip("/").lower()
-    if normalized in _configured_origins():
-        return True
-
-    request_scheme = (scheme or "http").lower()
-    request_host = (headers.get("host") or "").strip().lower()
-    origin_authority = _authority(origin, default_port=_DEFAULT_PORTS.get(request_scheme, 80))
-    request_authority = _authority(
-        request_host, default_port=_DEFAULT_PORTS.get(request_scheme, 80)
-    )
-    return bool(origin_authority and origin_authority == request_authority)
+    request_scheme = _normalize_scheme(scheme)
+    request_host = (headers.get("host") or "").strip()
+    origin_authority = _authority(origin, default_scheme=None)
+    request_authority = _authority(request_host, default_scheme=request_scheme)
+    return bool(origin_authority and request_authority and origin_authority == request_authority)
 
 
 # ── 判定 ────────────────────────────────────────────────────────────────
 
 
-def _expected_key(request: Request) -> str:
+def expected_api_key(request: Request) -> str:
+    """统一读取当前部署生效的 API Key（REST 与 WS 共用，安全解包 SecretStr）。"""
     ctx = getattr(request.app.state, "ctx", None)
     runtime = getattr(ctx, "runtime", None)
     value = getattr(runtime, "api_key", None)
     if value is None:
         value = getattr(settings, "API_KEY", "")
-    return str(value or "").strip()
+    return read_secret(value).strip()
+
+
+_expected_key = expected_api_key
 
 
 def _safe_compare(supplied: str, expected: str) -> bool:
-    """常量时间比较；非 ASCII 字符串按认证失败处理（对齐 WS 路径）。"""
-    try:
-        return secrets.compare_digest(supplied, expected)
-    except TypeError:
+    """UTF-8 字节常量时间比较；绝不因非 ASCII 字符抛 TypeError（且按 HTTP 头规范拒收非 ASCII 密钥）。"""
+    if not supplied.isascii() or not expected.isascii():
         return False
+    return secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
 def resolve_auth(request: Request) -> AuthContext:
@@ -232,9 +292,10 @@ def resolve_auth(request: Request) -> AuthContext:
 
     trusted = mode == TRUSTED and host_ok and origin_ok
     required = mode == STRICT and bool(expected)
-    # strict 且没配 key：没有门可关，但也不能默认放行——只有显式的开发开关才开写。
     insecure_dev_write = not expected and bool(getattr(settings, "ALLOW_INSECURE_WRITE_API", False))
     write = host_ok and origin_ok and (trusted or key_state == "valid" or insecure_dev_write)
+    ws_requires_key = required
+    ws_allowed = host_ok and origin_ok and (mode == TRUSTED or bool(expected) or insecure_dev_write)
 
     if not host_ok:
         reason = "untrusted_host"
@@ -252,12 +313,12 @@ def resolve_auth(request: Request) -> AuthContext:
         trusted=trusted,
         write=write,
         required=required,
-        # trusted 模式下 key 永远不是门：即使这次请求因 Host/Origin 不可信而不能写，
-        # 状态也如实说「不需要 key」，原因由 reason/write 表达，避免页面误以为缺钥匙。
         key_state="not_required" if mode == TRUSTED or not expected else key_state,
         reason=reason,
         host_ok=host_ok,
         origin_ok=origin_ok,
+        ws_allowed=ws_allowed,
+        ws_requires_key=ws_requires_key,
     )
 
 
@@ -278,15 +339,14 @@ def cross_origin_payload() -> dict[str, str]:
     }
 
 
-async def require_api_key(request: Request) -> None:
-    """写接口的授权依赖：Host/Origin 先过，再按模式决定要不要 key。
+def _rate_limit_key(request: Request) -> str:
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", None) or "unknown"
+    return f"auth_fail:{host}"
 
-    信任模式（默认）：不带 key 放行；带正确 key 放行；带错 key 也不阻断——
-    key 在这个部署里不是门，留着它只是为了 Mac 代理这类程序通道兼容。
-    严格模式：写必须带正确 key；页面没有 key，于是只读。
-    严格模式却没配 key：写接口全关（fail-closed），只有显式的
-    ALLOW_INSECURE_WRITE_API=true 开发开关才放行。
-    """
+
+async def require_api_key(request: Request) -> None:
+    """写接口（及受保护配置读接口）的授权依赖：Host/Origin 先过，再按模式决定要不要 key。"""
     ctx = getattr(request.app.state, "ctx", None)
     if ctx is None:
         raise HTTPException(
@@ -297,7 +357,7 @@ async def require_api_key(request: Request) -> None:
     auth = resolve_auth(request)
     if not auth.host_ok:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=host_block_payload())
-    if request.method.upper() not in SAFE_METHODS and not auth.origin_ok:
+    if not auth.origin_ok:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=cross_origin_payload())
     if auth.write:
         return
@@ -313,6 +373,19 @@ async def require_api_key(request: Request) -> None:
             },
             headers={"WWW-Authenticate": "X-API-Key"},
         )
+
+    # 仅对失败密钥尝试计数限流（limits 滑动窗口），避免 Docker NAT 误杀正常请求
+    allowed = await _auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "detail": "认证失败次数过多，请稍后重试",
+                "code": "auth_rate_limited",
+                "hint": "请检查客户端 X-API-Key 配置，1 分钟后自动解除限流。",
+            },
+        )
+
     if auth.key_state == "missing":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

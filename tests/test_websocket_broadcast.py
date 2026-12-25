@@ -140,7 +140,7 @@ async def test_initial_snapshot_delivers_every_item_beyond_first_page():
     _seed(backend, "INIT")
     bus = MagicMock()
     bus.subscribe = MagicMock()
-    broadcaster = WSBroadcaster(bus, store=AsyncItemStore(backend))
+    broadcaster = WSBroadcaster(bus, store=AsyncItemStore(backend), init_max_items=None)
     ws = MagicMock()
     ws.send_text = AsyncMock()
 
@@ -199,7 +199,7 @@ async def test_live_events_are_replayed_after_snapshot_pages():
 
     bus = MagicMock()
     bus.subscribe = MagicMock()
-    broadcaster = WSBroadcaster(bus, store=PausingStore())
+    broadcaster = WSBroadcaster(bus, store=PausingStore(), init_max_items=None)
     ws = MagicMock()
     ws.accept = AsyncMock()
     ws.send_text = AsyncMock()

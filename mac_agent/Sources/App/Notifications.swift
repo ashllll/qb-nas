@@ -1,8 +1,12 @@
 import AppKit
 import UserNotifications
 import Combine
+#if canImport(QBNASCore)
+import QBNASCore
+#endif
 
 /// 系统授权只由用户动作申请；Core 只提供固定目的地，不提供可执行 URL。
+@MainActor
 final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     @Published private(set) var statusText = "系统通知：正在读取权限…"
     @Published private(set) var lastResult = ""
@@ -25,16 +29,18 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
 
     func refresh(completion: (() -> Void)? = nil) {
         center.getNotificationSettings { [weak self] settings in
-            DispatchQueue.main.async {
+            let authStatus = settings.authorizationStatus
+            let alertEnabled = settings.alertSetting == .enabled
+            Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.authorization = settings.authorizationStatus
-                switch settings.authorizationStatus {
+                self.authorization = authStatus
+                switch authStatus {
                 case .notDetermined:
                     self.statusText = "系统通知：尚未授权（不会自动申请）"
                 case .denied:
                     self.statusText = "系统通知：已拒绝，请在系统设置中开启"
                 case .authorized:
-                    self.statusText = settings.alertSetting == .enabled
+                    self.statusText = alertEnabled
                         ? "系统通知：已授权（显示受专注模式等设置影响）"
                         : "系统通知：已授权，但横幅/提醒未开启"
                 case .provisional:
@@ -52,11 +58,12 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
         requestingAuthorization = true
         // 仅由「允许系统通知」按钮调用，不请求声音，也不在启动或投递时弹授权框。
         center.requestAuthorization(options: [.alert]) { [weak self] _, error in
-            DispatchQueue.main.async {
+            let errInfo = error.map { (($0 as NSError).domain, ($0 as NSError).code) }
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.requestingAuthorization = false
-                if let error {
-                    self.recordError("申请通知权限失败", error: error)
+                if let errInfo {
+                    self.recordError("申请通知权限失败", domain: errInfo.0, code: errInfo.1)
                 } else {
                     self.lastResult = "授权状态已更新；授权不代表每条通知都会显示。"
                 }
@@ -66,9 +73,7 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
     }
 
     func send(_ notice: AgentNotice) {
-        DispatchQueue.main.async { [weak self] in
-            self?.enqueue(notice)
-        }
+        enqueue(notice)
     }
 
     func sendTest() {
@@ -104,10 +109,11 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
             content.sound = nil
             let request = UNNotificationRequest(identifier: notice.id, content: content, trigger: nil)
             self.center.add(request) { [weak self] error in
-                DispatchQueue.main.async {
+                let errInfo = error.map { (($0 as NSError).domain, ($0 as NSError).code) }
+                Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if let error {
-                        self.recordError("提交系统通知失败", error: error)
+                    if let errInfo {
+                        self.recordError("提交系统通知失败", domain: errInfo.0, code: errInfo.1)
                     } else {
                         self.lastResult = "已提交系统通知队列；不代表已显示，请检查通知中心及专注模式。"
                     }
@@ -117,10 +123,9 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
         }
     }
 
-    private func recordError(_ message: String, error: Error) {
-        let error = error as NSError
+    private func recordError(_ message: String, domain: String, code: Int) {
         // 不记录标题、正文、userInfo 或系统错误的任意附加内容。
-        lastResult = "\(message)（\(error.domain) / \(error.code)）。"
+        lastResult = "\(message)（\(domain) / \(code)）。"
         onError?(lastResult)
     }
 
@@ -131,11 +136,11 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
         }
     }
 
-    static func safeDestination(_ value: String) -> String? {
+    nonisolated static func safeDestination(_ value: String) -> String? {
         value == "settings" || value == "center" ? value : nil
     }
 
-    static func validatedCenterURL(_ url: URL?) -> URL? {
+    nonisolated static func validatedCenterURL(_ url: URL?) -> URL? {
         guard let url, let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = url.host, !host.isEmpty,
@@ -143,47 +148,25 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
         return url
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                willPresent notification: UNNotification,
-                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .list])
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                didReceive response: UNNotificationResponse,
-                                withCompletionHandler completionHandler: @escaping () -> Void) {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
               let raw = response.notification.request.content.userInfo["destination"] as? String,
               let destination = Self.safeDestination(raw) else {
             completionHandler()
             return
         }
-        DispatchQueue.main.async { [weak self] in
-            // 打开失败时 UI 可能弹模态提示，不让系统完成回调等待用户关闭提示。
-            completionHandler()
+        // 打开失败时 UI 可能弹模态提示，不让系统完成回调等待用户关闭提示。
+        completionHandler()
+        Task { @MainActor [weak self] in
             self?.onOpenDestination?(destination)
         }
     }
 }
-
-#if NOTIFICATION_POLICY_CHECK
-// swiftc -D NOTIFICATION_POLICY_CHECK Sources/Core/*.swift Sources/App/Notifications.swift -o /tmp/qbnas-notification-policy && /tmp/qbnas-notification-policy
-@main
-private enum NotificationPolicyCheck {
-    static func main() {
-        assert(AgentNotifications.safeDestination("settings") == "settings")
-        assert(AgentNotifications.safeDestination("center") == "center")
-        for value in ["", "https://example.com", "file:///tmp/a", "Settings"] {
-            assert(AgentNotifications.safeDestination(value) == nil)
-        }
-        for value in ["http://127.0.0.1:8899", "https://example.com/center", "HTTP://example.com"] {
-            assert(AgentNotifications.validatedCenterURL(URL(string: value)) != nil)
-        }
-        for value in ["file:///tmp/a", "javascript:alert(1)", "https:///", "https://user:secret@example.com"] {
-            assert(AgentNotifications.validatedCenterURL(URL(string: value)) == nil)
-        }
-        assert(AgentNotifications.validatedCenterURL(nil) == nil)
-        print("notification destination/URL policy checks passed")
-    }
-}
-#endif

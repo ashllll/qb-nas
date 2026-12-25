@@ -81,8 +81,25 @@ def _connect_expect_close(client, url, *, payload=None):
     return exc.value.code, exc.value.reason
 
 
-def test_ws_hello_says_auth_disabled(app_ctx):
-    """API_KEY 为空（默认）时，/ws 无需凭据即可连接（向后兼容）。"""
+def test_ws_strict_without_key_fails_closed(app_ctx, monkeypatch):
+    """AUTH_MODE=strict 且未配置 API_KEY 时，/ws 必须 fail-closed（4401 auth_not_configured）。"""
+    from magnet_harvester.config import settings
+
+    monkeypatch.setattr(settings, "ALLOW_INSECURE_WRITE_API", False)
+    app, ctx = app_ctx
+    assert not ctx.runtime.api_key
+
+    client = TestClient(app)
+    code, reason = _connect_expect_close(client, "/ws")
+    assert code == 4401
+    assert reason == "auth_not_configured"
+
+
+def test_ws_hello_says_auth_disabled_when_explicit_dev_flag_set(app_ctx, monkeypatch):
+    """strict 下仅显式开启 ALLOW_INSECURE_WRITE_API=True 才放行无 key 连接。"""
+    from magnet_harvester.config import settings
+
+    monkeypatch.setattr(settings, "ALLOW_INSECURE_WRITE_API", True)
     app, ctx = app_ctx
     assert not ctx.runtime.api_key
 
@@ -155,12 +172,20 @@ def test_ws_key_whitespace_tolerance_matches_rest(app_ctx):
         assert _hello(ws)["type"] == "hello"
 
 
-def test_ws_whitespace_only_key_disables_auth_like_rest(app_ctx):
-    """与 REST 一致：strip 后为空的 key 配置视为未启用认证（兼容模式）。"""
+def test_ws_whitespace_only_key_fails_closed_like_rest(app_ctx, monkeypatch):
+    """与 REST 一致：strict 下仅空白的 key 视同未配置，默认 fail-closed（4401）。"""
+    from magnet_harvester.config import settings
+
+    monkeypatch.setattr(settings, "ALLOW_INSECURE_WRITE_API", False)
     app, ctx = app_ctx
     ctx.runtime.api_key = "   "
 
     client = TestClient(app)
+    code, reason = _connect_expect_close(client, "/ws")
+    assert code == 4401
+    assert reason == "auth_not_configured"
+
+    monkeypatch.setattr(settings, "ALLOW_INSECURE_WRITE_API", True)
     with client.websocket_connect("/ws") as ws:
         assert _hello(ws)["auth_required"] is False
 

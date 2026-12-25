@@ -38,12 +38,13 @@ async def test_dynamic_page_policy_is_idempotent_on_real_dom():
             """
         )
 
-        await policy.prepare(page)
-        await policy.prepare(page)
+        extra_first = await policy.prepare(page)
+        extra_second = await policy.prepare(page)
 
         assert await page.locator("#overlay").count() == 0
-        assert await page.locator("[data-magnet-harvester-extra]").count() == 1
-        extracted = await page.locator("[data-magnet-harvester-extra]").text_content()
-        assert extracted.count("urn:btih:AAAAAAAA") == 1
-        assert extracted.count("urn:btih:BBBBBBBB") == 1
+        # 绝不向主文档 DOM 回灌 innerHTML（防二次脚本执行与 DOM 污染）
+        assert await page.locator("[data-magnet-harvester-extra]").count() == 0
+        assert extra_first == extra_second
+        assert extra_first.count("urn:btih:AAAAAAAA") == 1
+        assert extra_first.count("urn:btih:BBBBBBBB") == 1
         await browser.close()

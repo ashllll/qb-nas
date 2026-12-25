@@ -1,10 +1,18 @@
 import AppKit
 import SwiftUI
+#if canImport(QBNASCore)
+import QBNASCore
+#endif
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private var settings: Settings!
+    private let settings: Settings
+    private let instanceLock: InstanceLock
+    private let shouldRegisterLoginItem: Bool
+
     private var log: AgentLog!
     private var store: QueueStore!
+    private var keyCache: APIKeyCache!
     private var client: APIClient!
     private var core: AgentCore!
     private var notifications: AgentNotifications!
@@ -12,23 +20,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var settingsWindow: NSWindow?
     private var selfCheckWindow: NSWindow?
+    private var selfCheckModel: SelfCheckModel?
     private var installWindow: NSWindow?
     private var snapshot = AgentSnapshot()
+
+    init(settings: Settings = Settings(), instanceLock: InstanceLock, shouldRegisterLoginItem: Bool = false) {
+        self.settings = settings
+        self.instanceLock = instanceLock
+        self.shouldRegisterLoginItem = shouldRegisterLoginItem
+        super.init()
+    }
 
     // MARK: - 生命周期
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        settings = Settings()
         log = AgentLog(dir: settings.supportDir)
         store = QueueStore(dir: settings.supportDir)
-        client = APIClient(baseURLProvider: { [weak self] in self?.settings.baseURL },
-                           apiKeyProvider: { [weak self] in self?.settings.apiKey })
-        core = AgentCore(settings: settings, store: store, client: client, log: log)
-        core.attach(pasteboard: SystemPasteboard())
-        core.onSnapshot = { [weak self] snapshot in self?.apply(snapshot) }
-        core.onCapture = { [weak self] item in self?.flashCapture(item) }
+        keyCache = APIKeyCache(settings.apiKey)
+        let currentSettings = settings
+        let sharedCache = keyCache!
+        client = APIClient(
+            baseURLProvider: { currentSettings.baseURL },
+            apiKeyProvider: { sharedCache.get() }
+        )
+        core = AgentCore(
+            settings: settings,
+            store: store,
+            client: client,
+            log: log,
+            keyCache: sharedCache
+        )
 
-        handOffToInstalledCopyIfNeeded()
+        if shouldRegisterLoginItem, Installer.isInstalled, !LaunchAgent.isManagedByLaunchd() {
+            if registerLoginItemAndHandOffIfEnabled() {
+                return
+            }
+        }
+
+        if Installer.isInstalled {
+            LaunchAgent.cleanupLegacyUserPlist()
+        }
+
         notifications = AgentNotifications()
         notifications.onOpenDestination = { [weak self] destination in
             switch destination {
@@ -38,12 +70,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         notifications.onError = { [weak self] message in self?.log.warn(message) }
-        core.onNotice = { [weak self] notice in self?.notifications.send(notice) }
         notifications.refresh()
-        repairLoginItemIfNeeded()
         setUpStatusItem()
-        core.start()
-        log.info("UI 启动 · 已安装=\(Installer.isInstalled) · 登录项=\(LaunchAgent.isInstalled()) · key=\(settings.keySourceDescription)")
+
+        let activeCore = core!
+        let pasteboard = SystemPasteboard()
+        Task { [weak self] in
+            await activeCore.attach(pasteboard: pasteboard)
+            await activeCore.setHandlers(
+                onSnapshot: { [weak self] snapshot in self?.apply(snapshot) },
+                onCapture: { [weak self] item in self?.flashCapture(item) },
+                onNotice: { [weak self] notice in self?.notifications.send(notice) }
+            )
+            await activeCore.start()
+        }
+
+        log.info("UI 启动 · 已安装=\(Installer.isInstalled) · 登录项=\(LaunchAgent.isEnabled) · key=\(settings.keySourceDescription)")
 
         if !Installer.isInstalled {
             showInstallPrompt()
@@ -53,27 +95,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 避免两份代理同时读剪贴板：如果已安装的那份正在跑，就把当前这份关掉。
-    private func handOffToInstalledCopyIfNeeded() {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.qbnas.macagent")
-            .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
-        guard !running.isEmpty, !Installer.isInstalled else { return }
-        if FileManager.default.fileExists(atPath: Installer.paths.app.path) {
-            NSWorkspace.shared.open(Installer.paths.app)
+    /// 无竞态移交协议：注册 SMAppService.agent 前先释放 flock；
+    /// 若注册后 status == .enabled 则立即退出交由 launchd 托管唯一实例；
+    /// 否则重新加锁继续运行，并在需要用户批准时打开登录项设置。
+    @discardableResult
+    private func registerLoginItemAndHandOffIfEnabled() -> Bool {
+        instanceLock.release()
+        do {
+            let status = try LaunchAgent.register()
+            if status == .enabled {
+                log.info("登录项已启用，交由 launchd 托管唯一实例")
+                exit(0)
+            }
+            guard instanceLock.acquire(retryFor: 1.0) else {
+                exit(0)
+            }
+            if status == .requiresApproval {
+                log.info("登录项等待系统设置批准")
+                LaunchAgent.openLoginItemsSettings()
+                showSimpleAlert(
+                    title: "请在系统设置中允许后台启动",
+                    message: "请在「系统设置 → 通用 → 登录项」中允许 QBNAS 剪贴板代理在后台运行。"
+                )
+            }
+            return false
+        } catch {
+            log.warn("注册登录项失败：\(error.localizedDescription)")
+            guard instanceLock.acquire(retryFor: 1.0) else {
+                exit(0)
+            }
+            showSimpleAlert(
+                title: "没能启用登录项",
+                message: "可以稍后在菜单中重新开启「登录时启动」。错误：\(error.localizedDescription)"
+            )
+            return false
         }
-        exit(0)
-    }
-
-    /// 旧版安装写进 plist 的可能是下载/构建目录的路径（原目录删掉后开机不自启）：
-    /// 启动时发现它不指向当前 app 就重写一次，不再让用户重装。
-    private func repairLoginItemIfNeeded() {
-        guard Installer.isInstalled, LaunchAgent.isInstalled(), !LaunchAgent.plistMatchesBinary() else { return }
-        let ok = LaunchAgent.install(binaryPath: LaunchAgent.targetBinaryPath)
-        log.info("登录项指向旧路径，已尝试修正（\(ok ? "成功" : "失败")）：\(LaunchAgent.targetBinaryPath)")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        core?.stop()
+        if let activeCore = core {
+            let semaphore = DispatchSemaphore(value: 0)
+            Task.detached {
+                await activeCore.stop()
+                semaphore.signal()
+            }
+            _ = semaphore.wait(timeout: .now() + 1.0)
+        }
+        instanceLock.release()
     }
 
     // MARK: - 菜单栏
@@ -93,6 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.snapshot = snapshot
         statusItem.button?.image = StatusIcon.image(for: visual(for: snapshot))
         statusItem.button?.toolTip = "QBNAS · \(MenuBuilder.statusText(snapshot))"
+        if selfCheckWindow?.isVisible == true {
+            selfCheckModel?.reload()
+        }
     }
 
     private func visual(for snapshot: AgentSnapshot) -> StatusIcon.Visual {
@@ -103,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func flashCapture(_ item: ClipItem) {
+        _ = item
         statusItem.button?.image = StatusIcon.image(for: .online)
     }
 
@@ -121,7 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         let sections = MenuBuilder.build(snapshot: snapshot,
-                                         launchAtLogin: LaunchAgent.isInstalled() && LaunchAgent.isLoaded(),
+                                         launchAtLogin: LaunchAgent.isEnabled,
                                          installed: Installer.isInstalled)
         for (index, section) in sections.enumerated() {
             if index > 0, !section.rows.isEmpty {
@@ -143,9 +215,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         test.target = self
         test.isEnabled = !notifications.testing
         menu.addItem(test)
-        let settings = NSMenuItem(title: "打开通知系统设置…", action: #selector(openNotificationSettings), keyEquivalent: "")
-        settings.target = self
-        menu.addItem(settings)
+        let settingsItem = NSMenuItem(title: "打开通知系统设置…", action: #selector(openNotificationSettings), keyEquivalent: "")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
         if !notifications.lastResult.isEmpty {
             menu.addItem(.separator())
             let result = NSMenuItem(title: notifications.lastResult, action: nil, keyEquivalent: "")
@@ -194,10 +266,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let raw = sender.representedObject as? String, let action = MenuAction(rawValue: raw) else { return }
         switch action {
         case .togglePause:
-            core.setPaused(!snapshot.paused)
-            log.info(snapshot.paused ? "菜单：继续监视" : "菜单：暂停监视")
+            let nextPaused = !snapshot.paused
+            log.info(nextPaused ? "菜单：暂停监视" : "菜单：继续监视")
+            let activeCore = core!
+            Task { await activeCore.setPaused(nextPaused) }
         case .retryNow:
-            core.retryNow()
+            let activeCore = core!
+            Task { await activeCore.retryNow() }
         case .openNAS:
             openCenter()
         case .openSettings:
@@ -213,8 +288,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .uninstall:
             confirmUninstall()
         case .quit:
-            core.stop()
-            NSApp.terminate(nil)
+            let activeCore = core!
+            Task {
+                await activeCore.stop()
+                NSApp.terminate(nil)
+            }
         }
     }
 
@@ -225,13 +303,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showInstallPrompt()
             return
         }
-        if LaunchAgent.isInstalled() {
-            LaunchAgent.uninstall()
+        if LaunchAgent.isEnabled || LaunchAgent.requiresApproval {
+            LaunchAgent.unregister()
             log.info("登录项已移除")
+        } else if LaunchAgent.isManagedByLaunchd() {
+            do {
+                let status = try LaunchAgent.register()
+                log.info("登录项注册结果：\(status.rawValue)")
+                if status == .requiresApproval { LaunchAgent.openLoginItemsSettings() }
+            } catch {
+                showSimpleAlert(title: "没能启用登录项", message: "错误：\(error.localizedDescription)")
+            }
         } else {
-            let ok = LaunchAgent.install(binaryPath: LaunchAgent.targetBinaryPath)
-            log.info("登录项写入\(ok ? "成功" : "失败")")
-            if !ok { showSimpleAlert(title: "没能写入登录项", message: "请稍后再试；也可以用「卸载」清干净后重新安装。") }
+            registerLoginItemAndHandOffIfEnabled()
         }
     }
 
@@ -251,19 +335,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notifications.refresh()
         if settingsWindow == nil {
             let model = SettingsModel(settings: settings,
-                                      launchAtLogin: LaunchAgent.isInstalled() && LaunchAgent.isLoaded(),
+                                      launchAtLogin: LaunchAgent.isEnabled,
                                       installed: Installer.isInstalled)
             model.onSaved = { [weak self] in
-                self?.core.reloadSettings()
-                self?.log.info("设置已保存 · 地址 \(self?.settings.baseURLString ?? "") · key \(self?.settings.keySourceDescription ?? "")")
+                guard let self, let activeCore = self.core else { return }
+                Task { await activeCore.reloadSettings() }
+                self.log.info("设置已保存 · 地址 \(Redact.urlSummary(self.settings.baseURLString)) · key \(self.settings.keySourceDescription)")
             }
             model.onToggleLogin = { [weak self] want in
                 guard let self else { return false }
                 if want {
                     guard Installer.isInstalled else { self.showInstallPrompt(); return false }
-                    return LaunchAgent.install(binaryPath: LaunchAgent.targetBinaryPath)
+                    if LaunchAgent.isManagedByLaunchd() {
+                        let status = (try? LaunchAgent.register()) ?? .notRegistered
+                        if status == .requiresApproval { LaunchAgent.openLoginItemsSettings() }
+                        return status == .enabled
+                    }
+                    self.registerLoginItemAndHandOffIfEnabled()
+                    return LaunchAgent.isEnabled
                 } else {
-                    LaunchAgent.uninstall()
+                    LaunchAgent.unregister()
                     return false
                 }
             }
@@ -281,8 +372,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showSelfCheck() {
-        let model = SelfCheckModel(snapshot: snapshot, settings: settings, log: log)
         if selfCheckWindow == nil {
+            let model = SelfCheckModel(snapshotProvider: { [weak self] in self?.snapshot ?? AgentSnapshot() },
+                                       settings: settings,
+                                       log: log)
+            selfCheckModel = model
             let hosting = NSHostingController(rootView: SelfCheckView(model: model))
             let window = NSWindow(contentViewController: hosting)
             window.title = "自检与日志"
@@ -292,6 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.center()
             selfCheckWindow = window
         }
+        selfCheckModel?.reload()
         NSApp.activate(ignoringOtherApps: true)
         selfCheckWindow?.makeKeyAndOrderFront(nil)
     }
@@ -303,12 +398,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             do {
                 try Installer.installAppBundle()
-                self.log.info("已安装到 \(Installer.paths.app.path)")
+                self.log.info("已原子安装到 \(Installer.paths.app.path)")
                 self.installWindow?.close()
                 self.installWindow = nil
-                NSWorkspace.shared.open(Installer.paths.app)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    NSApp.terminate(nil)
+                if Installer.isInstalled {
+                    self.registerLoginItemAndHandOffIfEnabled()
+                    return
+                }
+                // 未安装临时副本绝不自行调用 SMAppService.register()：先放锁，再唤起已安装副本带 --register-login-item 注册并退出。
+                let activeCore = self.core!
+                Task {
+                    await activeCore.stop()
+                    self.instanceLock.release()
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.arguments = [LaunchAgent.registerFlag]
+                    config.activates = false
+                    NSWorkspace.shared.openApplication(at: Installer.paths.app, configuration: config) { _, _ in
+                        Task { @MainActor in NSApp.terminate(nil) }
+                    }
                 }
             } catch {
                 self.showSimpleAlert(title: "安装没成功", message: "\(error)")
@@ -332,6 +439,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showAbout() {
+        let loginState: String
+        switch LaunchAgent.status {
+        case .enabled: loginState = "已开启"
+        case .requiresApproval: loginState = "等待系统设置批准"
+        default: loginState = "未开启"
+        }
         let info = """
         QBNAS 剪贴板代理 \(AgentVersion.string)
 
@@ -340,7 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         地址：\(settings.baseURLString)
         API Key：\(settings.keySourceDescription)
-        登录项：\(LaunchAgent.isInstalled() ? "已开启" : "未开启")
+        登录项：\(loginState)
         安装位置：\(Installer.currentBundle.path)
         """
         showSimpleAlert(title: "关于", message: info)
@@ -349,16 +462,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func confirmUninstall() {
         let alert = NSAlert()
         alert.messageText = "卸载 QBNAS 剪贴板代理？"
-        alert.informativeText = "会移除这个 app、登录项、本地队列和钥匙串里的 API Key。NAS 上的资源库和下载不受影响。"
+        alert.informativeText = "会移除这个 app（移至废纸篓）、登录项、本地队列和钥匙串里的 API Key。NAS 上的资源库和下载不受影响。"
         alert.addButton(withTitle: "卸载")
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
             log.info("开始卸载")
-            core.stop()
-            Installer.uninstall()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
+            let activeCore = core!
+            let bundleToRecycle = Installer.currentBundle
+            let shouldRecycle = Installer.isInstalledPath(bundleToRecycle)
+            Task {
+                await activeCore.stop()
+                self.instanceLock.release()
+                Installer.uninstallCore()
+                if shouldRecycle {
+                    NSWorkspace.shared.recycle([bundleToRecycle]) { _, _ in
+                        Task { @MainActor in NSApp.terminate(nil) }
+                    }
+                } else {
+                    NSApp.terminate(nil)
+                }
+            }
         }
     }
 

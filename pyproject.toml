@@ -5,27 +5,39 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "magnet-harvester"
 version = "3.0.0"
-description = "磁力链接采集与分类服务 — 自动爬取、AI 分类、NAS 下载"
-requires-python = ">=3.11"
+description = "磁力链接采集与本地规则分类服务 — 网页抓取、本地分类、飞牛下载中心"
+requires-python = ">=3.11,<3.15"
 readme = "README.md"
 license = {file = "LICENSE"}
 
 dependencies = [
-    "scrapling[fetchers]>=0.4.10,<0.5",
-    "playwright>=1.48",
+    "scrapling>=0.4.10,<0.5",
+    "curl_cffi>=0.7",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     "httpx>=0.27",
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
+    "tenacity>=9.0",
+    "cachetools>=5.5",
+    "sqlalchemy[asyncio]>=2.0.38",
+    "aiosqlite>=0.20",
+    "aiolimiter>=1.1",
+    "limits>=3.13",
+    "pathvalidate>=3.2",
+    "python-dotenv>=1.2.3",
 ]
 
 [project.optional-dependencies]
+browser = [
+    "playwright>=1.48",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "pytest-cov>=7.0",
     "ruff>=0.8",
+    "hypothesis>=6.100",
 ]
 
 [tool.setuptools.packages.find]

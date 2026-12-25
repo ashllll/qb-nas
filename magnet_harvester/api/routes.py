@@ -4,15 +4,16 @@ REST routes backed by AppContext dependency injection.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictBool
 from magnet_harvester.services.trackers import TrackerService
 
-from magnet_harvester.config import settings
+from magnet_harvester.config import read_secret, settings
 from magnet_harvester.context.app_context import (
     AppContext,
     ItemQueryLike,
@@ -22,7 +23,15 @@ from magnet_harvester.context.app_context import (
     get_context,
 )
 from magnet_harvester.errors import ErrorCategory, ErrorSeverity
-from magnet_harvester.models import Aria2ConfigUpdate, CrawlRequest, DownloadRequest, TaskStatus
+from magnet_harvester.models import (
+    STATUS_BUCKET_STATUSES,
+    Aria2ConfigUpdate,
+    CrawlRequest,
+    DownloadRequest,
+    ReclassifyRequest,
+    TaskStatus,
+)
+from magnet_harvester.services.user_actions import BatchLimitExceededError
 from magnet_harvester.utils.auth import require_api_key, resolve_auth
 from magnet_harvester.utils.infohash import normalize_infohash
 
@@ -89,6 +98,9 @@ async def get_stats(ctx: AppContext = Depends(get_context)):
 async def get_items(
     category: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
+    status_bucket: Optional[str] = Query(None),
+    q: Optional[str] = Query(None, max_length=200),
+    cursor: Optional[str] = Query(None, max_length=1024),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     order: str = Query("name", pattern="^(name|newest)$"),
@@ -96,8 +108,10 @@ async def get_items(
 ):
     if not status:
         status = "all"
-    if not category:
+    if not category or category == "all":
         category = None
+    if not status_bucket or status_bucket == "all":
+        status_bucket = None
     if status != "all":
         try:
             TaskStatus(status)
@@ -106,6 +120,12 @@ async def get_items(
                 status_code=422,
                 detail=f"Invalid status: {status}. Valid values: {[v.value for v in TaskStatus]}",
             )
+    valid_buckets = set(STATUS_BUCKET_STATUSES) | {"unknown"}
+    if status_bucket is not None and status_bucket not in valid_buckets:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid status_bucket: {status_bucket}. Valid values: {sorted(valid_buckets)}",
+        )
     if category is not None and category not in VALID_CATEGORIES:
         # StudioRule 会产生开放分类（厂牌名，如 SexArt）；库里真实存在的分类也要能筛。
         in_use = (await ctx.core.store.stats()).by_category
@@ -114,13 +134,26 @@ async def get_items(
                 status_code=422,
                 detail=f"Invalid category: {category}. Valid values: {sorted(VALID_CATEGORIES)}",
             )
-    result = await _item_queries(ctx).page_items(
-        category=category,
-        status=status,
-        limit=limit,
-        offset=offset,
-        order=order,
-    )
+    try:
+        result = await _item_queries(ctx).page_items(
+            category=category,
+            status=status,
+            status_bucket=status_bucket,
+            q=q,
+            limit=limit,
+            offset=offset,
+            order=order,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "detail": str(exc),
+                "code": "invalid_cursor",
+                "hint": "分页游标已失效或排序方式变更，请回到第 1 页重新翻页。",
+            },
+        ) from exc
     if ctx.runtime.stats is not None:
         ctx.runtime.stats.record_api_call()
     return result
@@ -128,7 +161,7 @@ async def get_items(
 
 @router.get("/api/items/search")
 async def search_items(
-    q: str = Query(..., min_length=1),
+    q: str = Query(..., min_length=1, max_length=200),
     limit: int = Query(20, ge=1, le=100),
     ctx: AppContext = Depends(get_context),
 ):
@@ -215,7 +248,7 @@ async def reload_classifier(
     ctx: AppContext = Depends(get_context),
     _=Depends(require_api_key),
 ):
-    return _classifier_reload(ctx)
+    return await asyncio.to_thread(_classifier_reload, ctx)
 
 
 @router.post("/api/download")
@@ -223,14 +256,28 @@ async def download_selected(
     req: DownloadRequest, ctx: AppContext = Depends(get_context), _=Depends(require_api_key)
 ):
     try:
-        result = await _actions(ctx).download(req.hashes)
+        if req.filter is not None:
+            result = await _actions(ctx).download_filtered(req.filter)
+        else:
+            result = await _actions(ctx).download(req.hashes or [])
+    except BatchLimitExceededError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "detail": str(exc),
+                "code": "batch_limit_exceeded",
+                "matched_count": exc.matched_count,
+                "max_batch": exc.max_batch,
+                "hint": "请先通过分类、状态或关键词缩小筛选范围，再分批提交下载。",
+            },
+        ) from exc
     except HTTPException:
         raise
     except Exception as exc:
         log.exception("download_selected 异常: %s", exc)
         raise HTTPException(status_code=503, detail="服务暂时不可用")
     if not isinstance(result, dict):
-        return JSONResponse({"status": "error", "reason": "unexpected response"}, status_code=503)
+        raise HTTPException(status_code=503, detail="服务内部错误")
     if result.get("status") == "error":
         raise HTTPException(status_code=503, detail=result.get("reason", "action failed"))
     return result
@@ -238,10 +285,13 @@ async def download_selected(
 
 @router.post("/api/reclassify")
 async def reclassify(
-    req: DownloadRequest, ctx: AppContext = Depends(get_context), _=Depends(require_api_key)
+    req: ReclassifyRequest, ctx: AppContext = Depends(get_context), _=Depends(require_api_key)
 ):
     try:
-        result = await _actions(ctx).reclassify(req.hashes)
+        if req.filter is not None:
+            result = await _actions(ctx).reclassify_filtered(req.filter)
+        else:
+            result = await _actions(ctx).reclassify(req.hashes or [])
     except HTTPException:
         raise
     except Exception as exc:
@@ -306,7 +356,7 @@ async def get_config(_=Depends(require_api_key)):
     return {
         "aria2_rpc_url": settings.ARIA2_RPC_URL,
         "aria2_save_path": settings.ARIA2_SAVE_PATH,
-        "aria2_secret_configured": bool(settings.ARIA2_SECRET.strip()),
+        "aria2_secret_configured": bool(read_secret(settings.ARIA2_SECRET).strip()),
     }
 
 
@@ -402,13 +452,15 @@ async def clear_items(
         log.warning("资源库被清空（scope=all）：%s", result)
         return result
     except Exception as exc:
-        log.exception("清空 items 失败")
+        error_id = uuid.uuid4().hex[:8]
+        log.exception("清空 items 失败 error_id=%s", error_id)
         raise HTTPException(
             status_code=503,
             detail={
-                "detail": f"清空资源库失败：{exc}",
+                "detail": f"清空资源库失败（错误号 {error_id}）",
                 "code": "clear_items_failed",
                 "hint": "资源库没有被清空。稍后重试；持续失败请查 NAS 日志。",
+                "error_id": error_id,
             },
         ) from exc
 
@@ -437,13 +489,15 @@ async def delete_item(
     try:
         removed = await _actions(ctx).remove_item(normalized)
     except Exception as exc:
-        log.exception("删除单条资源失败 hash=%s", normalized)
+        error_id = uuid.uuid4().hex[:8]
+        log.exception("删除单条资源失败 hash=%s error_id=%s", normalized, error_id)
         raise HTTPException(
             status_code=503,
             detail={
-                "detail": f"删除资源失败：{exc}",
+                "detail": f"删除资源失败（错误号 {error_id}）",
                 "code": "delete_item_failed",
                 "hint": "这条记录没有被删除。稍后重试；持续失败请查 NAS 日志。",
+                "error_id": error_id,
             },
         ) from exc
     if not removed:
@@ -456,6 +510,30 @@ async def delete_item(
             },
         )
     return {"status": "removed", "hash": normalized}
+
+
+@router.post("/api/items/{hash_key}/unlock-pending")
+async def unlock_pending_item(
+    hash_key: str,
+    ctx: AppContext = Depends(get_context),
+    _=Depends(require_api_key),
+):
+    """显式人工确认解锁：仅清理 gid=NULL 的未决提交占位行，防止僵尸锁死且绝不自动盲目重发。"""
+    normalized = normalize_infohash(hash_key)
+    if not normalized:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "detail": "hash 不是可识别的 infohash（40 位 hex 或 32 位 base32）",
+                "code": "invalid_infohash",
+                "hint": "请传入 40 位十六进制或 32 位 Base32 infohash。",
+            },
+        )
+    unlock = getattr(ctx.core.qbit, "unlock_pending_binding", None)
+    if not callable(unlock):
+        raise HTTPException(status_code=501, detail="当前下载器适配器不支持未决占位解锁")
+    unlocked = await unlock(normalized)
+    return {"status": "unlocked" if unlocked else "not_pending", "hash": normalized}
 
 
 @router.get("/api/categories")

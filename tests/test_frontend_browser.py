@@ -43,10 +43,29 @@ async def test_frontend_loads_css_and_javascript_as_local_modules(static_server_
         )
         await page.add_init_script(
             """
-            window.WebSocket = class {
-              constructor() { setTimeout(() => this.onopen?.(), 0); }
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = 0;
+                setTimeout(() => {
+                  if (this.readyState !== 0) return;
+                  this.readyState = 1;
+                  const ev = new Event("open");
+                  this.onopen?.(ev);
+                  this.dispatchEvent(ev);
+                }, 0);
+              }
               send() {}
-              close() {}
+              close(code = 1000, reason = "") {
+                this.readyState = 3;
+                const ev = typeof CloseEvent === "function"
+                  ? new CloseEvent("close", { code, reason })
+                  : Object.assign(new Event("close"), { code, reason });
+                this.onclose?.(ev);
+                this.dispatchEvent(ev);
+              }
             };
             """
         )
@@ -167,10 +186,29 @@ async def test_frontend_transport_and_item_state_behave_through_browser(static_s
         )
         await page.add_init_script(
             """
-            window.WebSocket = class {
-              constructor() { setTimeout(() => this.onopen?.(), 0); }
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = 0;
+                setTimeout(() => {
+                  if (this.readyState !== 0) return;
+                  this.readyState = 1;
+                  const ev = new Event("open");
+                  this.onopen?.(ev);
+                  this.dispatchEvent(ev);
+                }, 0);
+              }
               send() {}
-              close() {}
+              close(code = 1000, reason = "") {
+                this.readyState = 3;
+                const ev = typeof CloseEvent === "function"
+                  ? new CloseEvent("close", { code, reason })
+                  : Object.assign(new Event("close"), { code, reason });
+                this.onclose?.(ev);
+                this.dispatchEvent(ev);
+              }
             };
             """
         )
@@ -320,10 +358,29 @@ async def test_frontend_paginates_large_library_and_resets_on_filter(static_serv
         page = await browser.new_page()
         await page.add_init_script(
             """
-            window.WebSocket = class {
-              constructor() { setTimeout(() => this.onopen?.(), 0); }
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = 0;
+                setTimeout(() => {
+                  if (this.readyState !== 0) return;
+                  this.readyState = 1;
+                  const ev = new Event("open");
+                  this.onopen?.(ev);
+                  this.dispatchEvent(ev);
+                }, 0);
+              }
               send() {}
-              close() {}
+              close(code = 1000, reason = "") {
+                this.readyState = 3;
+                const ev = typeof CloseEvent === "function"
+                  ? new CloseEvent("close", { code, reason })
+                  : Object.assign(new Event("close"), { code, reason });
+                this.onclose?.(ev);
+                this.dispatchEvent(ev);
+              }
             };
             """
         )
@@ -379,10 +436,29 @@ async def test_frontend_api_timeout_is_reported_as_timeout(static_server_url):
         page = await browser.new_page()
         await page.add_init_script(
             """
-            window.WebSocket = class {
-              constructor() { setTimeout(() => this.onopen?.(), 0); }
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = 0;
+                setTimeout(() => {
+                  if (this.readyState !== 0) return;
+                  this.readyState = 1;
+                  const ev = new Event("open");
+                  this.onopen?.(ev);
+                  this.dispatchEvent(ev);
+                }, 0);
+              }
               send() {}
-              close() {}
+              close(code = 1000, reason = "") {
+                this.readyState = 3;
+                const ev = typeof CloseEvent === "function"
+                  ? new CloseEvent("close", { code, reason })
+                  : Object.assign(new Event("close"), { code, reason });
+                this.onclose?.(ev);
+                this.dispatchEvent(ev);
+              }
             };
             """
         )

@@ -1,0 +1,6 @@
+# 高敏感路径强制仓库所有者 Review（配合 GitHub Repository Rulesets 与原生 Auto-merge 使用）
+/.github/ @ashllll
+/deploy/ @ashllll
+/magnet_harvester/utils/auth.py @ashllll
+/magnet_harvester/api/security.py @ashllll
+/magnet_harvester/utils/url_validator.py @ashllll

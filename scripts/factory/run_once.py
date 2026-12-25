@@ -20,11 +20,35 @@ import time
 from pathlib import Path
 from typing import Any
 
-REPO = "ashllll/qb-nas"
+def _detect_remote_url() -> str:
+    env_url = os.environ.get("FACTORY_REMOTE_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        out = subprocess.check_output(
+            ["git", "remote", "get-url", "origin"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return ""
+
+
+def _detect_repo_slug(remote_url: str) -> str:
+    env_repo = os.environ.get("FACTORY_REPO", "").strip()
+    if env_repo:
+        return env_repo
+    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", remote_url)
+    return match.group(1) if match else ""
+
+
+REMOTE_URL = _detect_remote_url()
+REPO = _detect_repo_slug(REMOTE_URL)
 BASE = "main"
-REMOTE_URL = os.environ.get("FACTORY_REMOTE_URL", f"https://github.com/{REPO}.git")
 MODEL = os.environ.get("FACTORY_MODEL", "opencode-go/deepseek-v4.1-flash")
 OPENCODE = os.environ.get("OPENCODE_BIN") or str(Path.home() / ".opencode/bin/opencode")
+SANDBOX_IMAGE = os.environ.get("FACTORY_SANDBOX_IMAGE", "").strip()
 READY = "ready-for-agent"
 AGENT = "agent"
 RUNNING = "agent:running"
@@ -249,6 +273,37 @@ VERDICT: FAIL
 """
 
 
+def _run_opencode(prompt: str, *, worktree: Path, timeout: int, read_only: bool) -> subprocess.CompletedProcess[str]:
+    """在可选 Docker 隔离容器内运行 OpenCode，阻断 Issue Prompt Injection 对宿主机的访问。"""
+    if SANDBOX_IMAGE:
+        mount_mode = "ro" if read_only else "rw"
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--network=bridge",
+            "--security-opt=no-new-privileges:true",
+            "-v",
+            f"{worktree}:/workspace:{mount_mode}",
+            "-w",
+            "/workspace",
+            SANDBOX_IMAGE,
+            "opencode",
+            "run",
+            "--model",
+            MODEL,
+            "--auto",
+            prompt,
+        ]
+        return run(cmd, cwd=worktree, timeout=timeout)
+    if os.environ.get("FACTORY_ALLOW_UNSANDBOXED") != "1":
+        raise FactoryError(
+            "安全门禁：请通过 FACTORY_SANDBOX_IMAGE 指定隔离容器镜像运行代理"
+            "（或仅在受信任环境中显式设置 FACTORY_ALLOW_UNSANDBOXED=1）"
+        )
+    return run([OPENCODE, "run", "--model", MODEL, "--auto", prompt], cwd=worktree, timeout=timeout)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--issue", type=int, help="explicit issue number")
@@ -268,9 +323,11 @@ def main() -> int:
     issue: dict[str, Any] | None = None
     worktree: Path | None = None
     try:
+        if not REMOTE_URL or not REPO:
+            raise FactoryError("无法解析 GitHub 仓库地址，请检查 git remote origin 或设置 FACTORY_REMOTE_URL/FACTORY_REPO")
         if not shutil.which("gh"):
             raise FactoryError("gh is not installed")
-        if not Path(OPENCODE).exists():
+        if not SANDBOX_IMAGE and not Path(OPENCODE).exists():
             raise FactoryError(f"opencode not found: {OPENCODE}")
         root = repo_root()
         wip_guard()
@@ -290,10 +347,10 @@ def main() -> int:
         git("fetch", REMOTE_URL, f"{BASE}:refs/remotes/factory/main", cwd=root, timeout=300)
         git("worktree", "add", "-b", branch, str(worktree), "factory/main", cwd=root, timeout=300)
         if not (worktree / ".venv").exists():
-            run(["uv", "sync", "--extra", "dev", "--locked"], cwd=worktree, timeout=600)
+            run(["uv", "sync", "--python", "3.11", "--extra", "dev", "--extra", "browser", "--locked"], cwd=worktree, timeout=600)
 
         log("=== implementation ===")
-        run([OPENCODE, "run", "--model", MODEL, "--auto", implement_prompt(issue, worktree)], cwd=worktree, timeout=args.implement_timeout)
+        _run_opencode(implement_prompt(issue, worktree), worktree=worktree, timeout=args.implement_timeout, read_only=False)
 
         if git("rev-parse", "HEAD", cwd=worktree).stdout.strip() != git("rev-parse", "factory/main", cwd=worktree).stdout.strip():
             git("reset", "--soft", "factory/main", cwd=worktree)
@@ -314,7 +371,7 @@ def main() -> int:
         diff = git("diff", "--cached", "factory/main", cwd=worktree).stdout
         if len(diff) > 140_000:
             raise FactoryError(f"diff too large for review ({len(diff)} bytes)")
-        review = run([OPENCODE, "run", "--model", MODEL, "--auto", review_prompt(issue, diff)], cwd=worktree, timeout=args.review_timeout)
+        review = _run_opencode(review_prompt(issue, diff), worktree=worktree, timeout=args.review_timeout, read_only=True)
         review_text = (review.stdout or "") + (review.stderr or "")
         if re.search(r"VERDICT:\s*FAIL", review_text, re.I):
             raise FactoryError("independent review returned FAIL: " + review_text[-1200:])
@@ -341,8 +398,32 @@ def main() -> int:
 
 > 本 PR 由 agent 工厂生成，保持 draft，等待人工审阅；auto-merge 已跳过 agent 标签和 factory 分支。
 """
-        pr = gh("pr", "create", "--repo", REPO, "--draft", "--base", BASE, "--head", branch,
-                "--title", commit_message, "--body", pr_body, "--label", AGENT, "--label", IN_REVIEW, timeout=120)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+            tf.write(pr_body)
+            pr_body_file = Path(tf.name)
+        try:
+            pr = gh(
+                "pr",
+                "create",
+                "--repo",
+                REPO,
+                "--draft",
+                "--base",
+                BASE,
+                "--head",
+                branch,
+                "--title",
+                commit_message,
+                "--body-file",
+                str(pr_body_file),
+                "--label",
+                AGENT,
+                "--label",
+                IN_REVIEW,
+                timeout=120,
+            )
+        finally:
+            pr_body_file.unlink(missing_ok=True)
         pr_url = pr.stdout.strip().splitlines()[-1]
         gh("issue", "edit", str(number), "--repo", REPO, "--remove-label", RUNNING, "--add-label", IN_REVIEW)
         gh("issue", "comment", str(number), "--repo", REPO, "--body",

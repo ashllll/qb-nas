@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 新建隔离 worktree：从 origin/main 起分支，复用主仓 .venv / node_modules 与 husky shim。
+# 新建隔离 worktree：从 origin/main 起分支，跨平台复用/同步依赖与 husky shim。
 # 用法：bash scripts/worktree.sh <name> [branch]
 set -euo pipefail
 
@@ -26,7 +26,12 @@ COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
 MAIN_ROOT="$(dirname "$COMMON_DIR")"
 WORKTREE_ROOT="${QB_NAS_WORKTREE_ROOT:-$(dirname "$MAIN_ROOT")/qb-nas-factory-worktrees}"
 WORKTREE="$WORKTREE_ROOT/$NAME"
-REMOTE_URL="${QB_NAS_REMOTE_URL:-https://github.com/ashllll/qb-nas.git}"
+REMOTE_URL="${QB_NAS_REMOTE_URL:-$(git -C "$MAIN_ROOT" remote get-url origin 2>/dev/null || true)}"
+
+if [[ -z "$REMOTE_URL" ]]; then
+  echo "无法获取 git origin 远端地址，请通过 QB_NAS_REMOTE_URL 指定。" >&2
+  exit 1
+fi
 
 if [[ -e "$WORKTREE" ]]; then
   echo "worktree 已存在: $WORKTREE" >&2
@@ -40,19 +45,32 @@ else
   git worktree add -b "$BRANCH" "$WORKTREE" origin/main
 fi
 
-link_if_present() {
-  local src="$1" dst="$2"
-  if [[ ! -e "$src" ]]; then
-    echo "跳过（主仓不存在）: $src" >&2
-    return 0
+IS_WINDOWS=0
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+
+if [[ "$IS_WINDOWS" == "1" ]]; then
+  # 防止 Windows 上 100644/100755 权限漂移污染 diff
+  git -C "$WORKTREE" config core.filemode false || true
+  if command -v uv >/dev/null 2>&1; then
+    (cd "$WORKTREE" && uv sync --python 3.11 --extra dev --extra browser --locked)
   fi
-  if [[ -e "$dst" || -L "$dst" ]]; then
-    return 0
-  fi
-  ln -s "$src" "$dst"
-}
-link_if_present "$MAIN_ROOT/.venv" "$WORKTREE/.venv"
-link_if_present "$MAIN_ROOT/node_modules" "$WORKTREE/node_modules"
+else
+  link_if_present() {
+    local src="$1" dst="$2"
+    if [[ ! -e "$src" ]]; then
+      echo "跳过（主仓不存在）: $src" >&2
+      return 0
+    fi
+    if [[ -e "$dst" || -L "$dst" ]]; then
+      return 0
+    fi
+    ln -s "$src" "$dst"
+  }
+  link_if_present "$MAIN_ROOT/.venv" "$WORKTREE/.venv"
+  link_if_present "$MAIN_ROOT/node_modules" "$WORKTREE/node_modules"
+fi
 
 if [[ -d "$MAIN_ROOT/.husky/_" ]]; then
   mkdir -p "$WORKTREE/.husky"
@@ -61,12 +79,17 @@ else
   echo "警告：主仓没有 .husky/_，pre-commit 不会运行；先在主仓执行 npm run prepare。" >&2
 fi
 
-PY="$MAIN_ROOT/.venv/bin/python"
-if [[ -x "$PY" ]]; then
+PY=""
+if [[ -x "$WORKTREE/.venv/bin/python" ]]; then
+  PY="$WORKTREE/.venv/bin/python"
+elif [[ -x "$WORKTREE/.venv/Scripts/python.exe" ]]; then
+  PY="$WORKTREE/.venv/Scripts/python.exe"
+fi
+if [[ -n "$PY" ]]; then
   VERSION="$("$PY" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
   if [[ "$VERSION" != "3.11" ]]; then
-    echo "警告：主仓 .venv 是 Python ${VERSION}，项目按 3.11 验证。" >&2
-    echo "在主仓执行 uv sync --extra dev --locked，然后重建这个 worktree（或手动建 .venv）。" >&2
+    echo "警告：worktree .venv 是 Python ${VERSION}，项目按 3.11 验证。" >&2
+    echo "执行：uv sync --python 3.11 --extra dev --extra browser --locked" >&2
   fi
 fi
 

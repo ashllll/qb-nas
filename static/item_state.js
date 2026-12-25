@@ -17,6 +17,10 @@
     return STATUS_BUCKETS[status] || "unknown";
   }
 
+  const MAX_TOMBSTONES = 1000;
+  const TOMBSTONE_TTL_MS = 10 * 60 * 1000;
+  const MAX_SEEN_AT = 5000;
+
   class MagnetItemState {
     constructor({ parseTime } = {}) {
       this.items = new Map();
@@ -27,9 +31,40 @@
       // hash -> 最新已知 updated_at（epoch ms），用于丢弃延迟到达的旧事件。
       // 用数值比较而不是字符串比较：带不同偏移（Z / +08:00）的 ISO 串字典序会骗人。
       this.seenAt = new Map();
-      // hash -> 删除发生的 epoch ms。保留墓碑，否则删除后迟到的旧事件会把条目复活。
+      // hash -> 删除发生的 epoch ms。保留有界墓碑，否则删除后迟到的旧事件会把条目复活。
       this.removedAt = new Map();
-      this.parseTime = parseTime || ((value) => (global.MagnetTime ? global.MagnetTime.parse(value) : Date.parse(value)));
+      this.parseTime =
+        parseTime ||
+        ((value) =>
+          global.MagnetTime
+            ? global.MagnetTime.parse(value)
+            : Date.parse(value));
+    }
+
+    _pruneMaps(now = Date.now()) {
+      if (this.removedAt.size > 0) {
+        for (const [hash, ts] of this.removedAt) {
+          if (now - ts > TOMBSTONE_TTL_MS) {
+            this.removedAt.delete(hash);
+          }
+        }
+        while (this.removedAt.size > MAX_TOMBSTONES) {
+          const oldest = this.removedAt.keys().next().value;
+          if (oldest === undefined) break;
+          this.removedAt.delete(oldest);
+        }
+      }
+      while (this.seenAt.size > MAX_SEEN_AT) {
+        const oldest = this.seenAt.keys().next().value;
+        if (oldest === undefined) break;
+        if (this.items.has(oldest)) {
+          // 保留当前可见页内的版本记录，避免把正在展示的条目淘汰掉
+          this.seenAt.delete(oldest);
+          this.seenAt.set(oldest, Date.now());
+          break;
+        }
+        this.seenAt.delete(oldest);
+      }
     }
 
     versionOf(item) {
@@ -52,6 +87,13 @@
       });
     }
 
+    /* 服务端分页视图更新：仅替换当前页可见数据，绝不清空跨页勾选集合与版本表。 */
+    setPage(items = []) {
+      this.items.clear();
+      this.upsertMany(items);
+      this._pruneMaps();
+    }
+
     /**
      * 写入条目；返回 false 表示这是旧事件（updated_at 早于已知版本），已忽略。
      * 无 updated_at 的旧格式事件不做校验，直接写入（兼容）。
@@ -71,6 +113,7 @@
         this.seenAt.set(item.hash, version);
       }
       this.items.set(item.hash, item);
+      if (this.seenAt.size > MAX_SEEN_AT) this._pruneMaps();
       return true;
     }
 
@@ -92,6 +135,7 @@
       this.selected.delete(hash);
       this.seenAt.delete(hash);
       this.removedAt.set(hash, at);
+      this._pruneMaps(at);
       return this.items.delete(hash);
     }
 
@@ -124,7 +168,9 @@
     }
 
     setQuery(query) {
-      this.query = String(query || "").trim().toLocaleLowerCase();
+      this.query = String(query || "")
+        .trim()
+        .toLocaleLowerCase();
     }
 
     visible() {
@@ -137,7 +183,9 @@
         const haystack =
           `${item.name || ""} ${item.category || ""} ${item.source_url || ""}`.toLocaleLowerCase();
         return (
-          categoryMatch && statusMatch && (!this.query || haystack.includes(this.query))
+          categoryMatch &&
+          statusMatch &&
+          (!this.query || haystack.includes(this.query))
         );
       });
     }

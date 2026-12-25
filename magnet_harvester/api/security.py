@@ -1,15 +1,10 @@
-"""请求入口的安全护栏：Host（DNS rebinding）与跨源写（CSRF）。
+"""请求入口的安全护栏：拆分独立的 HostGuardMiddleware 与 OriginGuardMiddleware。
 
-为什么是中间件而不是每个接口的依赖：
-
-* DNS rebinding 的攻击面是**读**——攻击者页面把自己的域名解析到 NAS 的
-  局域网 IP，浏览器于是把 ``http://evil.example`` 当成同源，``fetch``
-  回来的 JSON 就能被读走。只给写接口加依赖挡不住这条路，所以 Host 校验
-  必须覆盖 API、页面和静态资源；WS 握手也走同一层。
-* 跨源写（CSRF）同理由入口统一挡，接口层的 ``require_api_key`` 再做一次
-  （防御纵深），两处共用 ``utils/auth.py`` 的同一份判定。
-
-判定细节见 ``magnet_harvester.utils.auth``；这里只负责在请求进门时执行。
+精确 Starlette LIFO 注册顺序（由内向外）：
+1. ``OriginGuardMiddleware``（最内，放行 CORSMiddleware 处理预检并在 401/错误响应附带 ACAO）
+2. ``CORSMiddleware``（中）
+3. ``HostGuardMiddleware``（次外，覆盖全部 HTTP 含 OPTIONS 预检与 WS，防 DNS rebinding）
+4. ``SecurityHeadersMiddleware``（最外，确保全部响应含 403/404 均携带严格 CSP）
 """
 
 from __future__ import annotations
@@ -27,8 +22,8 @@ from magnet_harvester.utils.auth import (
 )
 
 
-class SecurityGuardMiddleware:
-    """在进入应用前拒绝不可信的 Host 与跨源状态变更请求。"""
+class HostGuardMiddleware:
+    """在进入路由与 CORS 预检前拒绝不可信 Host（覆盖全部 HTTP 含 OPTIONS 与 WS）。"""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -41,13 +36,27 @@ class SecurityGuardMiddleware:
         headers = Headers(scope=scope)
         if not host_allowed(headers.get("host")):
             if scope["type"] == "websocket":
-                # 握手阶段直接关掉：DNS rebinding 不能借 WS 读实时数据。
                 await send({"type": "websocket.close", "code": 4403})
                 return
             response = JSONResponse(host_block_payload(), status_code=403)
             await response(scope, receive, send)
             return
 
+        await self.app(scope, receive, send)
+
+
+class OriginGuardMiddleware:
+    """拒绝浏览器发起的跨源写请求与跨源 WebSocket 握手（CSRF 防护）。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
         method = str(scope.get("method") or "").upper()
         if (scope["type"] == "websocket" or method not in SAFE_METHODS) and not origin_allowed(
             headers, str(scope.get("scheme") or "http")
@@ -62,11 +71,22 @@ class SecurityGuardMiddleware:
         await self.app(scope, receive, send)
 
 
-# 只放不依赖脚本模型的指令：严格 script-src 要等页面拆掉内联脚本/事件属性（见 #61）。
-# frame-ancestors 同时覆盖点击劫持；X-Frame-Options 兼容旧浏览器。
+class SecurityGuardMiddleware:
+    """兼容旧单中间件入口：同时执行 Host 校验与 Origin 校验。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._stack = HostGuardMiddleware(OriginGuardMiddleware(app))
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._stack(scope, receive, send)
+
+
+# 严格 CSP：全部脚本、样式、事件委托均已外置为静态资产，无任何内联脚本或样式。
 _SECURITY_HEADERS = {
     "content-security-policy": (
-        "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'"
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; connect-src 'self' ws: wss:; "
+        "form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     ),
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
@@ -105,9 +125,24 @@ def install_security_headers(app) -> None:
     app.state.security_headers_installed = True
 
 
-def install_security_guard(app) -> None:
-    """装上入口护栏；重复调用安全。"""
-    if getattr(app.state, "security_guard_installed", False):
+def install_origin_guard(app) -> None:
+    """装上跨源写/WS 护栏；重复调用安全。"""
+    if getattr(app.state, "origin_guard_installed", False):
         return
-    app.add_middleware(SecurityGuardMiddleware)
+    app.add_middleware(OriginGuardMiddleware)
+    app.state.origin_guard_installed = True
+
+
+def install_host_guard(app) -> None:
+    """装上 Host 护栏；重复调用安全。"""
+    if getattr(app.state, "host_guard_installed", False):
+        return
+    app.add_middleware(HostGuardMiddleware)
+    app.state.host_guard_installed = True
+
+
+def install_security_guard(app) -> None:
+    """装上完整入口护栏（先 Origin 后 Host）；重复调用安全。"""
+    install_origin_guard(app)
+    install_host_guard(app)
     app.state.security_guard_installed = True

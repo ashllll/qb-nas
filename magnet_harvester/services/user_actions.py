@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from weakref import WeakValueDictionary
 
 from magnet_harvester.context.app_context import BackgroundTaskSpawner, StatsTracker
-from magnet_harvester.models import MagnetItem, TaskStatus
+from magnet_harvester.models import (
+    MAX_BATCH_DOWNLOAD,
+    MAX_BATCH_RECLASSIFY,
+    ItemFilter,
+    MagnetItem,
+    TaskStatus,
+)
 from magnet_harvester.pipeline import PipelineProtocol
 from magnet_harvester.store import ItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
@@ -13,6 +21,17 @@ from magnet_harvester.utils.bg_tasks import BGTaskManager
 from magnet_harvester.utils.infohash import normalize_infohash
 
 log = logging.getLogger(__name__)
+
+
+class BatchLimitExceededError(ValueError):
+    """按筛选条件批量下载命中数超过单次硬上限（保护 fnOS aria2bridge）。"""
+
+    def __init__(self, matched_count: int, max_batch: int = MAX_BATCH_DOWNLOAD):
+        self.matched_count = matched_count
+        self.max_batch = max_batch
+        super().__init__(
+            f"当前筛选命中 {matched_count} 条可下载资源，超过单次批量上限 {max_batch} 条"
+        )
 
 
 class UserActionExecutor:
@@ -33,6 +52,9 @@ class UserActionExecutor:
         self._discovery = discovery
         self._classification = classification
         self._stats = stats
+        self._download_lock = asyncio.Lock()
+        self._in_flight_downloads: set[str] = set()
+        self._hash_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def _spawn(self, coro, *, name: str) -> bool:
         if self._task_manager is None:
@@ -68,32 +90,78 @@ class UserActionExecutor:
         if self._pipeline is None:
             return {"status": "error", "reason": "pipeline unavailable"}
 
-        # 预检：与 DownloadTransitions.submitting 的前置条件一致（pending/error → adding），
-        # 避免「已提交 N 个」与实际受理数不符、被跳过的条目毫无反馈
+        # 原子抢占 + 在途去重：杜绝快速双击同一条目重复计数 stats.record_download() 或双倍派发。
         hashes = list(dict.fromkeys(normalize_infohash(h) or h for h in hashes))
         eligible: list[str] = []
         skipped = 0
-        stored = await self._store.get_many(hashes)
-        for h in hashes:
-            item = stored.get(h)
-            if item is not None and item.status in {TaskStatus.pending, TaskStatus.error}:
-                eligible.append(h)
-            else:
-                skipped += 1
+        async with self._download_lock:
+            stored = await self._store.get_many(hashes)
+            for h in hashes:
+                item = stored.get(h)
+                if (
+                    h not in self._in_flight_downloads
+                    and item is not None
+                    and item.status in {TaskStatus.pending, TaskStatus.error}
+                ):
+                    eligible.append(h)
+                else:
+                    skipped += 1
 
-        if not eligible:
+            if not eligible:
+                return {
+                    "status": "skipped",
+                    "count": 0,
+                    "skipped": skipped,
+                    "reason": "所选条目均已在下载队列或状态不可提交",
+                }
+
+            self._in_flight_downloads.update(eligible)
+            download_coro = self._pipeline.download(eligible)
+
+            async def _run_guarded(batch: list[str], coro) -> None:
+                try:
+                    await coro
+                finally:
+                    for item_hash in batch:
+                        self._in_flight_downloads.discard(item_hash)
+
+            if not self._spawn(_run_guarded(list(eligible), download_coro), name=task_name):
+                close = getattr(download_coro, "close", None)
+                if close is not None:
+                    close()
+                for item_hash in eligible:
+                    self._in_flight_downloads.discard(item_hash)
+                return {"status": "error", "reason": "task manager unavailable"}
+            if self._stats is not None:
+                self._stats.record_download()
+        return {"status": "started", "count": len(eligible), "skipped": skipped}
+
+    async def download_filtered(
+        self,
+        item_filter: ItemFilter,
+        *,
+        task_name: str = "download_filtered",
+    ) -> dict:
+        """按服务端筛选条件批量下载：先与 {pending, error} 求交集，再强加 500 条硬上限。"""
+        if self._pipeline is None:
+            return {"status": "error", "reason": "pipeline unavailable"}
+        matched_total, hashes, _ = await self._store.query_filtered_hashes(
+            category=item_filter.category,
+            status_bucket=item_filter.status_bucket,
+            q=item_filter.q,
+            allowed_statuses={TaskStatus.pending.value, TaskStatus.error.value},
+            limit=MAX_BATCH_DOWNLOAD,
+        )
+        if matched_total > MAX_BATCH_DOWNLOAD:
+            raise BatchLimitExceededError(matched_total, MAX_BATCH_DOWNLOAD)
+        if not hashes:
             return {
                 "status": "skipped",
                 "count": 0,
-                "skipped": skipped,
-                "reason": "所选条目均已在下载队列或状态不可提交",
+                "skipped": 0,
+                "reason": "当前筛选条件下没有可提交的待下载资源",
             }
-
-        if not self._spawn(self._pipeline.download(eligible), name=task_name):
-            return {"status": "error", "reason": "task manager unavailable"}
-        if self._stats is not None:
-            self._stats.record_download()
-        return {"status": "started", "count": len(eligible), "skipped": skipped}
+        return await self.download(hashes, task_name=task_name)
 
     async def download_pending(self) -> dict:
         pending = await self._store.get_pending()
@@ -121,6 +189,34 @@ class UserActionExecutor:
         if not self._spawn(self._pipeline.reclassify(hashes), name="reclassify"):
             return {"status": "error", "reason": "task manager unavailable"}
         return {"status": "started"}
+
+    async def reclassify_filtered(self, item_filter: ItemFilter) -> dict:
+        """按服务端筛选条件流式分批重分类（每批 500 条 Keyset 游标，绝不整库拉入内存）。"""
+        if self._pipeline is None:
+            return {"status": "error", "reason": "pipeline unavailable"}
+
+        pipeline = self._pipeline
+
+        async def _stream_reclassify() -> None:
+            after_hash: str | None = None
+            while True:
+                _, batch, next_after = await self._store.query_filtered_hashes(
+                    category=item_filter.category,
+                    status_bucket=item_filter.status_bucket,
+                    q=item_filter.q,
+                    after_hash=after_hash,
+                    limit=MAX_BATCH_RECLASSIFY,
+                )
+                if not batch:
+                    break
+                await pipeline.reclassify(batch)
+                if next_after is None:
+                    break
+                after_hash = next_after
+
+        if not self._spawn(_stream_reclassify(), name="reclassify_filtered"):
+            return {"status": "error", "reason": "task manager unavailable"}
+        return {"status": "started", "mode": "filter"}
 
     async def manually_reclassify(self, hash_prefix: str, category: str) -> dict:
         if len(hash_prefix) < 8:

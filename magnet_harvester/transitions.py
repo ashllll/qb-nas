@@ -1,13 +1,9 @@
 """
 Magnet item lifecycle modules apply state changes and publish events.
 
-This module encapsulates the knowledge of what state transitions exist for a
-Magnet item and which events each transition should publish.
-
 Organized into three deep modules: Discovery, Classification, and Download.
-Callers depend only on the lifecycle module they use.
-
-Used by HarvestPipeline during crawl→classify→download orchestration.
+All concurrent state mutations use atomic status guards and optimistic locking
+(CAS version with bounded retries) to prevent lost updates and zombie states.
 """
 
 from __future__ import annotations
@@ -16,14 +12,15 @@ import asyncio
 import logging
 
 from magnet_harvester.bus import Event, EventType, MessageBus
-from magnet_harvester.qbit_client.mapper import TorrentStatusMapper
-from magnet_harvester.utils.serializers import item_payload
 from magnet_harvester.models import MagnetItem, TaskStatus
+from magnet_harvester.qbit_client.mapper import TorrentStatusMapper
+from magnet_harvester.qbit_client.paths import _safe_fs_segment
 from magnet_harvester.store import ItemStore
+from magnet_harvester.utils.serializers import item_payload
 
 log = logging.getLogger(__name__)
 
-# 下载失败可写入的来源：除终态外的所有状态（以后新增状态默认也允许，别漏）
+# 下载失败可写入的来源：除终态外的所有状态
 _FAILABLE_STATUSES = frozenset(TaskStatus) - {
     TaskStatus.success,
     TaskStatus.error,
@@ -31,6 +28,13 @@ _FAILABLE_STATUSES = frozenset(TaskStatus) - {
 }
 # qB 里消失只不该覆盖「已成功」，其余状态都可以标成 removed
 _REMOVABLE_STATUSES = frozenset(TaskStatus) - {TaskStatus.success}
+
+# 乐观锁 CAS 最大重试次数（防止高并发下无界自旋，3 次仍冲突则交由下一同步轮次处理）
+_MAX_CAS_RETRIES = 3
+
+
+class OptimisticLockConflict(RuntimeError):
+    """乐观锁 CAS 在有界重试后仍冲突：本轮未提交，不许提前消费 removed_hashes。"""
 
 
 # ── 共享事件发射辅助 ──────────────────────────
@@ -44,18 +48,16 @@ class _TransitionBase:
         self._bus = bus
 
     async def _emit_item_changed(self, item: MagnetItem | None) -> None:
-        """发射 STORE_CHANGED 事件；写入已返回最新条目，不再回读。"""
         if item is not None:
             await self._bus.emit(Event(EventType.STORE_CHANGED, {"item": item_payload(item)}))
 
     async def _emit_download_result(
         self, item: MagnetItem | None, previous_status: TaskStatus | None = None
     ) -> None:
-        """发射 DOWNLOAD_RESULT 事件（状态变化或进入终态时）。"""
         if item is None:
             return
         if previous_status is not None and previous_status == item.status:
-            return  # 状态未变化，跳过重复事件
+            return
         is_terminal = item.status in {TaskStatus.success, TaskStatus.error}
         is_new_phase = previous_status in {
             TaskStatus.pending,
@@ -95,20 +97,14 @@ class DiscoveryTransitions(_TransitionBase):
         return True
 
     async def cleared(self) -> int:
-        """Clear all Magnet items and publish the collection change."""
         count = await self._store.clear()
-        await self._bus.emit(Event(EventType.ITEMS_CLEARED, {}))
+        await self._bus.emit(Event(EventType.ITEMS_CLEARED, {"count": count}))
         remaining = await self._store.count()
         if remaining > 0:
             log.warning("cleared() 后 store 仍有 %d 个条目（并发写入）", remaining)
         return count
 
     async def removed(self, hash_key: str) -> bool:
-        """删除单条资源记录并通知界面立即移除。
-
-        只删资源库里的这一行，**不动下载中心里的任务**：用户真实下载队列
-        不归资源库管（约定：测试条目用完删掉，但不许动下载中心队列）。
-        """
         if not await self._store.remove(hash_key):
             return False
         try:
@@ -122,11 +118,6 @@ class ClassificationTransitions(_TransitionBase):
     """分类域：分类生命周期相关的状态转换。"""
 
     async def started(self, hash_key: str) -> bool:
-        """进入分类中。
-
-        只允许从 pending/error 进入：分类与「用户点下载」「qB 状态同步」是并发的，
-        读一次再无条件写回会把别人刚写好的 adding/downloading/paused 覆盖掉。
-        """
         item = await self._store.update_if_status(
             hash_key,
             {TaskStatus.pending, TaskStatus.error},
@@ -149,18 +140,20 @@ class ClassificationTransitions(_TransitionBase):
             progress=0.0,
             torrent_state=None,
             error_msg=None,
+            category_locked=False,
         )
         if item is None:
             log.warning(
                 "classified 跳过 %s（不在 classifying，可能已被并发删除或转入下载）", hash_key
             )
-            return
+            return None
         await self._bus.emit(
             Event(
                 EventType.CLASSIFY_DONE,
                 {
                     "hash": hash_key,
                     "category": category,
+                    "status": item.status.value,
                     "confidence": result.get("confidence", ""),
                     "reason": result.get("reason", ""),
                     "updated_at": item.updated_at.isoformat(),
@@ -183,12 +176,15 @@ class ClassificationTransitions(_TransitionBase):
         await self._emit_item_changed(item)
 
     async def manually_classified(self, hash_key: str, category: str) -> bool:
-        """手动分类：更新 + CLASSIFY_DONE + emit_item_changed"""
-        item = await self._store.get(hash_key)
-        if item is None or item.status not in {TaskStatus.pending, TaskStatus.error}:
-            return False
-        # 只更新分类字段，避免先读取再写回 save_path 时覆盖并发中的路径变更。
-        item = await self._store.update(hash_key, category=category)
+        """手动分类：原子状态守卫 + 同步更新 save_path + 锁定 category_locked 防止下载时被覆写。"""
+        safe_segment = _safe_fs_segment(category)
+        item = await self._store.update_if_status(
+            hash_key,
+            {TaskStatus.pending, TaskStatus.error},
+            category=category,
+            save_path=safe_segment,
+            category_locked=True,
+        )
         if item is None:
             return False
         await self._bus.emit(
@@ -197,6 +193,7 @@ class ClassificationTransitions(_TransitionBase):
                 {
                     "hash": hash_key,
                     "category": category,
+                    "status": item.status.value,
                     "confidence": "manual",
                     "reason": "手动修改",
                     "updated_at": item.updated_at.isoformat(),
@@ -210,7 +207,6 @@ class ClassificationTransitions(_TransitionBase):
 class DownloadTransitions(_TransitionBase):
     """下载域：下载生命周期相关的状态转换。"""
 
-    # 启动时一次最多回收多少条「卡在加入中」的记录；正常机器远到不了这个量。
     RECOVER_LIMIT = 1000
     INTERRUPTED_ADDING_MSG = (
         "上次提交到下载中心时服务被中断，结果未知；已取得任务编号的记录会自动同步。"
@@ -222,24 +218,25 @@ class DownloadTransitions(_TransitionBase):
         self._submit_lock = asyncio.Lock()
 
     async def recover_interrupted(self) -> int:
-        """服务启动时调用：把「正在加入 qB」的半截条目退回可重试状态。
+        """服务启动时回收进程异常中断导致的僵尸态：
 
-        ``adding`` 只出现在 qB add 调用进行中的那一小段：进程在这中间没了（容器
-        重启、kill -9、部署重建），条目就永远停在「添加中」——qB 同步查不到种子
-        不会管它，``download``/``reclassify`` 又都不收 adding，界面没有任何重试入口。
-        这里把它改成 ``error`` 并写清原因：同步循环认得 error（qB 里真有这条会自己
-        长回去），用户也能直接重新点下载。
+        - ``adding`` → ``TaskStatus.error``（``torrent_state="submit_interrupted"``，
+          严守防重复下载铁律，由同步循环核对或用户核实后再试）；
+        - ``classifying`` → ``TaskStatus.pending``（本地纯计算无外部副作用，直接退回待处理）。
         """
+        recovered = 0
+
+        # 1. 回收中断的 adding → error（防重复提交）
         try:
-            pending = await self._store.list(
+            adding_items = await self._store.list(
                 status=TaskStatus.adding.value, limit=self.RECOVER_LIMIT
             )
         except Exception:
-            log.exception("读取「加入中」条目失败，跳过本次恢复")
-            return 0
+            log.exception("读取「加入中」条目失败，跳过 adding 恢复")
+            adding_items = []
 
-        recovered = 0
-        for item in pending:
+        adding_recovered = 0
+        for item in adding_items:
             updated = await self._store.update_if_status(
                 item.hash,
                 {TaskStatus.adding},
@@ -249,19 +246,49 @@ class DownloadTransitions(_TransitionBase):
             )
             if updated is None:
                 continue
+            adding_recovered += 1
             recovered += 1
             await self._emit_item_changed(updated)
-        if recovered:
+        if adding_recovered:
             log.warning(
                 "上次运行有 %d 条「加入 qB」被中断，已退回可重试状态（%s）",
-                recovered,
+                adding_recovered,
                 self.INTERRUPTED_ADDING_MSG,
             )
-        if len(pending) >= self.RECOVER_LIMIT:
+        if len(adding_items) >= self.RECOVER_LIMIT:
             log.warning(
                 "「加入中」条目达到回收上限 %d 条，其余留给 qB 同步处理",
                 self.RECOVER_LIMIT,
             )
+
+        # 2. 回收中断的 classifying → pending（消除永久僵尸态）
+        try:
+            classifying_items = await self._store.list(
+                status=TaskStatus.classifying.value, limit=self.RECOVER_LIMIT
+            )
+        except Exception:
+            log.exception("读取「分类中」条目失败，跳过 classifying 恢复")
+            classifying_items = []
+
+        classifying_recovered = 0
+        for item in classifying_items:
+            updated = await self._store.update_if_status(
+                item.hash,
+                {TaskStatus.classifying},
+                status=TaskStatus.pending,
+                error_msg=None,
+            )
+            if updated is None:
+                continue
+            classifying_recovered += 1
+            recovered += 1
+            await self._emit_item_changed(updated)
+        if classifying_recovered:
+            log.warning(
+                "上次运行有 %d 条「分类中」被中断，已恢复为待处理（pending）",
+                classifying_recovered,
+            )
+
         return recovered
 
     async def submitting(self, hash_key: str) -> bool:
@@ -269,7 +296,6 @@ class DownloadTransitions(_TransitionBase):
             item = await self._store.get(hash_key)
             if item is None:
                 return False
-            # 分类与同步也会改状态，读取后的迁移仍必须原子校验。
             updated = await self._store.update_if_status(
                 hash_key,
                 {TaskStatus.pending, TaskStatus.error},
@@ -285,7 +311,6 @@ class DownloadTransitions(_TransitionBase):
         return True
 
     async def submitted(self, hash_key: str):
-        # 只从 adding 原子迁移：get 与 update 之间 qB 同步可能已推进状态，不能覆盖
         item = await self._store.update_if_status(
             hash_key,
             {TaskStatus.adding},
@@ -306,7 +331,6 @@ class DownloadTransitions(_TransitionBase):
         *,
         expected_statuses: set[TaskStatus] | frozenset[TaskStatus] = _FAILABLE_STATUSES,
     ):
-        # 提交失败可收窄到 adding，避免覆盖同步器已推进的活跃状态。
         item = await self._store.update_if_status(
             hash_key,
             expected_statuses,
@@ -324,18 +348,29 @@ class DownloadTransitions(_TransitionBase):
         except Exception:
             log.exception("download failure DOWNLOAD_RESULT 发送失败 hash=%s", hash_key)
 
-    async def removed(self, hash_key: str, previous_status: TaskStatus | None):
-        """任务已从下载器中移除。"""
+    async def removed(
+        self,
+        hash_key: str,
+        previous_status: TaskStatus | None,
+        *,
+        expected_version: int | None = None,
+    ) -> bool:
+        """任务已从下载器中移除；返回 True 表示写入成功。"""
+        kwargs: dict = {}
+        if expected_version is not None:
+            kwargs["expected_version"] = expected_version
         item = await self._store.update_if_status(
             hash_key,
             _REMOVABLE_STATUSES,
             status=TaskStatus.error,
             error_msg="任务已从下载器中移除",
             torrent_state="removed",
+            **kwargs,
         )
         if item is None:
-            return
+            return False
         await self.state_changed(item, previous_status)
+        return True
 
     async def status_changed(
         self,
@@ -343,23 +378,49 @@ class DownloadTransitions(_TransitionBase):
         *,
         fields: dict,
         previous_status: TaskStatus | None,
-    ):
-        """同步 qB 状态：更新字段 + state_changed"""
+        expected_version: int | None = None,
+    ) -> bool:
+        """同步 qB 状态：支持乐观锁版本 CAS 更新，返回是否成功落盘。"""
         if not fields:
-            return
-        item = await self._store.update(hash_key, **fields)
+            return False
+        kwargs = dict(fields)
+        if expected_version is not None:
+            kwargs["expected_version"] = expected_version
+        item = await self._store.update(hash_key, **kwargs)
         if item is None:
-            return
+            return False
         await self.state_changed(item, previous_status)
+        return True
 
     async def state_changed(
         self,
         item: MagnetItem,
         previous_status: TaskStatus | None = None,
     ):
-        """emit_item_changed + 有条件 emit_download_result"""
         await self._emit_item_changed(item)
         await self._emit_download_result(item, previous_status)
+
+    @staticmethod
+    def _compute_snapshot_diff(item: MagnetItem, mapped: dict) -> dict:
+        fields: dict = {}
+        if mapped["status"] is None:
+            if item.progress != mapped["progress"]:
+                fields["progress"] = mapped["progress"]
+            return fields
+
+        if item.status != mapped["status"]:
+            fields["status"] = mapped["status"]
+        if item.progress != mapped["progress"]:
+            fields["progress"] = mapped["progress"]
+        if item.torrent_state != mapped["torrent_state"]:
+            fields["torrent_state"] = mapped["torrent_state"]
+        mapped_error = mapped.get("error_msg")
+        if mapped["status"] == TaskStatus.error and mapped_error:
+            if item.error_msg != mapped_error:
+                fields["error_msg"] = mapped_error
+        elif item.error_msg and mapped["status"] != TaskStatus.error:
+            fields["error_msg"] = None
+        return fields
 
     async def reconcile_snapshot(
         self,
@@ -369,19 +430,29 @@ class DownloadTransitions(_TransitionBase):
         *,
         was_removed: bool = False,
     ) -> bool:
-        """Reconcile a tracked MagnetItem against a download-center torrent snapshot.
+        """乐观锁有界重试（最多 3 次）对账下载状态；持续冲突抛 OptimisticLockConflict 防止丢终态。"""
+        current: MagnetItem | None = item
 
-        If the torrent snapshot is missing and the hash was recently removed,
-        mark the item as error/removed (unless it already succeeded). If a
-        torrent snapshot is present, compute field diffs via *mapper* and apply
-        a status-changed transition.
-
-        Returns True if the item was modified, False otherwise.
-        """
         if torrent is None:
-            if was_removed and item.status != TaskStatus.success:
-                await self.removed(hash_key, item.status)
-                return True
+            if not was_removed:
+                return False
+            for attempt in range(_MAX_CAS_RETRIES):
+                if current is None or current.status == TaskStatus.success:
+                    return False
+                ok = await self.removed(
+                    hash_key,
+                    current.status,
+                    expected_version=current.version,
+                )
+                if ok:
+                    return True
+                current = await self._store.get(hash_key)
+                if current is None or current.status == TaskStatus.success:
+                    return False
+                if attempt + 1 >= _MAX_CAS_RETRIES:
+                    raise OptimisticLockConflict(
+                        f"reconcile_snapshot removed CAS 冲突超过 {_MAX_CAS_RETRIES} 次 hash={hash_key}"
+                    )
             return False
 
         try:
@@ -394,41 +465,25 @@ class DownloadTransitions(_TransitionBase):
             log.warning("无法映射 torrent 状态，跳过 hash=%s", hash_key, exc_info=True)
             return False
 
-        fields: dict = {}
-
-        if mapped["status"] is None:
-            # 增量里 state 还没到（字段未到 ≠ 状态未知）：只同步进度，
-            # 不动 status / torrent_state / error_msg，更不许把正在下载的任务说成失败。
-            if item.progress != mapped["progress"]:
-                fields["progress"] = mapped["progress"]
-            if fields:
-                await self.status_changed(
-                    hash_key,
-                    fields=fields,
-                    previous_status=item.status,
-                )
-                return True
-            return False
-
-        if item.status != mapped["status"]:
-            fields["status"] = mapped["status"]
-        if item.progress != mapped["progress"]:
-            fields["progress"] = mapped["progress"]
-        if item.torrent_state != mapped["torrent_state"]:
-            fields["torrent_state"] = mapped["torrent_state"]
-        mapped_error = mapped.get("error_msg")
-        if mapped["status"] == TaskStatus.error and mapped_error:
-            # qB 侧异常（missingFiles/error/unknown）透传真实原因，替代笼统提示
-            if item.error_msg != mapped_error:
-                fields["error_msg"] = mapped_error
-        elif item.error_msg and mapped["status"] != TaskStatus.error:
-            fields["error_msg"] = None
-
-        if fields:
-            await self.status_changed(
+        for attempt in range(_MAX_CAS_RETRIES):
+            if current is None:
+                return False
+            fields = self._compute_snapshot_diff(current, mapped)
+            if not fields:
+                return False
+            ok = await self.status_changed(
                 hash_key,
                 fields=fields,
-                previous_status=item.status,
+                previous_status=current.status,
+                expected_version=current.version,
             )
-            return True
+            if ok:
+                return True
+            current = await self._store.get(hash_key)
+            if current is None:
+                return False
+            if attempt + 1 >= _MAX_CAS_RETRIES:
+                raise OptimisticLockConflict(
+                    f"reconcile_snapshot update CAS 冲突超过 {_MAX_CAS_RETRIES} 次 hash={hash_key}"
+                )
         return False

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import List, Tuple
 
+from magnet_harvester.classifier.limits import clip_name
+
 # ═══════════════════════════════════════════════════
 # 分类规则（按优先级排列，先匹配先返回）
 # ═══════════════════════════════════════════════════
@@ -73,9 +75,12 @@ COMPILED_LOCAL_RULES: list[tuple[re.Pattern, str]] = [
 
 
 def classify_local(name: str) -> str:
-    """使用本地规则分类，按优先级匹配"""
+    """使用本地规则分类，按优先级匹配（先类型校验并 clip_name 防超长输入正则退化）。"""
+    if not isinstance(name, str):
+        return "其他"
+    safe_name = clip_name(name)
     for pattern, cat in COMPILED_LOCAL_RULES:
-        if pattern.search(name):
+        if pattern.search(safe_name):
             return cat
     return "其他"
 

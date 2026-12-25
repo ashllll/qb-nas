@@ -20,29 +20,32 @@ from magnet_harvester.models import IngestRequest
 from magnet_harvester.services.probe import CachedProbe
 from magnet_harvester.utils.auth import require_api_key
 from magnet_harvester.utils.torrent import MAX_TORRENT_BYTES
+from magnet_harvester.version import get_version
 
 log = logging.getLogger(__name__)
 
 router = APIRouter()
 
-SERVICE_VERSION = "3.1.0"
+SERVICE_VERSION = get_version()
 
-# qB 离线时单次 ping 会重试到十几秒；探测结果缓存 10 秒、单次最多等 1.5 秒，
-# 菜单栏与页面轮询不会因此被拖慢。
-_qbit_probe = CachedProbe(ttl=10.0, timeout=1.5)
+
+def _probe_for(ctx: AppContext) -> CachedProbe:
+    """从 DI 容器读取共享探针，杜绝模块级可变全局在热替换/多实例间状态撕裂。"""
+    probe = getattr(ctx.runtime, "qbit_probe", None)
+    if probe is None:
+        probe = CachedProbe(ttl=10.0, timeout=1.5)
+        ctx.runtime.qbit_probe = probe
+    return probe
 
 
 async def _qbit_ok(ctx: AppContext) -> bool:
-    return await _qbit_probe.read(ctx.core.qbit.ping)
+    return await _probe_for(ctx).read(ctx.core.qbit.ping)
 
 
 async def _qbit_status(ctx: AppContext) -> dict:
-    """qB 可用性 + 失败原因。
-
-    只回一个 ``ok: bool`` 时，界面只能写「qB 离线」——用户不知道是地址错、
-    密码错还是网络不通。这里把客户端记录的 last_error 一起给出（不含凭据）。
-    """
-    ok = await _qbit_ok(ctx)
+    """qB 可用性 + 失败原因。"""
+    probe = _probe_for(ctx)
+    ok = await probe.read(ctx.core.qbit.ping)
     reason = ""
     if not ok:
         try:
@@ -51,13 +54,10 @@ async def _qbit_status(ctx: AppContext) -> dict:
             reason = ""
         reason = reason.strip()[:200]
     if not reason:
-        # 客户端没留下原因（例如它的 ping 被别的 ping 挡在锁上、直接取消），
-        # 用探针自己的观察兜底：至少要说清「这次没问到 qB」，而不是一片空白。
-        reason = str(getattr(_qbit_probe, "last_reason", "") or "")
+        reason = str(getattr(probe, "last_reason", "") or "")
     return {
         "ok": ok,
         "reason": reason or None,
-        # 客户端没留下具体原因时，给一句"该查什么"，不编造原因
         "hint": None
         if ok
         else "检查「连接设置」里的 RPC 地址与密钥，以及桥接状态页中飞牛下载中心的连通性。",
@@ -179,8 +179,8 @@ async def list_jobs(
 ):
     service = _ingest_service(ctx)
     return {
-        "counts": service.job_counts(),
-        "jobs": service.list_jobs(limit=limit, status=status),
+        "counts": await service.job_counts(),
+        "jobs": await service.list_jobs(limit=limit, status=status),
     }
 
 
@@ -191,7 +191,7 @@ async def get_job(
     _=Depends(require_api_key),
 ):
     service = _ingest_service(ctx)
-    job = service.get_job(job_id)
+    job = await service.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     return job
@@ -206,7 +206,12 @@ async def retry_job(
     service = _ingest_service(ctx)
     result = await service.retry_job(job_id)
     if not result.get("ok"):
-        # 任务不存在 404；任务在但执行器没起来是 503（可稍后重试）。
-        code = 503 if result.get("status") == "error" else 404
+        status_val = result.get("status")
+        if status_val == "conflict":
+            code = 409
+        elif status_val == "error":
+            code = 503
+        else:
+            code = 404
         raise HTTPException(status_code=code, detail=result.get("reason") or "任务不存在")
     return result

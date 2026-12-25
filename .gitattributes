@@ -1,0 +1,35 @@
+# 跨平台行尾与二进制声明（P1-25）：统一 LF 防止 Windows CRLF 污染 POSIX 脚本与 Python 源码
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.command text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.cjs text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.swift text eol=lf
+*.plist text eol=lf
+*.patch text eol=lf
+.husky/* text eol=lf
+
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.sqlite binary
+*.sqlite3 binary
+*.db binary
+*.tar binary
+*.gz binary

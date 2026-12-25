@@ -25,11 +25,12 @@ wheels/
 .installed.cfg
 *.egg
 
-# 虚拟环境
+# 虚拟环境（也匹配 worktree 软链）
 venv/
 ENV/
 env/
 .venv/
+.venv
 
 # IDE
 .idea/
@@ -61,20 +62,27 @@ test-results/
 .cache/
 .coverage
 .coverage.*
+.hypothesis/
+.pytest_cache/
+.ruff_cache/
 
-# 代码分析缓存与本地 MCP 配置（含机器绝对路径）
+# 代码分析缓存、个人 Hook 与本地 MCP 配置
 .codegraph/
 .codebase-memory/
+.context/
+.claude/settings.local.json
 .mcp.json
+codegraph.json
+enable-agent-skills-hooks.ps1
 
-# Agent 配置
+# Agent 与隔离工作树
+.agents/
+.worktrees/
 .reasonix/
 reasonix.toml
 .planning/
-architecture-review-*.html
-
-# 会话延续产物（已弃用，不再使用）
 .omo/
+architecture-review-*.html
 
 # 本机 blueprint 工作区（生成物，291 MB，不入库）
 qb-nas/
@@ -82,5 +90,6 @@ qb-nas/
 # 运行期数据（SQLite 资源库/任务库、日志）
 data/
 
-# 本地虚拟环境（uv/venv；也匹配 worktree 里的软链）
-.venv
+# SwiftPM 构建产物
+mac_agent/.build/
+mac_agent/build/

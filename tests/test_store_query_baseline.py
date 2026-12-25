@@ -206,13 +206,13 @@ def test_get_many_uses_one_connection_and_ignores_missing(tmp_path):
         store.add(_item(hash_key))
 
     calls = []
-    original = store._connect
+    original = store._db.sync_read_tx
 
-    def counting_connect():
+    def counting_tx():
         calls.append(1)
         return original()
 
-    store._connect = counting_connect
+    store._db.sync_read_tx = counting_tx
     found = store.get_many(["AAAA", "BBBB", "MISSING"])
     assert set(found) == {"AAAA", "BBBB"}
     assert len(calls) == 1
@@ -224,13 +224,13 @@ def test_update_returns_written_item_without_second_read(tmp_path):
     store.add(_item("AAAA"))
 
     calls = []
-    original = store._connect
+    original = store._db.sync_write_tx
 
-    def counting_connect():
+    def counting_tx():
         calls.append(1)
         return original()
 
-    store._connect = counting_connect
+    store._db.sync_write_tx = counting_tx
     updated = store.update("AAAA", category="电影")
     assert updated is not None and updated.category == "电影"
     assert len(calls) == 1

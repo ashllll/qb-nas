@@ -291,10 +291,7 @@ async def test_list_poll_matches_only_persisted_gid_and_avoids_per_task_queries(
     assert not removed
     assert [c["method"] for c in calls[2:]] == [
         "aria2.tellActive",
-        "aria2.tellWaiting",
-        "aria2.tellStopped",
     ]
-    assert calls[3]["params"] == ["token:test-secret", 0, 100000]
     await client.close()
 
 

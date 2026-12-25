@@ -14,22 +14,25 @@ from magnet_harvester.api.error_contract import install_error_handlers
 from magnet_harvester.api.ingest_routes import router as ingest_router
 from magnet_harvester.api.pages import STATIC_DIR, router as pages_router
 from magnet_harvester.api.routes import router as api_router
-from magnet_harvester.api.security import install_security_guard, install_security_headers
+from magnet_harvester.api.security import (
+    install_host_guard,
+    install_origin_guard,
+    install_security_headers,
+)
 from magnet_harvester.api.websocket import router as ws_router
 from magnet_harvester.assembly import build_runtime
 from magnet_harvester.config import settings
 from magnet_harvester.logger import configure_logging
+from magnet_harvester.version import get_version
 
-configure_logging(
-    level=settings.LOG_LEVEL,
-    log_file=settings.LOG_FILE or None,
-)
 log = logging.getLogger(__name__)
 
 
 def _configure_cors(app: FastAPI) -> None:
-    """在应用启动前配置 CORS 中间件。"""
-    cors_origins = [o.strip() for o in settings.CORS_ALLOWED_ORIGINS.split(",") if o.strip()]
+    """在应用启动前配置 CORS 中间件（与 auth._configured_origins 同步 .rstrip('/')）。"""
+    cors_origins = [
+        o.strip().rstrip("/") for o in settings.CORS_ALLOWED_ORIGINS.split(",") if o.strip()
+    ]
     if cors_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -44,6 +47,10 @@ def _configure_cors(app: FastAPI) -> None:
 # ═══════════════════════════════════════════════════
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_logging(
+        level=settings.LOG_LEVEL,
+        log_file=settings.LOG_FILE or None,
+    )
     settings.validate_security_posture()
 
     runtime = build_runtime()
@@ -72,14 +79,19 @@ async def lifespan(app: FastAPI):
     log.info("服务已关闭")
 
 
-app = FastAPI(title="Magnet Harvester v3.0", lifespan=lifespan)
+_APP_VERSION = get_version()
+app = FastAPI(title=f"Magnet Harvester v{_APP_VERSION}", version=_APP_VERSION, lifespan=lifespan)
 
 # 约定第 2 条：非 2xx 一律 {detail, code, hint}（401 要分清缺失/不对）
 install_error_handlers(app)
+# 精确 Starlette LIFO 注册顺序（由内到外）：
+# 1. OriginGuardMiddleware（最内）
+# 2. CORSMiddleware（中：允许白名单 Origin 正常携带 ACAO 并响应 401/错误）
+# 3. HostGuardMiddleware（次外：含 OPTIONS 预检与所有请求先验 Host 防 DNS rebinding）
+# 4. SecurityHeadersMiddleware（最外：确保 403/404 也携带严格 CSP）
+install_origin_guard(app)
 _configure_cors(app)
-# Host（DNS rebinding）与跨源写（CSRF）在入口统一挡；详见 api/security.py
-install_security_guard(app)
-# 安全头最后装：作为最外层，护栏自己产生的 403/404 也带上头
+install_host_guard(app)
 install_security_headers(app)
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

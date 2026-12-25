@@ -10,7 +10,7 @@
 - 合并：`gh pr ready <n>` → `gh pr merge <n> --squash`。
 - 删远端分支：`gh api -X DELETE repos/ashllll/qb-nas/git/refs/heads/<branch>`；不要用 `git push --delete`。
 - 破坏性 git 命令（`git branch -D`、`git checkout --`、`git rebase --abort`、`git push --delete`）会被安全网拦截；先读状态，再用 `git restore` / `git worktree remove` 等非破坏性路径。
-- `auto-merge.yml` 只处理非 draft、非 `agent` 标签、非 `factory/*` 分支，且 PR head SHA 必须等于触发 run 的 SHA。
+- 自动合并统一使用 GitHub 原生 Auto-merge + Repository Rulesets（保护 `main`、必过 `gates`/`docker-build`/`mac-agent-selftest`、`.github/CODEOWNERS` 锁定高敏感目录）；自定义 `auto-merge.yml` 已移除，避免 `workflow_run` 门禁自篡改绕过。
 
 ## CI
 
