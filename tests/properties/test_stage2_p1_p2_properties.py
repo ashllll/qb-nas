@@ -704,3 +704,50 @@ def test_p2_6_keyword_recognizer_rejects_empty_and_non_string_rules_property(
     rec = KeywordCategoryRecognizer.from_keywords(bad_entries)
     assert rec.recognize("Some.Random.Title.2160p") is None
     assert rec.recognize("") is None
+
+
+# ─────────────────────────────────────────────────────────────
+# P1-1 补充回归：认证失败限流器跨独立事件循环绝不报 bound to a different event loop
+# ─────────────────────────────────────────────────────────────
+
+
+@settings(max_examples=15, deadline=None)
+@given(
+    client_ip=st.sampled_from(["127.0.0.1", "192.168.1.42", "10.0.0.7", "::1"]),
+    loop_count=st.integers(min_value=2, max_value=5),
+)
+def test_p1_1_auth_rate_limiter_event_loop_agnostic_property(
+    client_ip: str,
+    loop_count: int,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from magnet_harvester.config import settings as app_settings
+
+    auth_mod.reset_auth_rate_limiter()
+    prev_mode = app_settings.AUTH_MODE
+    try:
+        app_settings.AUTH_MODE = "strict"
+        fake_ctx = SimpleNamespace(
+            runtime=SimpleNamespace(api_key="expected-secret"),
+        )
+        fake_request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(ctx=fake_ctx)),
+            headers={"host": "127.0.0.1:8899", "x-api-key": "wrong-key"},
+            url=SimpleNamespace(scheme="http"),
+            method="POST",
+            client=SimpleNamespace(host=client_ip),
+        )
+        for _ in range(loop_count):
+            loop = asyncio.new_event_loop()
+            try:
+                with pytest.raises(HTTPException) as exc_info:
+                    loop.run_until_complete(auth_mod.require_api_key(fake_request))
+                assert exc_info.value.status_code == 401
+            finally:
+                loop.close()
+    finally:
+        app_settings.AUTH_MODE = prev_mode
+        auth_mod.reset_auth_rate_limiter()

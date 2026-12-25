@@ -18,8 +18,8 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, status
 from limits import RateLimitItemPerMinute
-from limits.aio.storage import MemoryStorage
-from limits.aio.strategies import MovingWindowRateLimiter
+from limits.storage import MemoryStorage
+from limits.strategies import MovingWindowRateLimiter
 
 from magnet_harvester.config import read_secret, settings
 
@@ -374,8 +374,8 @@ async def require_api_key(request: Request) -> None:
             headers={"WWW-Authenticate": "X-API-Key"},
         )
 
-    # 仅对失败密钥尝试计数限流（limits 滑动窗口），避免 Docker NAT 误杀正常请求
-    allowed = await _auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(request))
+    # 仅对失败密钥尝试计数限流（limits 同步内存滑动窗口，线程安全且不绑定特定事件循环）
+    allowed = _auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(request))
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

@@ -11,6 +11,7 @@ setvbuf(stdout, nil, _IONBF, 0)
 var failures = 0
 var checks = 0
 
+@MainActor
 func check(_ condition: Bool, _ name: String, detail: @autoclosure () -> String = "") {
     checks += 1
     if condition {
@@ -27,10 +28,13 @@ func tempDir(_ tag: String) -> URL {
     return url
 }
 
+private final class SyncBox<T: Sendable>: @unchecked Sendable {
+    var value: T?
+}
+
 /// 同步桥接异步调用（供顶层命令行自测使用）。
 func runSync<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T {
-    final class Box: @unchecked Sendable { var value: T? }
-    let box = Box()
+    let box = SyncBox<T>()
     let semaphore = DispatchSemaphore(value: 0)
     Task.detached {
         box.value = await operation()
