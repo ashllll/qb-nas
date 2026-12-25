@@ -6,7 +6,7 @@ import QBNASCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let settings: Settings
+    private let settings: AgentSettings
     private let instanceLock: InstanceLock
     private let shouldRegisterLoginItem: Bool
 
@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var activeNotificationMenu: NSMenu?
     private var snapshot = AgentSnapshot()
 
-    init(settings: Settings = Settings(), instanceLock: InstanceLock, shouldRegisterLoginItem: Bool = false) {
+    init(settings: AgentSettings = AgentSettings(), instanceLock: InstanceLock, shouldRegisterLoginItem: Bool = false) {
         self.settings = settings
         self.instanceLock = instanceLock
         self.shouldRegisterLoginItem = shouldRegisterLoginItem

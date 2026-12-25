@@ -2,6 +2,9 @@ import Foundation
 
 /// 配置：地址、暂停状态放 UserDefaults；API Key 只放钥匙串。
 /// 支持环境变量覆盖，仅用于自动化验收与排障，正常双击启动不会用到。
+/// 提供无歧义别名 `AgentSettings`，避免 `import SwiftUI` 时与 `SwiftUI.Settings` 命名冲突。
+public typealias AgentSettings = Settings
+
 public struct Settings: @unchecked Sendable {
     public static let defaultBaseURL = "http://192.168.20.193:8899"
 

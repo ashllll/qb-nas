@@ -17,11 +17,11 @@ final class SettingsModel: ObservableObject {
     let installed: Bool
     let supportPath: String
     let version: String
-    private let settings: Settings
+    private let settings: AgentSettings
     var onSaved: (() -> Void)?
     var onToggleLogin: ((Bool) -> Bool)?
 
-    init(settings: Settings, launchAtLogin: Bool, installed: Bool) {
+    init(settings: AgentSettings, launchAtLogin: Bool, installed: Bool) {
         self.settings = settings
         self.address = settings.baseURLString
         self.launchAtLogin = launchAtLogin
@@ -39,7 +39,7 @@ final class SettingsModel: ObservableObject {
 
     func save() {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let normalizedURL = Settings.normalizedBaseURL(from: trimmedAddress) else {
+        guard let normalizedURL = AgentSettings.normalizedBaseURL(from: trimmedAddress) else {
             message = "请输入有效的 HTTP(S) 地址，且不要在地址中包含用户名或密码。"
             messageIsError = true
             return
@@ -65,7 +65,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func testConnection() {
-        guard let targetURL = Settings.normalizedBaseURL(from: address) else {
+        guard let targetURL = AgentSettings.normalizedBaseURL(from: address) else {
             message = "请输入有效的 HTTP(S) 地址，且不要在地址中包含用户名或密码。"
             messageIsError = true
             return
@@ -129,7 +129,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func openNASPage() {
-        guard let normalized = Settings.normalizedBaseURL(from: address),
+        guard let normalized = AgentSettings.normalizedBaseURL(from: address),
               let url = AgentNotifications.validatedCenterURL(normalized) else {
             message = "请输入有效的 HTTP(S) 地址，不要在地址中包含用户名或密码。"
             messageIsError = true

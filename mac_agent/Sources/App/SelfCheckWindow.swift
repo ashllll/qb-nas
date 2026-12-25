@@ -11,17 +11,17 @@ final class SelfCheckModel: ObservableObject {
     @Published var copied = false
 
     private let snapshotProvider: () -> AgentSnapshot
-    private let settings: Settings
+    private let settings: AgentSettings
     private let log: AgentLog
 
-    init(snapshot: AgentSnapshot, settings: Settings, log: AgentLog) {
+    init(snapshot: AgentSnapshot, settings: AgentSettings, log: AgentLog) {
         self.snapshotProvider = { snapshot }
         self.settings = settings
         self.log = log
         reload()
     }
 
-    init(snapshotProvider: @escaping () -> AgentSnapshot, settings: Settings, log: AgentLog) {
+    init(snapshotProvider: @escaping () -> AgentSnapshot, settings: AgentSettings, log: AgentLog) {
         self.snapshotProvider = snapshotProvider
         self.settings = settings
         self.log = log
