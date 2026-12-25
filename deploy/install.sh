@@ -563,7 +563,7 @@ step "6/8 健康检查"
 HEALTH_URL="http://$URL_HOST:$HOST_PORT/api/health"
 if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
   ok=0
-  for i in $(seq 1 90); do
+  for _ in $(seq 1 90); do
     if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1 \
       || curl -fsS --max-time 3 "http://$URL_HOST:$HOST_PORT/api/v1/health" >/dev/null 2>&1; then
       ok=1; break
