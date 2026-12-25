@@ -86,7 +86,7 @@ public struct LaunchAgent {
     }
 
     /// 老用户升级一次性清理旧版 ~/Library/LaunchAgents/com.qbnas.macagent.plist，避免同 Label 冲突。
-    public static func cleanupLegacyUserPlist(paths: Paths = self.paths) {
+    public static func cleanupLegacyUserPlist(paths: Paths = LaunchAgent.paths) {
         let plist = paths.legacyPlist
         guard FileManager.default.fileExists(atPath: plist.path) else { return }
         if !usesFakeRoot {

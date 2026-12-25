@@ -21,7 +21,6 @@ esac
 
 NAME="$1"
 BRANCH="${2:-feat/$NAME}"
-REPO_ROOT="$(git rev-parse --show-toplevel)"
 COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
 MAIN_ROOT="$(dirname "$COMMON_DIR")"
 WORKTREE_ROOT="${QB_NAS_WORKTREE_ROOT:-$(dirname "$MAIN_ROOT")/qb-nas-factory-worktrees}"

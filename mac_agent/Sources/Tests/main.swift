@@ -32,7 +32,7 @@ func runSync<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T {
     final class Box: @unchecked Sendable { var value: T? }
     let box = Box()
     let semaphore = DispatchSemaphore(value: 0)
-    Task {
+    Task.detached {
         box.value = await operation()
         semaphore.signal()
     }
@@ -383,10 +383,11 @@ final class TestAgent {
         core = AgentCore(settings: settings, store: store, client: client, log: AgentLog(dir: nil))
         let pb = pasteboard
         let actorCore = core
-        runSync { [weak self] in
-            await actorCore.setHandlers(onNotice: { [weak self] notice in
-                self?.notices.append(notice)
-            })
+        let onNotice: @MainActor @Sendable (AgentNotice) -> Void = { [weak self] notice in
+            self?.notices.append(notice)
+        }
+        runSync {
+            await actorCore.setHandlers(onNotice: onNotice)
             await actorCore.attach(pasteboard: pb)
             await actorCore.start()
             await actorCore.tick()
@@ -430,7 +431,7 @@ TestNAS.respond("/api/v1/jobs/\(zombieJobID)", ["detail": "not found"], code: 40
 let zombieAgent = TestAgent(dir: tempDir("zombie-404"))
 zombieAgent.copy("https://example.com/gone")
 check(until { zombieAgent.snapshot().lastSentAt != nil }, "僵尸测试任务入队跟踪")
-check(until({ zombieAgent.store.jobs.isEmpty }, timeout: 4), "服务端返回 404 后自动出队停止僵尸轮询")
+check(until({ zombieAgent.snapshot().trackedJobCount == 0 && zombieAgent.store.jobs.isEmpty }, timeout: 4), "服务端返回 404 后自动出队停止僵尸轮询")
 zombieAgent.stop()
 
 print("== 网页重启续查与部分失败")

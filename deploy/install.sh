@@ -129,7 +129,7 @@ while [ $# -gt 0 ]; do
     --with-browser) WITH_BROWSER=1; shift ;;
     --allow-any-disk) ALLOW_ANY_DISK=1; shift ;;
     --test) PREFIX=/vol3/1000/qb-nas-test; HOST_PORT=18999; PROJECT=qb-nas-test; \
-            CONTAINER=qb-nas-center-test; IMAGE=qb-nas-center:test; MODE_NAME=test; shift ;;
+            CONTAINER=qb-nas-center-test; IMAGE=qb-nas-center:test; MODE_NAME="test"; shift ;;
     --no-start) START=0; shift ;;
     --prepare) START=0; shift ;;   # 只摆文件，不构建/不起容器
     -h|--help) usage; exit 0 ;;
@@ -441,8 +441,9 @@ ENV_HEAD
     case "$key" in
       QBIT_*|CRAWLER_CONCURRENCY) continue ;;
     esac
-    case " API_KEY STORE_BACKEND CRAWLER_HTTP_FIRST CRAWLER_ALLOWED_RESOLUTIONS CRAWLER_ALLOW_FAKE_IP CRAWLER_MAX_DEPTH CRAWLER_TIMEOUT CRAWLER_PER_HOST_CONCURRENCY LOG_FILE LOG_LEVEL ARIA2_RPC_URL ARIA2_SAVE_PATH ARIA2_SECRET SERVICE_HOST SERVICE_PORT STORE_DB_PATH ENV_FILE " in
-      *" $key "*) continue ;;
+    case "$key" in
+      API_KEY|STORE_BACKEND|CRAWLER_HTTP_FIRST|CRAWLER_ALLOWED_RESOLUTIONS|CRAWLER_ALLOW_FAKE_IP|CRAWLER_MAX_DEPTH|CRAWLER_TIMEOUT|CRAWLER_PER_HOST_CONCURRENCY|LOG_FILE|LOG_LEVEL|ARIA2_RPC_URL|ARIA2_SAVE_PATH|ARIA2_SECRET|SERVICE_HOST|SERVICE_PORT|STORE_DB_PATH|ENV_FILE)
+        continue ;;
     esac
     [ -z "$EXTRA_KEYS" ] && printf '\n# 以下键不在模板里：安装脚本原样保留\n'
     EXTRA_KEYS=1
@@ -587,7 +588,7 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
       rolled=0
       if docker tag "$OLD_IMAGE_ID" "$IMAGE" >>"$RUN/rollback.log" 2>&1 \
         && docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --force-recreate >>"$RUN/rollback.log" 2>&1; then
-        for i in $(seq 1 60); do
+        for _ in $(seq 1 60); do
           if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1 \
             || curl -fsS --max-time 3 "http://$URL_HOST:$HOST_PORT/api/v1/health" >/dev/null 2>&1; then
             rolled=1; break

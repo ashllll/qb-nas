@@ -10,7 +10,7 @@ public enum Installer {
     public static var currentBundle: URL { Bundle.main.bundleURL }
 
     /// 精确比对已安装路径（兼容 ~/Applications 与 /Applications，杜绝前缀误判 .app.bak）。
-    public static func isInstalledPath(_ bundleURL: URL, paths: LaunchAgent.Paths = self.paths) -> Bool {
+    public static func isInstalledPath(_ bundleURL: URL, paths: LaunchAgent.Paths = Installer.paths) -> Bool {
         let current = bundleURL.standardizedFileURL.path
         let userTarget = paths.app.standardizedFileURL.path
         let systemTarget = "/Applications/NAS 剪贴板代理.app"
@@ -32,7 +32,7 @@ public enum Installer {
     /// 原子安装或升级：只把当前 .app 安全替换到 ~/Applications，不在此处注册临时路径的 SMAppService。
     public static func installAppBundle(
         source: URL = currentBundle,
-        paths: LaunchAgent.Paths = self.paths
+        paths: LaunchAgent.Paths = Installer.paths
     ) throws {
         let target = paths.app
         if source.standardizedFileURL.path == target.standardizedFileURL.path {
@@ -70,7 +70,7 @@ public enum Installer {
 
     /// 纯 Foundation 卸载核心：注销登录项、清理遗留 plist、删除支持目录与钥匙串 Key。
     /// 调用方（Sources/App）在退出前负责将 currentBundle 移入废纸篓。
-    public static func uninstallCore(paths: LaunchAgent.Paths = self.paths) {
+    public static func uninstallCore(paths: LaunchAgent.Paths = Installer.paths) {
         Keychain.delete()
         LaunchAgent.unregister()
         LaunchAgent.cleanupLegacyUserPlist(paths: paths)

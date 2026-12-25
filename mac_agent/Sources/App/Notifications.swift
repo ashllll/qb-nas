@@ -27,29 +27,51 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
         authorization == .notDetermined && !requestingAuthorization
     }
 
-    func refresh(completion: (() -> Void)? = nil) {
-        center.getNotificationSettings { [weak self] settings in
-            let authStatus = settings.authorizationStatus
-            let alertEnabled = settings.alertSetting == .enabled
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.authorization = authStatus
-                switch authStatus {
-                case .notDetermined:
-                    self.statusText = "系统通知：尚未授权（不会自动申请）"
-                case .denied:
-                    self.statusText = "系统通知：已拒绝，请在系统设置中开启"
-                case .authorized:
-                    self.statusText = alertEnabled
-                        ? "系统通知：已授权（显示受专注模式等设置影响）"
-                        : "系统通知：已授权，但横幅/提醒未开启"
-                case .provisional:
-                    self.statusText = "系统通知：临时授权（可能仅在通知中心显示）"
-                @unknown default:
-                    self.statusText = "系统通知：未知授权状态"
-                }
-                completion?()
+    nonisolated private static func fetchNotificationStatus() async -> (UNAuthorizationStatus, Bool) {
+        await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                continuation.resume(returning: (settings.authorizationStatus, settings.alertSetting == .enabled))
             }
+        }
+    }
+
+    nonisolated private static func addNotificationRequest(for notice: AgentNotice) async -> (String, Int)? {
+        let content = UNMutableNotificationContent()
+        content.title = notice.title
+        content.body = notice.body
+        content.userInfo = ["destination": notice.destination]
+        content.sound = nil
+        let request = UNNotificationRequest(identifier: notice.id, content: content, trigger: nil)
+        return await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().add(request) { error in
+                let errInfo = error.map { (($0 as NSError).domain, ($0 as NSError).code) }
+                continuation.resume(returning: errInfo)
+            }
+        }
+    }
+
+    func refreshAsync() async {
+        let (authStatus, alertEnabled) = await Self.fetchNotificationStatus()
+        self.authorization = authStatus
+        switch authStatus {
+        case .notDetermined:
+            self.statusText = "系统通知：尚未授权（不会自动申请）"
+        case .denied:
+            self.statusText = "系统通知：已拒绝，请在系统设置中开启"
+        case .authorized:
+            self.statusText = alertEnabled
+                ? "系统通知：已授权（显示受专注模式等设置影响）"
+                : "系统通知：已授权，但横幅/提醒未开启"
+        case .provisional:
+            self.statusText = "系统通知：临时授权（可能仅在通知中心显示）"
+        @unknown default:
+            self.statusText = "系统通知：未知授权状态"
+        }
+    }
+
+    func refresh() {
+        Task { @MainActor [weak self] in
+            await self?.refreshAsync()
         }
     }
 
@@ -67,7 +89,7 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
                 } else {
                     self.lastResult = "授权状态已更新；授权不代表每条通知都会显示。"
                 }
-                self.refresh()
+                await self.refreshAsync()
             }
         }
     }
@@ -87,14 +109,15 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
         }
     }
 
-    private func enqueue(_ notice: AgentNotice, completion: (() -> Void)? = nil) {
+    private func enqueue(_ notice: AgentNotice, completion: (@MainActor @Sendable () -> Void)? = nil) {
         guard Self.safeDestination(notice.destination) != nil else {
             lastResult = "未发送：通知目的地无效。"
             completion?()
             return
         }
-        refresh { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
+            await self.refreshAsync()
             guard self.authorization == .authorized || self.authorization == .provisional else {
                 self.lastResult = self.authorization == .denied
                     ? "未发送：系统通知已被拒绝，请打开通知系统设置。"
@@ -102,24 +125,12 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
                 completion?()
                 return
             }
-            let content = UNMutableNotificationContent()
-            content.title = notice.title
-            content.body = notice.body
-            content.userInfo = ["destination": notice.destination]
-            content.sound = nil
-            let request = UNNotificationRequest(identifier: notice.id, content: content, trigger: nil)
-            self.center.add(request) { [weak self] error in
-                let errInfo = error.map { (($0 as NSError).domain, ($0 as NSError).code) }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if let errInfo {
-                        self.recordError("提交系统通知失败", domain: errInfo.0, code: errInfo.1)
-                    } else {
-                        self.lastResult = "已提交系统通知队列；不代表已显示，请检查通知中心及专注模式。"
-                    }
-                    completion?()
-                }
+            if let errInfo = await Self.addNotificationRequest(for: notice) {
+                self.recordError("提交系统通知失败", domain: errInfo.0, code: errInfo.1)
+            } else {
+                self.lastResult = "已提交系统通知队列；不代表已显示，请检查通知中心及专注模式。"
             }
+            completion?()
         }
     }
 

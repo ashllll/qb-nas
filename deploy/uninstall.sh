@@ -68,7 +68,7 @@ case "$RAW_PREFIX" in
   *) die "--prefix 要指向具体安装目录（至少两级绝对路径，如 /vol3/1000/qb-nas），收到：$RAW_PREFIX" ;;
 esac
 case "$RAW_PREFIX" in
-  */../*|*/..|*..|../*|..) die "--prefix 不能包含 ..：$RAW_PREFIX" ;;
+  */../*|*/..|../*|..) die "--prefix 不能包含 ..：$RAW_PREFIX" ;;
 esac
 PREFIX=$(canonical_path "$RAW_PREFIX")
 # 必须规范化后仍为至少两级非空路径段（拦截 /、//、///、/vol3 等）

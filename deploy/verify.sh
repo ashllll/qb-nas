@@ -198,7 +198,7 @@ for p in os.listdir("/proc"):
         break
 ' >/dev/null 2>&1
   back=0
-  for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     st=$(docker inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null)
     now=$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null)
     if [ "$st" = "running" ] && [ "$now" != "$before" ] && curl -fsS --max-time 2 "$BASE_URL/api/health" >/dev/null 2>&1; then

@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var selfCheckWindow: NSWindow?
     private var selfCheckModel: SelfCheckModel?
     private var installWindow: NSWindow?
+    private weak var activeNotificationItem: NSMenuItem?
+    private weak var activeNotificationMenu: NSMenu?
     private var snapshot = AgentSnapshot()
 
     init(settings: Settings = Settings(), instanceLock: InstanceLock, shouldRegisterLoginItem: Bool = false) {
@@ -186,10 +188,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notificationItem.submenu = notificationMenu
         menu.addItem(notificationItem)
         populateNotificationMenu(notificationMenu)
-        notifications.refresh { [weak self, weak notificationItem, weak notificationMenu] in
-            guard let self, let notificationMenu else { return }
-            notificationItem?.title = self.notifications.statusText
-            self.populateNotificationMenu(notificationMenu)
+        activeNotificationItem = notificationItem
+        activeNotificationMenu = notificationMenu
+        Task { @MainActor [weak self] in
+            await self?.notifications.refreshAsync()
+            guard let self, let menu = self.activeNotificationMenu else { return }
+            self.activeNotificationItem?.title = self.notifications.statusText
+            self.populateNotificationMenu(menu)
         }
         menu.addItem(.separator())
         let sections = MenuBuilder.build(snapshot: snapshot,

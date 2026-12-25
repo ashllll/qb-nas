@@ -27,6 +27,7 @@ struct HeadlessOptions: ParsableArguments {
 @MainActor
 enum HeadlessRunner {
     private static var signalSources: [DispatchSourceSignal] = []
+    private static var shuttingDown = false
 
     static func run(arguments: [String], settings: Settings, instanceLock: InstanceLock) -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
@@ -71,10 +72,9 @@ enum HeadlessRunner {
             await core.start()
         }
 
-        var shuttingDown = false
-        let shutdown: @MainActor () -> Void = {
-            guard !shuttingDown else { return }
-            shuttingDown = true
+        let shutdown: @MainActor @Sendable () -> Void = {
+            guard !HeadlessRunner.shuttingDown else { return }
+            HeadlessRunner.shuttingDown = true
             Task {
                 await core.shutdown()
                 client.invalidate()
@@ -85,7 +85,7 @@ enum HeadlessRunner {
 
         if let duration = options.duration {
             DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
-                shutdown()
+                MainActor.assumeIsolated { shutdown() }
             }
         }
 
@@ -93,7 +93,7 @@ enum HeadlessRunner {
             signal(signalNumber, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
             source.setEventHandler {
-                shutdown()
+                MainActor.assumeIsolated { shutdown() }
             }
             source.resume()
             signalSources.append(source)

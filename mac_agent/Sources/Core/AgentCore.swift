@@ -1,7 +1,7 @@
 import Foundation
 
 @MainActor
-public protocol PasteboardSource: AnyObject {
+public protocol PasteboardSource: AnyObject, Sendable {
     var changeCount: Int { get }
     /// 只读字符串类型；读不到就返回 nil。
     func string() -> String?
