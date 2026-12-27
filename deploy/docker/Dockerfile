@@ -2,7 +2,7 @@
 # qb-nas 中心服务（Magnet Harvester）Multi-stage + uv 镜像（P1-23 / P1-24）
 #   构建上下文 = 仓库根目录（命中根 .dockerignore）；镜像内以 uid:gid 1000:1001 运行。
 
-FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS builder
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.6.14@sha256:3362a526af7eca2fcd8604e6a07e873fb6e4286d8837cb753503558ce1213664 /uv /bin/uv
 
@@ -39,7 +39,7 @@ RUN set -eux; \
     fi
 
 # ── Runtime 阶段 ────────────────────────────────────────────────────────────
-FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS runtime
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS runtime
 
 ARG WITH_BROWSER=0
 
