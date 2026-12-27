@@ -38,10 +38,6 @@ def _probe_for(ctx: AppContext) -> CachedProbe:
     return probe
 
 
-async def _qbit_ok(ctx: AppContext) -> bool:
-    return await _probe_for(ctx).read(ctx.core.qbit.ping)
-
-
 async def _qbit_status(ctx: AppContext) -> dict:
     """qB 可用性 + 失败原因。"""
     probe = _probe_for(ctx)
@@ -73,10 +69,6 @@ def _ingest_service(ctx: AppContext):
 
 def _crawler_ready(ctx: AppContext) -> bool:
     return bool(getattr(ctx.core.crawler, "_started", False))
-
-
-def _store_backend_label() -> str:
-    return settings.STORE_BACKEND
 
 
 @router.post("/api/v1/ingest/torrent", dependencies=[Depends(require_api_key)])
@@ -140,7 +132,7 @@ async def health_v1(ctx: AppContext = Depends(get_context)):
     return {
         "ok": store_ok,
         "version": SERVICE_VERSION,
-        "store": {"backend": _store_backend_label(), "ok": store_ok},
+        "store": {"backend": settings.STORE_BACKEND, "ok": store_ok},
         "qbit": await _qbit_status(ctx),
         "crawler": {"ok": _crawler_ready(ctx)},
     }
@@ -161,7 +153,7 @@ async def status_v1(
     snapshot.update(
         {
             "version": SERVICE_VERSION,
-            "store": {"backend": _store_backend_label()},
+            "store": {"backend": settings.STORE_BACKEND},
             "qbit": await _qbit_status(ctx),
             "crawler": {"ok": _crawler_ready(ctx)},
             "items_total": await ctx.core.store.count(),

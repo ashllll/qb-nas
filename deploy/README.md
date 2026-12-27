@@ -55,13 +55,14 @@
 
 双击 `安装.command`。它 ssh 到 `llll@192.168.20.193`，把当前这份工作副本 rsync 到 NAS 的临时目录，用 `install.sh --source` 构建，完成后把地址和 API Key 打出来。
 
-等价的单条命令（在 Mac 上）：
+等价的单条命令（在 Mac 上；fnOS 的 `/tmp` 对普通用户不可写，统一落 `/vol3/1000/qb-nas-bootstrap/src`）：
 
 ```bash
+ssh llll@192.168.20.193 'mkdir -p /vol3/1000/qb-nas-bootstrap/src'
 rsync -a --exclude '.git/' --exclude '.venv/' --exclude 'node_modules/' --exclude '__pycache__/' \
-  ./ llll@192.168.20.193:/tmp/qbnas-src/
+  ./ llll@192.168.20.193:/vol3/1000/qb-nas-bootstrap/src/
 ssh llll@192.168.20.193 \
-  'cd /tmp/qbnas-src && bash deploy/install.sh --source /tmp/qbnas-src --commit <short-sha>'
+  'cd /vol3/1000/qb-nas-bootstrap/src && bash deploy/install.sh --source /vol3/1000/qb-nas-bootstrap/src --commit <short-sha>'
 ```
 
 只摆文件、不要求 docker 权限（会生成 `config/.env`/API Key/compose，容器等权限或界面导入）：
@@ -98,10 +99,11 @@ bash deploy/install.sh --test      # /vol3/1000/qb-nas-test + 18999 + qb-nas-tes
 
 ```bash
 docker ps --filter name=qb-nas-center             # Up (healthy)，restart=unless-stopped
-curl http://127.0.0.1:8899/api/health             # {"ok":true,...}
+curl http://192.168.20.193:8899/api/health        # {"healthy":true,...}（端口只绑局域网 IP，不用 127.0.0.1）
+curl http://192.168.20.193:8899/api/v1/health     # {"ok":true,...}
 docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' qb-nas-center   # unless-stopped
-docker kill -s KILL qb-nas-center && sleep 5 && docker ps --filter name=qb-nas-center  # 自己回来
-docker restart qb-nas-center && curl ...           # 数据还在（同一份 SQLite）
+bash /vol3/1000/qb-nas/verify.sh --crash          # 容器内 kill 应用进程验证自动拉起（docker kill 属于手动停止，unless-stopped 故意不拉起）
+docker restart qb-nas-center && curl http://192.168.20.193:8899/api/health  # 数据还在（同一份 SQLite）
 ss -ltn | grep 8899                                # 监听面
 docker logs --tail 50 qb-nas-center
 ```

@@ -6,15 +6,25 @@ pause() { if [ -t 0 ]; then printf '\n按回车关闭窗口…'; read -r _; fi; 
 NAS_USER=${QB_NAS_USER:-llll}
 NAS_HOST=${QB_NAS_HOST:-192.168.20.193}
 PREFIX=${QB_NAS_PREFIX:-/vol3/1000/qb-nas}
+PROJECT=${QB_NAS_PROJECT:-}
+CONTAINER=${QB_NAS_CONTAINER:-}
+IMAGE=${QB_NAS_IMAGE:-}
 printf '\n\033[33m这会删掉 NAS 上的资源库（%s/data）、日志和 API Key。\033[0m\n' "$PREFIX"
 printf '输入 删除 再回车确认：'
 read -r ans
 [ "$ans" = "删除" ] || { printf '已取消。\n'; pause; exit 1; }
 ssh -o BatchMode=yes -o ConnectTimeout=8 "$NAS_USER@$NAS_HOST" \
-  bash -s -- "$PREFIX" <<'EOF' 2>&1 \
+  bash -s -- "$PREFIX" "$PROJECT" "$CONTAINER" "$IMAGE" <<'EOF' 2>&1 \
   || { printf '\n\033[31m✗ 卸载失败：NAS 连不上，或 %s/uninstall.sh 不存在\033[0m\n' "$PREFIX" >&2; pause; exit 1; }
 set -euo pipefail
 prefix=$1
-bash "$prefix/uninstall.sh" --prefix "$prefix" --purge --yes
+project=$2
+container=$3
+image=$4
+args=(--prefix "$prefix" --purge --yes)
+[ -n "$project" ] && args+=(--project "$project")
+[ -n "$container" ] && args+=(--container "$container")
+[ -n "$image" ] && args+=(--image "$image")
+bash "$prefix/uninstall.sh" "${args[@]}"
 EOF
 pause

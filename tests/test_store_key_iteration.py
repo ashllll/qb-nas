@@ -22,43 +22,39 @@ def make_item(hash_val: str) -> MagnetItem:
 
 
 @pytest.mark.asyncio
-async def test_get_hashes_by_prefix_during_concurrent_modification():
-    """模拟并发 add/remove 时 get_hashes_by_prefix 不崩溃"""
+async def test_concurrent_list_and_mutations_do_not_crash():
+    """模拟并发 add/remove 时 list 与 page_after_hash 不崩溃。"""
     store = InMemoryItemStore()
 
-    # 预填充一些数据
     for i in range(100):
-        store.add(make_item(f"abc{i:03d}"))
+        await store.add(make_item(f"abc{i:03d}"))
 
     async def reader():
-        for _ in range(500):
-            store.get_hashes_by_prefix("abc")
+        for _ in range(100):
+            await store.list(limit=50)
+            await store.page_after_hash(limit=50)
             await asyncio.sleep(0)
 
     async def writer():
-        for i in range(500):
-            store.add(make_item(f"xyz{i:03d}"))
-            store.remove(f"abc{i % 100:03d}")
+        for i in range(100):
+            await store.add(make_item(f"xyz{i:03d}"))
+            await store.remove(f"abc{i % 100:03d}")
             await asyncio.sleep(0)
 
     await asyncio.gather(reader(), writer())
-    # 如果没有崩溃，测试就通过了
 
 
-def test_get_hashes_by_prefix_basic():
-    """基本功能测试"""
+@pytest.mark.asyncio
+async def test_search_and_list_basic():
+    """基本检索与列表功能测试。"""
     store = InMemoryItemStore()
-    store.add(make_item("abcdef123"))
-    store.add(make_item("abcxyz789"))
-    store.add(make_item("bbb000000"))
+    await store.add(make_item("abcdef123"))
+    await store.add(make_item("abcxyz789"))
+    await store.add(make_item("bbb000000"))
 
-    result = store.get_hashes_by_prefix("abc")
+    result = await store.search("abc")
     assert len(result) == 2
-    assert "abcdef123" in result
-    assert "abcxyz789" in result
+    assert {item.hash for item in result} == {"abcdef123", "abcxyz789"}
 
-    result = store.get_hashes_by_prefix("bbb")
-    assert result == ["bbb000000"]
-
-    result = store.get_hashes_by_prefix("zzz")
-    assert result == []
+    assert len(await store.search("bbb")) == 1
+    assert await store.search("zzz") == []

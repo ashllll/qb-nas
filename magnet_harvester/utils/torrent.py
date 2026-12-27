@@ -74,30 +74,27 @@ def _decode(data: bytes) -> tuple[dict[bytes, _BValue], bytes]:
     return root, info_bytes
 
 
-def _display_name(value: _BValue | None) -> str:
-    """校验种子展示名（dn）：放行常见英文冒号 `:`（如 Movie: Part 1），仍禁 `/`、`\\` 与控制字符。"""
+def _validate_component(value: _BValue | None, *, forbid_colon: bool) -> str:
     if not isinstance(value, bytes) or not value:
         raise ValueError("Torrent name/path must be a nonempty UTF-8 byte string")
     try:
         text = value.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("Torrent name/path is not valid UTF-8") from None
-    if text in (".", "..") or any(c in "/\\" or ord(c) < 32 or 127 <= ord(c) < 160 for c in text):
+    forbidden = "/\\:" if forbid_colon else "/\\"
+    if text in (".", "..") or any(
+        c in forbidden or ord(c) < 32 or 127 <= ord(c) < 160 for c in text
+    ):
         raise ValueError("Unsafe torrent name/path component")
     return text
+
+
+def _display_name(value: _BValue | None) -> str:
+    return _validate_component(value, forbid_colon=False)
 
 
 def _path_component(value: _BValue | None) -> str:
-    """校验种子内文件路径段：严格禁止 `:`、`/`、`\\`、`.`、`..` 及控制字符（防跨平台穿越/驱动器符）。"""
-    if not isinstance(value, bytes) or not value:
-        raise ValueError("Torrent name/path must be a nonempty UTF-8 byte string")
-    try:
-        text = value.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError("Torrent name/path is not valid UTF-8") from None
-    if text in (".", "..") or any(c in "/\\:" or ord(c) < 32 or 127 <= ord(c) < 160 for c in text):
-        raise ValueError("Unsafe torrent name/path component")
-    return text
+    return _validate_component(value, forbid_colon=True)
 
 
 def _length(value: _BValue | None) -> int:

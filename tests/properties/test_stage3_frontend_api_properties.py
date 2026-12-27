@@ -39,7 +39,6 @@ from magnet_harvester.services.ingest import IngestService
 from magnet_harvester.services.item_queries import ItemQueryExecutor
 from magnet_harvester.services.user_actions import UserActionExecutor
 from magnet_harvester.store import (
-    AsyncItemStore,
     InMemoryItemStore,
     SQLiteItemStore,
     decode_items_cursor,
@@ -102,66 +101,73 @@ def test_p1_13_keyset_cursor_pagination_complete_and_adapter_equivalent_property
     records, page_size, order, filter_cat, filter_bucket
 ):
     """任意数据集与筛选组合下：Keyset 游标翻页不重不漏、总计数一致且内存/SQLite 顺序完全等价。"""
-    with tempfile.TemporaryDirectory() as tmp:
-        mem = InMemoryItemStore()
-        sql = SQLiteItemStore(Path(tmp) / "items.db")
-        for idx, (name, cat, status, offset_sec) in enumerate(records, start=1):
-            item = _make_item(
-                idx,
-                name=name,
-                category=cat,
-                status=status,
-                offset_sec=offset_sec,
-                source_url=f"https://example.test/{idx}",
-            )
-            mem.add(item)
-            sql.add(item)
 
-        def walk(store):
-            seen: list[str] = []
-            cursor: str | None = None
-            first_total: int | None = None
-            first_counts: dict[str, int] | None = None
-            for _ in range(len(records) + 2):
-                total, items, next_cursor, counts = store.query_items_page(
-                    category=filter_cat,
-                    status_bucket=filter_bucket,
-                    limit=page_size,
-                    order=order,
-                    cursor=cursor,
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = InMemoryItemStore()
+            sql = SQLiteItemStore(Path(tmp) / "items.db")
+            try:
+                built = [
+                    _make_item(
+                        idx,
+                        name=name,
+                        category=cat,
+                        status=status,
+                        offset_sec=offset_sec,
+                        source_url=f"https://example.test/{idx}",
+                    )
+                    for idx, (name, cat, status, offset_sec) in enumerate(records, start=1)
+                ]
+                await mem.add_many(built)
+                await sql.add_many(built)
+
+                async def walk(store):
+                    seen: list[str] = []
+                    cursor: str | None = None
+                    first_total: int | None = None
+                    first_counts: dict[str, int] | None = None
+                    for _ in range(len(records) + 2):
+                        total, items, next_cursor, counts = await store.query_items_page(
+                            category=filter_cat,
+                            status_bucket=filter_bucket,
+                            limit=page_size,
+                            order=order,
+                            cursor=cursor,
+                        )
+                        if first_total is None:
+                            first_total = total
+                            first_counts = counts
+                        else:
+                            assert total == first_total
+                            assert counts == first_counts
+                        assert len(items) <= page_size
+                        seen.extend(item.hash for item in items)
+                        if next_cursor is None:
+                            break
+                        cursor = next_cursor
+                    else:
+                        raise AssertionError("Keyset 游标分页未在有限步收敛")
+                    return first_total or 0, seen, first_counts or {}
+
+                mem_total, mem_hashes, mem_counts = await walk(mem)
+                sql_total, sql_hashes, sql_counts = await walk(sql)
+            finally:
+                await sql.dispose()
+
+            assert len(mem_hashes) == len(set(mem_hashes)) == mem_total
+            assert len(sql_hashes) == len(set(sql_hashes)) == sql_total
+            assert mem_hashes == sql_hashes
+            assert mem_counts == sql_counts
+            assert mem_counts["all"] == len(records)
+            assert (
+                sum(
+                    mem_counts[k]
+                    for k in ("waiting", "active", "paused", "done", "failed", "skipped", "unknown")
                 )
-                if first_total is None:
-                    first_total = total
-                    first_counts = counts
-                else:
-                    assert total == first_total
-                    assert counts == first_counts
-                assert len(items) <= page_size
-                seen.extend(item.hash for item in items)
-                if next_cursor is None:
-                    break
-                cursor = next_cursor
-            else:
-                raise AssertionError("Keyset 游标分页未在有限步收敛")
-            return first_total or 0, seen, first_counts or {}
-
-        mem_total, mem_hashes, mem_counts = walk(mem)
-        sql_total, sql_hashes, sql_counts = walk(sql)
-
-        # 不重不漏
-        assert len(mem_hashes) == len(set(mem_hashes)) == mem_total
-        assert len(sql_hashes) == len(set(sql_hashes)) == sql_total
-        # 内存适配器与 SQLite 适配器排序、游标与桶计数完全一致
-        assert mem_hashes == sql_hashes
-        assert mem_counts == sql_counts
-        assert mem_counts["all"] == len(records)
-        assert (
-            sum(
-                mem_counts[k]
-                for k in ("waiting", "active", "paused", "done", "failed", "skipped", "unknown")
+                == mem_counts["all"]
             )
-            == mem_counts["all"]
-        )
+
+    asyncio.run(_run())
 
 
 @h_settings(max_examples=40, deadline=None)
@@ -223,26 +229,25 @@ def test_p1_14_batch_request_mutual_exclusivity_and_filter_normalization_propert
 def test_p1_14_filtered_download_hard_cap_500_and_streaming_reclassify():
     """按 filter 下载强制与 {pending,error} 求交并施加 500 条硬上限；重分类流式分批 <=500。"""
     backend = InMemoryItemStore()
-    for i in range(510):
-        backend.add(
-            _make_item(
-                i + 1,
-                name=f"Movie {i:04d}",
-                category="电影",
-                status=TaskStatus.pending,
-                offset_sec=i,
-            )
+    seed_items = [
+        _make_item(
+            i + 1,
+            name=f"Movie {i:04d}",
+            category="电影",
+            status=TaskStatus.pending,
+            offset_sec=i,
         )
-    for i in range(510, 520):
-        backend.add(
-            _make_item(
-                i + 1,
-                name=f"Done {i:04d}",
-                category="电影",
-                status=TaskStatus.success,
-                offset_sec=i,
-            )
+        for i in range(510)
+    ] + [
+        _make_item(
+            i + 1,
+            name=f"Done {i:04d}",
+            category="电影",
+            status=TaskStatus.success,
+            offset_sec=i,
         )
+        for i in range(510, 520)
+    ]
 
     reclassify_batches: list[list[str]] = []
 
@@ -260,7 +265,8 @@ def test_p1_14_filtered_download_hard_cap_500_and_streaming_reclassify():
             return []
 
     async def scenario():
-        store = AsyncItemStore(backend)
+        await backend.add_many(seed_items)
+        store = backend
         bus = MessageBus()
         tasks = BGTaskManager()
         fake_pipeline = FakePipeline()
@@ -342,16 +348,16 @@ def test_p1_14_filtered_download_hard_cap_500_and_streaming_reclassify():
 def test_p0_2_ws_default_init_cap_500_property(total_items):
     """默认 WSBroadcaster 首屏快照严守 <=500 条、准确汇报 total 与 truncated 标记。"""
     backend = InMemoryItemStore()
-    for i in range(total_items):
-        backend.add(
-            _make_item(
-                i + 1,
-                name=f"WSItem-{i}",
-                category="电影",
-                status=TaskStatus.pending,
-                offset_sec=i,
-            )
+    seed = [
+        _make_item(
+            i + 1,
+            name=f"WSItem-{i}",
+            category="电影",
+            status=TaskStatus.pending,
+            offset_sec=i,
         )
+        for i in range(total_items)
+    ]
 
     class FakeWS:
         def __init__(self):
@@ -362,7 +368,8 @@ def test_p0_2_ws_default_init_cap_500_property(total_items):
             self.sent.append(data)
 
     async def run():
-        broadcaster = WSBroadcaster(MagicMock(), store=AsyncItemStore(backend))
+        await backend.add_many(seed)
+        broadcaster = WSBroadcaster(MagicMock(), store=backend)
         ws = FakeWS()
         await broadcaster.send_init_from_store(ws)
         return [json.loads(frame) for frame in ws.sent]
@@ -393,7 +400,7 @@ def test_p2_8_ws_event_pydantic_contracts_property(reason, category):
     async def run():
         bus = MessageBus()
         bus.subscribe(None, lambda ev: captured.append(ev))
-        store = AsyncItemStore(InMemoryItemStore())
+        store = InMemoryItemStore()
         disc = DiscoveryTransitions(store, bus)
         clf = ClassificationTransitions(store, bus)
         item = _make_item(

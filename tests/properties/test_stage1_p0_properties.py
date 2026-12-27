@@ -49,7 +49,7 @@ from magnet_harvester.page_fetch import (
     _prepare_redirect_request,
 )
 from magnet_harvester.services.qbit_sync import QBitSyncLoop, SyncBackoffPolicy
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore, SQLiteItemStore
+from magnet_harvester.store import InMemoryItemStore, SQLiteItemStore
 from magnet_harvester.utils import auth as auth_mod
 from magnet_harvester.utils.auth import resolve_auth
 from magnet_harvester.utils.url_validator import (
@@ -195,91 +195,96 @@ def test_p0_2_ws_snapshot_terminates_over_corrupt_sqlite_rows_property(
     page_size: int,
     seed: int,
 ) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        db_path = Path(tmp) / "items.db"
-        store = SQLiteItemStore(db_path)
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "items.db"
+            store = SQLiteItemStore(db_path)
+            try:
+                await store.ensure_schema()
 
-        # 用确定性但分布均匀的 hash 将合法行与损坏行穿插分布到首/中/尾
-        valid_hashes: set[str] = set()
-        for i in range(valid_count):
-            h = f"{(seed * 31 + i * 7) % 10000:04x}" + f"{i:036x}"
-            valid_hashes.add(h)
-            store.add(
-                MagnetItem(
-                    hash=h,
-                    magnet=f"magnet:?xt=urn:btih:{h}",
-                    name=f"valid-{i}",
-                )
-            )
+                valid_hashes: set[str] = set()
+                valid_items = []
+                for i in range(valid_count):
+                    h = f"{(seed * 31 + i * 7) % 10000:04x}" + f"{i:036x}"
+                    valid_hashes.add(h)
+                    valid_items.append(
+                        MagnetItem(
+                            hash=h,
+                            magnet=f"magnet:?xt=urn:btih:{h}",
+                            name=f"valid-{i}",
+                        )
+                    )
+                await store.add_many(valid_items)
 
-        with closing(sqlite3.connect(db_path)) as conn:
-            for j in range(corrupt_count):
-                ch = f"{(seed * 17 + j * 13 + 3) % 10000:04x}" + f"f{j:035x}"
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO magnet_items
-                    (hash, name, magnet, status, progress, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        ch,
-                        f"corrupt-{j}",
-                        f"magnet:?xt=urn:btih:{ch}",
-                        "CORRUPT_INVALID_STATUS",
-                        0.0,
-                        "",
-                        "",
-                    ),
-                )
-            conn.commit()
+                with closing(sqlite3.connect(db_path)) as conn:
+                    for j in range(corrupt_count):
+                        ch = f"{(seed * 17 + j * 13 + 3) % 10000:04x}" + f"f{j:035x}"
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO magnet_items
+                            (hash, name, magnet, status, progress, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ch,
+                                f"corrupt-{j}",
+                                f"magnet:?xt=urn:btih:{ch}",
+                                "CORRUPT_INVALID_STATUS",
+                                0.0,
+                                "",
+                                "",
+                            ),
+                        )
+                    conn.commit()
 
-        # 1) 验证 store.page_after_hash 严格递增且有限步收敛
-        seen_by_store: list[str] = []
-        cursor: str | None = None
-        steps = 0
-        max_steps = (valid_count + corrupt_count) + 3
-        while True:
-            items, next_cursor, raw_count = store.page_after_hash(cursor, page_size)
-            steps += 1
-            assert steps <= max_steps, "page_after_hash 未能在有限步内收敛"
-            seen_by_store.extend(item.hash for item in items)
-            if next_cursor is not None and cursor is not None:
-                assert next_cursor > cursor, "游标必须严格前进"
-            if raw_count < page_size or next_cursor is None:
-                break
-            cursor = next_cursor
-        assert set(seen_by_store) == valid_hashes
-        assert len(seen_by_store) == len(valid_hashes)
+                seen_by_store: list[str] = []
+                cursor: str | None = None
+                steps = 0
+                max_steps = (valid_count + corrupt_count) + 3
+                while True:
+                    items, next_cursor, raw_count = await store.page_after_hash(cursor, page_size)
+                    steps += 1
+                    assert steps <= max_steps, "page_after_hash 未能在有限步内收敛"
+                    seen_by_store.extend(item.hash for item in items)
+                    if next_cursor is not None and cursor is not None:
+                        assert next_cursor > cursor, "游标必须严格前进"
+                    if raw_count < page_size or next_cursor is None:
+                        break
+                    cursor = next_cursor
+                assert set(seen_by_store) == valid_hashes
+                assert len(seen_by_store) == len(valid_hashes)
 
-        # 2) 验证 WSBroadcaster.send_init_from_store 有限步完成且必发 init_done
-        sent: list[dict[str, Any]] = []
+                sent: list[dict[str, Any]] = []
 
-        class _FakeWS:
-            client_state = None
+                class _FakeWS:
+                    client_state = None
 
-            async def send_text(self, text: str) -> None:
-                import json
+                    async def send_text(self, text: str) -> None:
+                        import json
 
-                sent.append(json.loads(text))
+                        sent.append(json.loads(text))
 
-        ws_mgr = WSBroadcaster(bus=NullBus(), store=AsyncItemStore(store))
-        prev_page_size = ws_mod._INIT_PAGE_SIZE
-        ws_mod._INIT_PAGE_SIZE = page_size
-        try:
-            asyncio.run(ws_mgr._send_init_keyset(_FakeWS()))
-        finally:
-            ws_mod._INIT_PAGE_SIZE = prev_page_size
-            asyncio.run(store.close())
+                ws_mgr = WSBroadcaster(bus=NullBus(), store=store)
+                prev_page_size = ws_mod._INIT_PAGE_SIZE
+                ws_mod._INIT_PAGE_SIZE = page_size
+                try:
+                    await ws_mgr.send_init_from_store(_FakeWS())
+                finally:
+                    ws_mod._INIT_PAGE_SIZE = prev_page_size
 
-        assert sent[-1]["type"] == "init_done"
-        delivered_hashes = [
-            it["hash"]
-            for msg in sent
-            if msg["type"] in {"init", "init_page"}
-            for it in msg["items"]
-        ]
-        assert set(delivered_hashes) == valid_hashes
-        assert len(delivered_hashes) == len(valid_hashes)
+                assert sent[-1]["type"] == "init_done"
+                delivered_hashes = [
+                    it["hash"]
+                    for msg in sent
+                    if msg["type"] in {"init", "init_page"}
+                    for it in msg["items"]
+                ]
+                assert set(delivered_hashes) == valid_hashes
+                assert len(delivered_hashes) == len(valid_hashes)
+            finally:
+                await store.dispose()
+
+    asyncio.run(_run())
 
 
 # ─────────────────────────────────────────────────────────────
@@ -647,22 +652,27 @@ def test_p0_5_sanitize_detail_url_never_crashes_and_only_outputs_http_property(
 def test_p0_5_sqlite_read_sanitizes_unsafe_detail_url_without_dropping_row_property(
     bad_url: str,
 ) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        db_path = Path(tmp) / "items.db"
-        store = SQLiteItemStore(db_path)
-        h = "a" * 40
-        store.add(MagnetItem(hash=h, magnet=f"magnet:?xt=urn:btih:{h}", name="demo"))
-        # 模拟老数据库写入了恶意的 detail_url
-        with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute(
-                "UPDATE magnet_items SET detail_url = ? WHERE hash = ?",
-                (bad_url, h),
-            )
-            conn.commit()
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "items.db"
+            store = SQLiteItemStore(db_path)
+            try:
+                h = "a" * 40
+                await store.add(MagnetItem(hash=h, magnet=f"magnet:?xt=urn:btih:{h}", name="demo"))
+                with closing(sqlite3.connect(db_path)) as conn:
+                    conn.execute(
+                        "UPDATE magnet_items SET detail_url = ? WHERE hash = ?",
+                        (bad_url, h),
+                    )
+                    conn.commit()
 
-        loaded = store.get(h)
-        assert loaded is not None, "不安全 detail_url 绝不能丢弃历史数据行"
-        assert loaded.detail_url is None
+                loaded = await store.get(h)
+                assert loaded is not None, "不安全 detail_url 绝不能丢弃历史数据行"
+                assert loaded.detail_url is None
+            finally:
+                await store.dispose()
+
+    asyncio.run(_run())
 
 
 def test_p0_5_frontend_zero_xss_surface_and_strict_csp_invariant() -> None:

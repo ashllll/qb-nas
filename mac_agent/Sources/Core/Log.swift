@@ -1,5 +1,5 @@
 import Foundation
-import OSLog
+@preconcurrency import OSLog
 
 /// 专用滚动日志存储 actor（256KB × 2）：崩溃重启后「自检与日志」窗口仍可读取崩溃前记录；
 /// 使用线程安全值类型 Date.ISO8601FormatStyle，所有文件读写与轮转串行隔离，零数据竞态。
@@ -12,11 +12,7 @@ public actor AgentLogStore {
         self.maxBytes = maxBytes
         self.echoToStderr = echoToStderr
         if let dir {
-            try? FileManager.default.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+            Settings.ensurePrivateDirectory(dir)
             self.fileURL = dir.appendingPathComponent("agent.log")
         } else {
             self.fileURL = nil
@@ -27,7 +23,7 @@ public actor AgentLogStore {
         let stamp = Date().formatted(Date.ISO8601FormatStyle())
         let line = "\(stamp) \(level) \(message)\n"
         if echoToStderr {
-            FileHandle.standardError.write(Data(line.utf8))
+            try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
         }
         guard let fileURL else { return }
         rotateIfNeeded(fileURL)
@@ -73,11 +69,7 @@ public final class AgentLog: Sendable {
 
     public init(dir: URL?, echoToStderr: Bool = false) {
         if let dir {
-            try? FileManager.default.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+            Settings.ensurePrivateDirectory(dir)
             self.url = dir.appendingPathComponent("agent.log")
         } else {
             self.url = nil
@@ -102,15 +94,6 @@ public final class AgentLog: Sendable {
 
     public func tailAsync(_ lines: Int) async -> String {
         await store.tail(lines)
-    }
-
-    /// 同步读取尾部日志（兼容现有非异步调用方）。
-    public func tail(_ lines: Int) -> String {
-        guard lines > 0,
-              let url,
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
-        let all = text.split(separator: "\n", omittingEmptySubsequences: true)
-        return all.suffix(lines).joined(separator: "\n")
     }
 }
 

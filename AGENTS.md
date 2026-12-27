@@ -24,8 +24,8 @@ FastAPI 异步磁力采集服务：网页抓取 → 本地规则分类 → aria2
 
 ```bash
 # Setup（按 .python-version 建 3.11 venv）
-uv sync --extra dev --locked
-uv run scrapling install
+uv sync --python 3.11 --extra dev --extra browser --locked
+.venv/bin/python -m playwright install chromium   # 可选：浏览器兜底与前端验收测试用
 cp .env.example .env
 
 # Worktree
@@ -39,13 +39,13 @@ python -m pytest tests -q
 python -m pytest tests -q --cov   # 覆盖率门槛 79%（pyproject.toml）
 
 # Lint & format
-.venv/bin/ruff check magnet_harvester tests
-.venv/bin/ruff format magnet_harvester tests
+.venv/bin/ruff check magnet_harvester tests run.py scripts deploy/lib_env.py
+.venv/bin/ruff format magnet_harvester tests run.py scripts deploy/lib_env.py
 
 # 机器闸门（与 CI 同一套）
 bash scripts/preflight.sh          # uv lock --check + ruff check/format + pytest --cov
 bash scripts/preflight.sh --staged # pre-commit 用：只对 staged Python 跑 ruff check/format
-npm run check                      # npm 入口：lock + lint + coverage（不含 format）
+npm run check                      # npm 入口：lock + lint + format --check + coverage
 ```
 
 ## Architecture
@@ -56,7 +56,7 @@ npm run check                      # npm 入口：lock + lint + coverage（不�
 
 ## Configuration
 
-配置项以 `.env.example` / `config.py` 为准；原配置表与测试覆盖细目见[配置参考](/Users/llll/.proma/agent-workspaces/qb-nas/memory/configuration-reference.md)。
+配置项以 `.env.example` / `magnet_harvester/config.py` 为准；常用项与安全说明见 `README.md`。
 
 **安全**: 默认 `AUTH_MODE=trusted`——局域网内读写直接放行，非 loopback 且无 `API_KEY` 只告警不拒绝启动。`AUTH_MODE=strict` 时写接口必须带正确 `X-API-Key`（未配置 key 则 fail-closed 401），且非 loopback 无 key 也无 `ALLOW_INSECURE_WRITE_API` 时拒绝启动。`/ws` 在 strict 下用握手后第一帧认证，key 不进 URL。
 
@@ -102,6 +102,6 @@ npm run check                      # npm 入口：lock + lint + coverage（不�
 
 ## 记忆维护
 
-全局偏好见 [user_profile.md](/Users/llll/.proma/memory/user_profile.md)；项目专题见 [MEMORY.md](/Users/llll/.proma/agent-workspaces/qb-nas/memory/MEMORY.md)。地图只留全局护栏（≤4000 非空白字），细节下沉主题并同步索引；按证据更新，过期内容可恢复归档。
+项目约定与防错经验记录在本仓库文档与项目记忆（`agentmemory` / Project Memory）中，按证据更新并避免引入与当前代码冲突的过时假设。
 
 Tracker 只在新磁力提交时追加 `tr`，不得调用桥接的 `changeGlobalOption`（仅返回 OK），不得改已有下载任务。

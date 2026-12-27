@@ -125,8 +125,8 @@ else
 fi
 step "3/4 删程序"
 rm -rf "$PREFIX/app" "$PREFIX/run"
-rm -f "$COMPOSE"
-info "已删 $PREFIX/app、compose.yaml"
+rm -f "$COMPOSE" "$PREFIX/compose.nobuild.yaml"
+info "已删 $PREFIX/app、compose.yaml、compose.nobuild.yaml"
 step "4/4 结果"
 if [ "$PURGE" = "1" ]; then
   rm -rf "$PREFIX"

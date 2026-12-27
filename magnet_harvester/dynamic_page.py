@@ -69,9 +69,17 @@ class DynamicPagePolicy:
             )
 
         if self._config.scan_full_page:
+            delay_ms = int(self._config.scroll_delay * 1000)
             for _ in range(max(0, self._config.max_scroll_steps)):
-                await page.evaluate("() => window.scrollBy(0, window.innerHeight)")
-                await page.wait_for_timeout(int(self._config.scroll_delay * 1000))
+                reached_end = await page.evaluate(
+                    "() => { const before = window.scrollY; window.scrollBy(0, window.innerHeight); "
+                    "const h = document.documentElement ? document.documentElement.scrollHeight : 0; "
+                    "return window.scrollY === before || (window.scrollY + window.innerHeight >= h); }"
+                )
+                if delay_ms > 0:
+                    await page.wait_for_timeout(delay_ms)
+                if reached_end is True:
+                    break
 
         extra_chunks: list[str] = []
 

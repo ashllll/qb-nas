@@ -7,7 +7,7 @@ import pytest
 from magnet_harvester.bus import EventType
 from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.services.qbit_sync import QBitSyncLoop
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from tests.test_transitions_events import RecordingBus
 
 
@@ -21,7 +21,7 @@ from tests.test_transitions_events import RecordingBus
     ],
 )
 async def test_bridge_snapshot_updates_store_and_versioned_events(status, progress, error):
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     bus = RecordingBus()
     hash_key = "a" * 40
     await store.add(
@@ -59,7 +59,7 @@ async def test_pipeline_allows_bridge_recovery_window(monkeypatch):
     from magnet_harvester.pipeline import HarvestPipeline
     from tests.test_pipeline_phases import FakeCrawlPhase, FakeClassifyPhase, FakeDownloadPhase
 
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     bus = RecordingBus()
     bridge = FakeDownloadPhase()
     bridge.submission_timeout = 120.0

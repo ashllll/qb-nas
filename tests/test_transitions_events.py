@@ -15,7 +15,7 @@ import pytest
 
 from magnet_harvester.bus import Event, EventType, MessageBus
 from magnet_harvester.models import MagnetItem, TaskStatus
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import (
     ClassificationTransitions,
     DownloadTransitions,
@@ -34,7 +34,7 @@ class RecordingBus(MessageBus):
 
 
 def _make_store():
-    return AsyncItemStore(InMemoryItemStore())
+    return InMemoryItemStore()
 
 
 def _event(bus: RecordingBus, event_type: EventType) -> Event | None:

@@ -9,7 +9,7 @@ import pytest
 
 from magnet_harvester.jobs import CrawlJob, JobStore
 from magnet_harvester.models import IngestKind, IngestRequest, MagnetItem, TaskStatus
-from magnet_harvester.store import AsyncItemStore, SQLiteItemStore
+from magnet_harvester.store import SQLiteItemStore
 from tests.fixtures import asgi_client
 from tests.test_ingest_api import API_KEY, make_app, post_ingest
 from tests.test_ingest_auto_download import build_auto
@@ -30,7 +30,7 @@ async def test_direct_and_replayed_event_report_current_state_not_acceptance(tmp
         assert replay["status"] == "duplicate"
         assert replay["download_status"] == status.value
         assert len(downloader.calls) == 1
-        assert jobs.get_event(request.event_id).item_id == HEX
+        assert (await jobs.get_event(request.event_id)).item_id == HEX
         await store.remove(HEX)
         assert (await service.handle_event(request))["download_status"] is None
     finally:
@@ -69,7 +69,9 @@ async def test_new_duplicate_does_not_invent_submission(tmp_path, status):
 async def test_old_accepted_event_pending_item_is_not_submission_proof(tmp_path):
     service, store, jobs, downloader, manager = build_auto(tmp_path)
     await store.add(MagnetItem(hash=HEX, magnet=MAGNET, name="Legacy", status=TaskStatus.pending))
-    jobs.record_event(event_id="old", kind="magnet", value_hash="", status="accepted", item_id=HEX)
+    await jobs.record_event(
+        event_id="old", kind="magnet", value_hash="", status="accepted", item_id=HEX
+    )
     try:
         response = await service.handle_event(
             IngestRequest(event_id="old", kind=IngestKind.magnet, value=MAGNET)
@@ -117,7 +119,7 @@ async def test_job_counts_confirmed_unique_items_separately_from_library(tmp_pat
         assert job["submitted"] == (1 if source == "mac" else 0)
         assert job["submission_unknown"] is False
         assert len(downloader.calls) == (1 if source == "mac" else 0)
-        assert jobs.get(created["job_id"]).submitted == job["submitted"]
+        assert (await jobs.get(created["job_id"])).submitted == job["submitted"]
         assert (await store.get(HEX)).status == (
             TaskStatus.queued if source == "mac" else TaskStatus.pending
         )
@@ -146,8 +148,10 @@ async def test_partial_failure_retains_earlier_receipt_and_error(tmp_path):
         assert "桥接不可用" in result["reason"]
         assert "抓取失败" in result["submission_summary"]
         assert "已确认提交下载 1 条" in result["submission_summary"]
-        assert JobStore(tmp_path / "auto-jobs.db").get(created["job_id"]).submitted == 1
-        assert jobs.get(created["job_id"]).submitted_hashes == [HEX]
+        fresh_jobs = JobStore(tmp_path / "auto-jobs.db")
+        assert (await fresh_jobs.get(created["job_id"])).submitted == 1
+        await fresh_jobs.dispose()
+        assert (await jobs.get(created["job_id"])).submitted_hashes == [HEX]
     finally:
         await service.shutdown()
         await manager.shutdown()
@@ -179,18 +183,18 @@ async def test_reopened_job_keeps_unique_receipts_across_resume_and_retry(
     item_path = tmp_path / "items.db"
     service, _, jobs, downloader, manager = build_auto(
         tmp_path,
-        store=AsyncItemStore(SQLiteItemStore(item_path)),
+        store=SQLiteItemStore(item_path),
         crawler=RecordingCrawler([found_event(HEX, "First")]),
     )
     created = await service.ingest_url(ROOT_URL, auto_start=False)
     await service._run_job(created["job_id"])
-    jobs.update(created["job_id"], status=interrupted_status)
+    await jobs.update(created["job_id"], status=interrupted_status)
     await service.shutdown()
     await manager.shutdown()
 
     restarted, _, reopened, _, new_manager = build_auto(
         tmp_path,
-        store=AsyncItemStore(SQLiteItemStore(item_path)),
+        store=SQLiteItemStore(item_path),
         crawler=RecordingCrawler([found_event(HEX, "First"), found_event("A" * 40, "Second")]),
         downloader=downloader,
     )
@@ -205,7 +209,7 @@ async def test_reopened_job_keeps_unique_receipts_across_resume_and_retry(
         assert len(downloader.calls) == 2
         assert (await restarted.retry_job(created["job_id"]))["ok"]
         await new_manager.drain()
-        assert reopened.get(created["job_id"]).submitted == 2
+        assert (await reopened.get(created["job_id"])).submitted == 2
         assert len(downloader.calls) == 2
     finally:
         await restarted.shutdown()
@@ -228,7 +232,7 @@ async def test_shutdown_preserves_proof_but_marks_incomplete_coverage(tmp_path):
         created = await service.ingest_url(ROOT_URL)
         await asyncio.wait_for(entered.wait(), timeout=2)
         await service.shutdown()
-        job = jobs.get(created["job_id"])
+        job = await jobs.get(created["job_id"])
         assert job.status == "queued"
         assert job.submitted == 1
         assert job.submission_unknown is True
@@ -238,7 +242,7 @@ async def test_shutdown_preserves_proof_but_marks_incomplete_coverage(tmp_path):
         await manager.shutdown()
 
 
-def test_legacy_database_migration_does_not_infer_receipts_from_added(tmp_path):
+async def test_legacy_database_migration_does_not_infer_receipts_from_added(tmp_path):
     path = tmp_path / "old.db"
     with sqlite3.connect(path) as db:
         db.execute("""CREATE TABLE crawl_jobs (
@@ -253,12 +257,15 @@ def test_legacy_database_migration_does_not_infer_receipts_from_added(tmp_path):
             (ROOT_URL,),
         )
     jobs = JobStore(path)
-    job = jobs.get("old").as_dict()
+    job = (await jobs.get("old")).as_dict()
     assert job["added"] == 99
     assert job["submitted"] == 0
     assert job["submission_unknown"] is True
     assert "未知" in job["submission_summary"]
-    assert JobStore(path).get("old").submitted == 0
+    reopened = JobStore(path)
+    assert (await reopened.get("old")).submitted == 0
+    await jobs.dispose()
+    await reopened.dispose()
 
 
 @pytest.mark.asyncio
@@ -269,7 +276,7 @@ async def test_interruption_between_submission_and_receipt_is_explicitly_unknown
     service, store, jobs, _, manager = build_auto(
         tmp_path, crawler=RecordingCrawler([found_event(HEX, "First")])
     )
-    update = service._jobs_async.update
+    update = service._jobs.update
 
     async def interrupt_receipt(job_id, **fields):
         if "submitted_hashes" in fields:
@@ -278,7 +285,7 @@ async def test_interruption_between_submission_and_receipt_is_explicitly_unknown
             raise RuntimeError("receipt write interrupted")
         return await update(job_id, **fields)
 
-    monkeypatch.setattr(service._jobs_async, "update", interrupt_receipt)
+    monkeypatch.setattr(service._jobs, "update", interrupt_receipt)
     try:
         created = await service.ingest_url(ROOT_URL, auto_start=False)
         if cancelled:
@@ -287,7 +294,7 @@ async def test_interruption_between_submission_and_receipt_is_explicitly_unknown
         else:
             await service._run_job(created["job_id"])
         assert (await store.get(HEX)).status == TaskStatus.queued
-        job = jobs.get(created["job_id"])
+        job = await jobs.get(created["job_id"])
         assert job.submitted == 0
         assert job.submission_unknown is True
         assert job.status == ("queued" if cancelled else "error")
@@ -296,9 +303,9 @@ async def test_interruption_between_submission_and_receipt_is_explicitly_unknown
         await manager.shutdown()
 
 
-def test_exhausted_restart_preserves_proof_without_claiming_complete_coverage(tmp_path):
+async def test_exhausted_restart_preserves_proof_without_claiming_complete_coverage(tmp_path):
     jobs = JobStore(tmp_path / "jobs.db")
-    jobs.create(
+    await jobs.create(
         CrawlJob(
             job_id="stale",
             url=ROOT_URL,
@@ -308,20 +315,22 @@ def test_exhausted_restart_preserves_proof_without_claiming_complete_coverage(tm
             submission_unknown=False,
         )
     )
-    assert jobs.claim_resumable(max_attempts=2) == []
-    job = jobs.get("stale")
+    assert await jobs.claim_resumable(max_attempts=2) == []
+    job = await jobs.get("stale")
     assert job.status == "error"
     assert job.submitted == 1
     assert job.submission_unknown is True
+    await jobs.dispose()
 
 
 @pytest.mark.parametrize("raw", ["broken", "{}", '["bad-hash"]', "null"])
-def test_corrupt_receipts_fail_closed(tmp_path, raw):
+async def test_corrupt_receipts_fail_closed(tmp_path, raw):
     path = tmp_path / "jobs.db"
     jobs = JobStore(path)
-    jobs.create(CrawlJob(job_id="corrupt", url=ROOT_URL, submission_unknown=False))
+    await jobs.create(CrawlJob(job_id="corrupt", url=ROOT_URL, submission_unknown=False))
     with sqlite3.connect(path) as db:
         db.execute("UPDATE crawl_jobs SET submitted_hashes=?", (raw,))
-    job = jobs.get("corrupt")
+    job = await jobs.get("corrupt")
     assert job.submitted == 0
     assert job.submission_unknown is True
+    await jobs.dispose()

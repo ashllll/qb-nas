@@ -39,6 +39,8 @@ public enum Classifier {
     /// 剪贴板文本超过这个长度就不再扫描（不保留、也不解析）。
     public static let maxScanBytes = 16 * 1024
     public static let maxURLLength = 2048
+    /// 与 NAS 后端 IngestRequest.value max_length=8192 对齐，避免超长磁力入队后必被 422 拒收。
+    public static let maxMagnetLength = 8192
 
     /// 只认两种东西：
     /// 1) 文本里出现 `magnet:?xt=urn:btih:`，取第一个合法磁力；
@@ -74,7 +76,7 @@ public enum Classifier {
             token = String(rest)
         }
         let cleaned = trimTrailingPunctuation(token)
-        guard cleaned.count > 20 else { return nil }
+        guard cleaned.count > 20, cleaned.count <= maxMagnetLength else { return nil }
         guard let infohash = infohash(fromMagnet: cleaned) else { return nil }
         return ClipItem(kind: .magnet, value: cleaned, digest: sha256(cleaned), infohash: infohash, host: nil)
     }

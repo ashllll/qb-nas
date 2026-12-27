@@ -1,12 +1,11 @@
-"""Shared user action execution for HTTP routes and agent tools."""
+"""Shared user action execution for HTTP routes."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from weakref import WeakValueDictionary
+from typing import TYPE_CHECKING
 
-from magnet_harvester.context.app_context import BackgroundTaskSpawner, StatsTracker
 from magnet_harvester.models import (
     MAX_BATCH_DOWNLOAD,
     MAX_BATCH_RECLASSIFY,
@@ -14,11 +13,14 @@ from magnet_harvester.models import (
     MagnetItem,
     TaskStatus,
 )
-from magnet_harvester.pipeline import PipelineProtocol
 from magnet_harvester.store import ItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 from magnet_harvester.utils.infohash import normalize_infohash
+
+if TYPE_CHECKING:
+    from magnet_harvester.pipeline import HarvestPipeline
+    from magnet_harvester.services.stats import SystemStats
 
 log = logging.getLogger(__name__)
 
@@ -40,11 +42,11 @@ class UserActionExecutor:
     def __init__(
         self,
         store: ItemStore,
-        pipeline: PipelineProtocol | None,
-        task_manager: BackgroundTaskSpawner | None,
+        pipeline: HarvestPipeline | None,
+        task_manager: BGTaskManager | None,
         discovery: DiscoveryTransitions,
         classification: ClassificationTransitions,
-        stats: StatsTracker | None = None,
+        stats: SystemStats | None = None,
     ):
         self._store = store
         self._pipeline = pipeline
@@ -54,7 +56,6 @@ class UserActionExecutor:
         self._stats = stats
         self._download_lock = asyncio.Lock()
         self._in_flight_downloads: set[str] = set()
-        self._hash_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def _spawn(self, coro, *, name: str) -> bool:
         if self._task_manager is None:
@@ -76,12 +77,7 @@ class UserActionExecutor:
     async def start_crawl(self, url: str, *, depth: int = 1, auto_download: bool = False) -> dict:
         if self._pipeline is None:
             return {"status": "error", "reason": "pipeline unavailable"}
-
-        result = await self._pipeline.start_crawl(
-            url,
-            depth=depth,
-            auto_download=auto_download,
-        )
+        result = await self._pipeline.start_crawl(url, depth=depth, auto_download=auto_download)
         if result.get("status") == "started" and self._stats is not None:
             self._stats.record_crawl()
         return result
@@ -90,7 +86,6 @@ class UserActionExecutor:
         if self._pipeline is None:
             return {"status": "error", "reason": "pipeline unavailable"}
 
-        # 原子抢占 + 在途去重：杜绝快速双击同一条目重复计数 stats.record_download() 或双倍派发。
         hashes = list(dict.fromkeys(normalize_infohash(h) or h for h in hashes))
         eligible: list[str] = []
         skipped = 0
@@ -163,18 +158,12 @@ class UserActionExecutor:
             }
         return await self.download(hashes, task_name=task_name)
 
-    async def download_pending(self) -> dict:
-        pending = await self._store.get_pending()
-        hashes = [item.hash for item in pending]
-        return await self.download(hashes, task_name="download_batch")
-
     async def ingest(
         self,
         items: list[MagnetItem],
         *,
         auto_download: bool = False,
     ) -> list[str]:
-        """统一摄取来源条目，并通过受管任务调度可选下载。"""
         if self._pipeline is None:
             return []
         classified_hashes = await self._pipeline.ingest(items, auto_download=False)
@@ -185,16 +174,15 @@ class UserActionExecutor:
     async def reclassify(self, hashes: list[str]) -> dict:
         if self._pipeline is None:
             return {"status": "error", "reason": "pipeline unavailable"}
-
-        if not self._spawn(self._pipeline.reclassify(hashes), name="reclassify"):
+        normalized = list(dict.fromkeys(normalize_infohash(h) or h for h in hashes))
+        if not self._spawn(self._pipeline.reclassify(normalized), name="reclassify"):
             return {"status": "error", "reason": "task manager unavailable"}
         return {"status": "started"}
 
     async def reclassify_filtered(self, item_filter: ItemFilter) -> dict:
-        """按服务端筛选条件流式分批重分类（每批 500 条 Keyset 游标，绝不整库拉入内存）。"""
+        """按服务端筛选条件流式分批重分类（每批 500 条 Keyset 游标）。"""
         if self._pipeline is None:
             return {"status": "error", "reason": "pipeline unavailable"}
-
         pipeline = self._pipeline
 
         async def _stream_reclassify() -> None:
@@ -206,6 +194,7 @@ class UserActionExecutor:
                     q=item_filter.q,
                     after_hash=after_hash,
                     limit=MAX_BATCH_RECLASSIFY,
+                    include_total=False,
                 )
                 if not batch:
                     break
@@ -218,36 +207,9 @@ class UserActionExecutor:
             return {"status": "error", "reason": "task manager unavailable"}
         return {"status": "started", "mode": "filter"}
 
-    async def manually_reclassify(self, hash_prefix: str, category: str) -> dict:
-        if len(hash_prefix) < 8:
-            return {"status": "error", "reason": "hash 至少需要 8 位前缀"}
-
-        matches = await self._store.get_hashes_by_prefix(hash_prefix)
-        if not matches:
-            return {"status": "not_found", "hash": hash_prefix}
-
-        if len(matches) > 1:
-            return {
-                "status": "ambiguous",
-                "matches": matches,
-                "hash_prefix": hash_prefix,
-                "hint": "请提供更长的 hash 前缀以精确定位",
-            }
-
-        match = matches[0]
-        ok = await self._classification.manually_classified(match, category)
-        if not ok:
-            return {
-                "status": "error",
-                "reason": "条目不存在或当前状态不可编辑",
-                "hash": match,
-            }
-        return {"status": "ok", "hash": match, "new_category": category}
-
     async def clear_items(self) -> dict:
         count = await self._discovery.cleared()
         return {"status": "cleared", "removed": count}
 
     async def remove_item(self, hash_key: str) -> bool:
-        """删一条资源记录；返回 False 表示库里没有这个 hash。"""
         return await self._discovery.removed(hash_key)

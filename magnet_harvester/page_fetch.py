@@ -21,6 +21,7 @@ import asyncio
 import inspect
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -30,7 +31,6 @@ from urllib.parse import urljoin, urlparse
 
 from aiolimiter import AsyncLimiter
 from cachetools import LRUCache, TTLCache
-from tenacity import AsyncRetrying, RetryError, retry_if_exception_type, stop_after_attempt
 
 from magnet_harvester.config import CrawlerConfig
 
@@ -41,7 +41,8 @@ _MAX_REDIRECTS = 5
 _MAX_BROWSER_NAV_REDIRECTS = 8
 _MAX_PAGE_BYTES = 5 * 1024 * 1024  # 5 MiB 硬上限，防止大文件/压缩炸弹引发 OOM
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_POST_TO_GET_STATUSES = frozenset({301, 302, 303})
+_ANCHOR_TAG_RE = re.compile(r"<a\s", re.IGNORECASE)
+_SCRIPT_TAG_RE = re.compile(r"<script\b", re.IGNORECASE)
 _SENSITIVE_CROSS_ORIGIN_HEADERS = frozenset(
     {"authorization", "cookie", "proxy-authorization", "x-api-key"}
 )
@@ -122,6 +123,8 @@ class PageFetch:
     elapsed_ms: int = 0
     reason: FailureReason | None = None
     message: str = ""
+    detail_links: int = 0
+    is_root: bool = False
 
     @property
     def ok(self) -> bool:
@@ -129,6 +132,7 @@ class PageFetch:
 
     def as_event(self) -> dict[str, Any]:
         return {
+            "kind": "page",
             "url": self.url,
             "status": self.status,
             "html": self.html,
@@ -137,16 +141,9 @@ class PageFetch:
             "reason": self.reason.value if self.reason else None,
             "message": self.message,
             "success": self.ok,
+            "detail_links": self.detail_links,
+            "is_root": self.is_root,
         }
-
-
-class _RetryableHttpError(RuntimeError):
-    """内部信号：通知 tenacity 当前 HTTP 请求命中可重试状态（429/5xx/超时）。"""
-
-    def __init__(self, page: PageFetch, retry_after: float | None = None) -> None:
-        super().__init__(page.message)
-        self.page = page
-        self.retry_after = retry_after
 
 
 def _parse_retry_after(value: str, *, cap: float = 10.0) -> float | None:
@@ -194,14 +191,18 @@ def _looks_like_challenge(html: str) -> bool:
 
 
 def _looks_like_empty_shell(html: str) -> bool:
-    """页面 HTTP 200，但正文几乎是空的、只有脚本 —— 典型 SPA/JS 门。"""
+    """页面 HTTP 200，但正文几乎是空的、只有脚本 —— 典型 SPA/JS 门（零 5 MiB 全页 lower 拷贝）。"""
     if not html:
         return True
-    lowered = html.lower()
-    if "<a " in lowered:
+    if _ANCHOR_TAG_RE.search(html):
         return False
-    text_len = len(lowered.split("<body", 1)[-1])
-    return text_len < 400 and "<script" in lowered
+    idx = html.lower().find("<body") if len(html) < 4096 else -1
+    if len(html) >= 4096:
+        body_m = re.search(r"<body", html, re.IGNORECASE)
+        body_len = len(html) - body_m.end() if body_m else len(html)
+    else:
+        body_len = len(html) - idx - 5 if idx >= 0 else len(html)
+    return body_len < 400 and bool(_SCRIPT_TAG_RE.search(html))
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int]:
@@ -223,9 +224,13 @@ def _prepare_redirect_request(
     prev_url: str,
     next_url: str,
 ) -> tuple[str, dict[str, str], Any]:
-    """根据 HTTP 重定向规范构造下一跳请求：301/302/303 POST 降级 GET，跨源剥离凭据。"""
+    """根据 HTTP 重定向规范构造下一跳请求：301/302/303 POST 降级 GET，跨源剥离凭据，并移除 Host 与 HTTP/2 伪头。"""
     next_method = (method or "GET").upper()
-    cleaned_headers = dict(headers or {})
+    cleaned_headers = {
+        k: v
+        for k, v in (headers or {}).items()
+        if not str(k).startswith(":") and str(k).lower() != "host"
+    }
     next_body = post_data
 
     if (status == 303 and next_method not in {"GET", "HEAD"}) or (
@@ -289,9 +294,11 @@ def _cookies_for_host(cookies: list[dict], target_url: str) -> list[dict]:
     """仅筛选匹配当前目标主机的 Cookie，避免把 A 站登录态注入 B 站上下文。"""
     if not cookies:
         return []
-    host = (urlparse(target_url).hostname or "").lower()
+    parsed = urlparse(target_url)
+    host = (parsed.hostname or "").lower()
     if not host:
         return []
+    is_https = (parsed.scheme or "").lower() == "https"
     matched: list[dict] = []
     for cookie in cookies:
         domain = str(cookie.get("domain") or "").lstrip(".").lower()
@@ -299,11 +306,29 @@ def _cookies_for_host(cookies: list[dict], target_url: str) -> list[dict]:
             continue
         if host == domain or host.endswith("." + domain):
             item = dict(cookie)
-            if urlparse(target_url).scheme.lower() == "https":
+            if is_https:
                 item.setdefault("secure", True)
             item.setdefault("sameSite", "Lax")
             matched.append(item)
     return matched
+
+
+def _http_cookie_header(cookies: list[dict], target_url: str) -> str:
+    """为 HTTP-first 单跳构造按目标主机隔离的 Cookie 请求头，防止跨站泄露或明文发送 Secure Cookie。"""
+    matched = _cookies_for_host(cookies, target_url)
+    if not matched:
+        return ""
+    scheme = (urlparse(target_url).scheme or "http").lower()
+    pairs: list[str] = []
+    for cookie in matched:
+        if scheme != "https" and bool(cookie.get("secure")):
+            continue
+        name = str(cookie.get("name") or "").strip()
+        if not name:
+            continue
+        value = str(cookie.get("value") or "")
+        pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
 
 
 @dataclass
@@ -491,6 +516,7 @@ class PageFetcher:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._limiter = HostRateLimiter(config.per_host_min_interval)
         self._host_slots: LRUCache[str, asyncio.Semaphore] = LRUCache(maxsize=512)
+        self._browser_page_sem = asyncio.Semaphore(max(1, int(config.browser_max_pages)))
         # 短 TTL 准入缓存（30s），消除进程级永久豁免 DNS rebinding 风险。
         self._admitted_browser_origins: TTLCache[tuple[str, str, int], bool] = TTLCache(
             maxsize=1024, ttl=30.0
@@ -557,11 +583,11 @@ class PageFetcher:
         return changed
 
     async def _ensure_http(self) -> Any:
-        if self._loop_changed():
-            # 事件循环换了（测试/重启），旧会话作废，避免跨循环使用。
-            await self._close_http()
-            await self._close_browser()
         async with self._http_lock:
+            if self._loop_changed():
+                # 事件循环换了（测试/重启），旧会话作废，避免跨循环使用。
+                await self._close_http()
+                await self._close_browser()
             if self._http is not None:
                 return self._http
             ctx = self._http_factory()
@@ -576,10 +602,13 @@ class PageFetcher:
             return self._http
 
     async def _ensure_browser(self) -> Any:
-        if self._loop_changed():
-            await self._close_http()
-            await self._close_browser()
         async with self._browser_lock:
+            if self._loop_changed():
+                await self._close_http()
+                await self._close_browser()
+                self._browser_page_sem = asyncio.Semaphore(
+                    max(1, int(self._config.browser_max_pages))
+                )
             if self._browser is not None:
                 is_connected = getattr(self._browser, "is_connected", None)
                 if not callable(is_connected) or is_connected():
@@ -650,48 +679,38 @@ class PageFetcher:
     async def _http_fetch(self, url: str) -> PageFetch:
         attempts = max(0, int(self._config.max_retries)) + 1
         last: PageFetch | None = None
-
-        def _wait_strategy(retry_state: Any) -> float:
-            exc = retry_state.outcome.exception() if retry_state.outcome else None
-            if isinstance(exc, _RetryableHttpError) and exc.retry_after is not None:
-                return exc.retry_after
-            attempt_idx = max(0, int(retry_state.attempt_number) - 1)
-            return self._backoff_delay(attempt_idx)
-
-        retrying = AsyncRetrying(
-            stop=stop_after_attempt(attempts),
-            retry=retry_if_exception_type(_RetryableHttpError),
-            wait=_wait_strategy,
-            sleep=self._sleep,
-            reraise=False,
-        )
-        try:
-            async for attempt in retrying:
-                with attempt:
-                    started = time.monotonic()
-                    page, retry_after = await self._http_fetch_chain(url, started)
-                    last = page
-                    if page.ok or not self._retryable(page):
-                        return page
-                    log.info(
-                        "HTTP 重试 %s (%s, status=%s)",
-                        url,
-                        page.reason.value if page.reason else "unknown",
-                        page.status,
-                    )
-                    raise _RetryableHttpError(page, retry_after=retry_after)
-        except RetryError:
-            pass
+        for attempt in range(attempts):
+            started = time.monotonic()
+            page, retry_after = await self._http_fetch_chain(url, started)
+            last = page
+            if page.ok or not self._retryable(page):
+                return page
+            if attempt + 1 < attempts:
+                delay = retry_after if retry_after is not None else self._backoff_delay(attempt)
+                log.info(
+                    "HTTP 重试 %s (%s, status=%s, %.2fs)",
+                    url,
+                    page.reason.value if page.reason else "unknown",
+                    page.status,
+                    delay,
+                )
+                await self._sleep(delay)
         assert last is not None
         return last
 
     async def _perform_http_request(self, session: Any, url: str) -> Any:
         """优先使用 curl_cffi 流式读取并强制 5 MiB 硬上限；兼容离线测试桩的 get()。"""
+        cookie_header = _http_cookie_header(self._cookies, url)
+        req_headers = {"Cookie": cookie_header} if cookie_header else None
         stream_fn = getattr(session, "stream", None)
         if callable(stream_fn):
-            async with stream_fn(
-                "GET", url, timeout=self._config.timeout, allow_redirects=False
-            ) as resp:
+            stream_kwargs: dict[str, Any] = {
+                "timeout": self._config.timeout,
+                "allow_redirects": False,
+            }
+            if req_headers:
+                stream_kwargs["headers"] = req_headers
+            async with stream_fn("GET", url, **stream_kwargs) as resp:
                 status = int(getattr(resp, "status_code", getattr(resp, "status", 0)) or 0)
                 headers = dict(getattr(resp, "headers", None) or {})
                 final_url = str(getattr(resp, "url", url) or url)
@@ -719,10 +738,17 @@ class PageFetcher:
 
         # 兼容仅实现 get() 的离线测试桩
         get_sig = inspect.signature(session.get)
+        get_kwargs: dict[str, Any] = {"timeout": self._config.timeout}
         if "allow_redirects" in get_sig.parameters:
-            response = await session.get(url, timeout=self._config.timeout, allow_redirects=False)
+            get_kwargs["allow_redirects"] = False
         else:
-            response = await session.get(url, timeout=self._config.timeout, follow_redirects=False)
+            get_kwargs["follow_redirects"] = False
+        accepts_headers = "headers" in get_sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in get_sig.parameters.values()
+        )
+        if req_headers and accepts_headers:
+            get_kwargs["headers"] = req_headers
+        response = await session.get(url, **get_kwargs)
         headers = getattr(response, "headers", None) or {}
         if _is_binary_content_type(_header_get(headers, "content-type")):
             raise _BinaryContentError("非文本响应类型")
@@ -817,7 +843,10 @@ class PageFetcher:
         status = int(getattr(response, "status", getattr(response, "status_code", 0)) or 0)
         html = _response_html(response)
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        if len(html.encode("utf-8", errors="ignore")) > _MAX_PAGE_BYTES:
+        if (
+            len(html) * 4 > _MAX_PAGE_BYTES
+            and len(html.encode("utf-8", errors="ignore")) > _MAX_PAGE_BYTES
+        ):
             return PageFetch(
                 url=url,
                 status=status,
@@ -899,7 +928,8 @@ class PageFetcher:
                     kwargs["page_action"] = self._page_preparer.prepare
                 if self._target_admission is not None:
                     kwargs["page_setup"] = self._guard_page_setup
-                response = await browser.fetch(url, **kwargs)
+                async with self._browser_page_sem:
+                    response = await browser.fetch(url, **kwargs)
             except _SSRFBlockedError as exc:
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 return PageFetch(
@@ -937,6 +967,17 @@ class PageFetcher:
         assert last is not None
         return last
 
+    async def _install_ws_guard(self, context: Any, admission: Any | None) -> None:
+        """原生 Playwright 1.48+ WebSocket 路由：禁止页面脚本借 ws:// 探测内网/本机端口。"""
+        route_ws = getattr(context, "route_web_socket", None)
+        if callable(route_ws) and admission is not None:
+
+            async def _ws_handler(ws_route: Any) -> None:
+                log.warning("阻止浏览器 WebSocket 连接 %s", getattr(ws_route, "url", ""))
+                await ws_route.close()
+
+            await route_ws("**/*", _ws_handler)
+
     async def _guard_context_setup(
         self,
         context: Any,
@@ -944,35 +985,16 @@ class PageFetcher:
         nav_state: dict[str, Any],
     ) -> None:
         """原生 Playwright Context/Page 守卫：拦截 WebSocket、30x 重定向与不安全子请求。"""
-        admission = self._target_admission
-
-        # 1. 原生 Playwright 1.48+ WebSocket 路由：禁止页面脚本借 ws:// 探测内网/本机端口
-        route_ws = getattr(context, "route_web_socket", None)
-        if callable(route_ws) and admission is not None:
-
-            async def _ws_handler(ws_route: Any) -> None:
-                ws_url = str(getattr(ws_route, "url", ""))
-                log.warning("阻止浏览器 WebSocket 连接 %s", ws_url)
-                await ws_route.close()
-
-            await route_ws("**/*", _ws_handler)
-
-        # 2. HTTP/HTTPS 导航与子请求路由守卫
-        await self._install_page_route_guard(page, admission=admission, nav_state=nav_state)
+        await self._install_ws_guard(context, self._target_admission)
+        await self._install_page_route_guard(
+            page, admission=self._target_admission, nav_state=nav_state
+        )
 
     async def _guard_page_setup(self, page: Any) -> None:
         """兼容测试直接调用的页面级守卫；同步补挂 WebSocket 拦截与 init_script。"""
         context = getattr(page, "context", None)
-        route_ws = getattr(context, "route_web_socket", None)
-        if callable(route_ws) and self._target_admission is not None:
-
-            async def _ws_handler(ws_route: Any) -> None:
-                await ws_route.close()
-
-            await route_ws("**/*", _ws_handler)
-
+        await self._install_ws_guard(context, self._target_admission)
         await self._install_page_route_guard(page, admission=self._target_admission, nav_state=None)
-
         add_init_script = getattr(context, "add_init_script", None)
         if callable(add_init_script):
             try:
@@ -1060,7 +1082,7 @@ class PageFetcher:
                     await self._safe_abort(route, "aborted")
                     return
 
-                if _content_length_exceeds(headers, _MAX_PAGE_BYTES):
+                if await self._response_exceeds_limit(resp, headers, _MAX_PAGE_BYTES):
                     await self._safe_abort(route, "blockedbyclient")
                     return
                 await route.fulfill(response=resp, headers=_strip_location_headers(headers))
@@ -1096,7 +1118,7 @@ class PageFetcher:
                 status = int(getattr(resp, "status", 0) or 0)
                 headers = dict(getattr(resp, "headers", None) or {})
                 if status not in _REDIRECT_STATUSES:
-                    if _content_length_exceeds(headers, _MAX_PAGE_BYTES):
+                    if await self._response_exceeds_limit(resp, headers, _MAX_PAGE_BYTES):
                         await self._safe_abort(route, "blockedbyclient")
                         return
                     await route.fulfill(response=resp, headers=_strip_location_headers(headers))
@@ -1127,6 +1149,18 @@ class PageFetcher:
                 current_url = next_url
 
         await page.route("**/*", _route_handler)
+
+    @staticmethod
+    async def _response_exceeds_limit(resp: Any, headers: dict[str, str], limit: int) -> bool:
+        if _content_length_exceeds(headers, limit):
+            return True
+        body_fn = getattr(resp, "body", None)
+        if callable(body_fn):
+            res = body_fn()
+            raw = await res if hasattr(res, "__await__") else res
+            if isinstance(raw, (bytes, bytearray)) and len(raw) > limit:
+                return True
+        return False
 
     @staticmethod
     async def _safe_abort(route: Any, error_code: str) -> None:

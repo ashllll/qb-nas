@@ -10,12 +10,12 @@
 - 合并：`gh pr ready <n>` → `gh pr merge <n> --squash`。
 - 删远端分支：`gh api -X DELETE repos/ashllll/qb-nas/git/refs/heads/<branch>`；不要用 `git push --delete`。
 - 破坏性 git 命令（`git branch -D`、`git checkout --`、`git rebase --abort`、`git push --delete`）会被安全网拦截；先读状态，再用 `git restore` / `git worktree remove` 等非破坏性路径。
-- 自动合并统一使用 GitHub 原生 Auto-merge + Repository Rulesets（保护 `main`、必过 `gates`/`docker-build`/`mac-agent-selftest`、`.github/CODEOWNERS` 锁定高敏感目录）；自定义 `auto-merge.yml` 已移除，避免 `workflow_run` 门禁自篡改绕过。
+- 自动合并统一使用 GitHub 原生 Auto-merge + Repository Rulesets（保护 `main`、必过 `gates`/`docker-build`/`mac-agent-swiftpm`、`.github/CODEOWNERS` 锁定高敏感目录）；自定义 `auto-merge.yml` 已移除，避免 `workflow_run` 门禁自篡改绕过。
 
 ## CI
 
 - 看 CI 用 `gh run view <run-id>` 或 `gh run list`；`gh pr checks` 可能滞后。
-- 三个 job：`gates`（ruff/format/pytest+coverage）、`docker-build`、`mac-agent-selftest`。
+- 三个 job：`gates`（ruff/format/pip-audit/shellcheck/pytest+coverage）、`docker-build`、`mac-agent-swiftpm`。
 
 ## Issue
 
@@ -24,4 +24,4 @@
 
 ## 环境变量
 
-- 不读、不写任何 `.env*`（含 `.env.test`）。测试需要空环境时用 `ENV_FILE=/tmp/empty.env`。
+- 不读、不写任何 `.env*`。测试需要空环境时用 `ENV_FILE=/tmp/empty.env`。

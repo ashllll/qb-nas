@@ -51,32 +51,36 @@ def _columns(path) -> set[str]:
         return {row[1] for row in db.execute("PRAGMA table_info(magnet_items)")}
 
 
-def test_old_database_gets_new_columns_without_losing_rows(tmp_path):
+async def test_old_database_gets_new_columns_without_losing_rows(tmp_path):
     db_path = tmp_path / "legacy.db"
     _make_old_db(db_path)
     assert {"detail_url", "batch_id", "source_kind"}.isdisjoint(_columns(db_path))
 
     store = SQLiteItemStore(db_path)
+    await store.ensure_schema()
 
     columns = _columns(db_path)
     assert {"detail_url", "batch_id", "source_kind"} <= columns
-    item = store.get(OLD_HASH)
+    item = await store.get(OLD_HASH)
     assert item is not None, "迁移不能丢老数据"
     assert item.name == "old-item"
     assert item.category == "电影"
     assert item.detail_url is None
     assert item.created_at.isoformat().startswith("2026-10-31T02:00:00")
     assert item.created_at.utcoffset().total_seconds() == 0
+    await store.dispose()
 
 
-def test_migration_is_idempotent_and_new_rows_carry_new_columns(tmp_path):
+async def test_migration_is_idempotent_and_new_rows_carry_new_columns(tmp_path):
     db_path = tmp_path / "legacy.db"
     _make_old_db(db_path)
-    SQLiteItemStore(db_path)
+    first = SQLiteItemStore(db_path)
+    await first.ensure_schema()
+    await first.dispose()
     store = SQLiteItemStore(db_path)  # 再开一次：不重复 ALTER、不报错
 
     new_hash = "F" * 40
-    assert store.add(
+    assert await store.add(
         MagnetItem(
             hash=new_hash,
             name="new-item",
@@ -87,14 +91,15 @@ def test_migration_is_idempotent_and_new_rows_carry_new_columns(tmp_path):
             status=TaskStatus.pending,
         )
     )
-    item = store.get(new_hash)
+    item = await store.get(new_hash)
     assert item is not None
     assert item.detail_url == "https://example.com/details/1"
     assert item.batch_id == "batch-1"
     assert item.source_kind == "mac_url"
+    await store.dispose()
 
 
-def test_old_database_row_with_null_status_is_visible(tmp_path):
+async def test_old_database_row_with_null_status_is_visible(tmp_path):
     """老库里 status 为空的脏行：不能因为一行脏数据整表读不出来。"""
     db_path = tmp_path / "legacy.db"
     _make_old_db(db_path)
@@ -104,5 +109,6 @@ def test_old_database_row_with_null_status_is_visible(tmp_path):
 
     store = SQLiteItemStore(db_path)
     # 该行会因 status=NULL 被反序列化跳过（记录 error 日志），但其他行照常可读
-    assert store.get(OLD_HASH) is None
-    assert store.count == 1
+    assert await store.get(OLD_HASH) is None
+    assert await store.count() == 1
+    await store.dispose()

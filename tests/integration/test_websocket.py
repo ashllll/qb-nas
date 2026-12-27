@@ -130,13 +130,13 @@ def test_websocket_json_ping_pong(app_ctx):
 def test_websocket_broadcaster_sends_events_directly():
     """WSBroadcaster sends bus events to connected clients (in-process)."""
     from magnet_harvester.bus import MessageBus
-    from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+    from magnet_harvester.store import InMemoryItemStore
     from magnet_harvester.api.websocket import WSBroadcaster
     from starlette.websockets import WebSocketState
 
     bus = MessageBus()
     store = InMemoryItemStore()
-    broadcaster = WSBroadcaster(bus=bus, store=AsyncItemStore(store))
+    broadcaster = WSBroadcaster(bus=bus, store=store)
 
     class CollectingWS:
         def __init__(self):

@@ -63,6 +63,40 @@ def test_cleanup_removes_only_entries_over_limit():
     assert {e.message for e in errors} == {"error 1", "error 2", "error 3"}
 
 
+def test_error_handler_redacts_secrets_on_record_and_emit():
+    """BE-6: ErrorHandler 记录和 emit 的消息/details/traceback 均脱敏，/api/errors 不泄密。"""
+    import logging
+
+    h = ErrorHandler()
+    h.record(
+        ErrorCategory.NETWORK,
+        ErrorSeverity.ERROR,
+        "rpc failed Authorization: Bearer super_secret_999 token:aria2_sec",
+        details={"header": "X-API-Key: key_abc_123", "nested": ["api_key=leak_me&x=1"]},
+    )
+    logger = logging.getLogger("magnet_harvester.aria2_client.test_redact")
+    rec = logger.makeRecord(
+        logger.name,
+        logging.WARNING,
+        __file__,
+        1,
+        "bad header Authorization: Basic dXNlcjpwYXNz",
+        (),
+        None,
+    )
+    h.emit(rec)
+
+    errors = h.get_recent_errors(limit=10)
+    dumped = str([e.to_dict() for e in errors])
+    assert "super_secret_999" not in dumped
+    assert "aria2_sec" not in dumped
+    assert "key_abc_123" not in dumped
+    assert "leak_me" not in dumped
+    assert "dXNlcjpwYXNz" not in dumped
+    assert "Bearer ***" in dumped
+    assert "Basic ***" in dumped
+
+
 if __name__ == "__main__":
     test_independent_instances()
     test_no_singleton()

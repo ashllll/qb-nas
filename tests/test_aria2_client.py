@@ -456,3 +456,48 @@ async def test_stale_terminal_poll_cannot_affect_new_gid(tmp_path, late_state):
     assert not removed
     assert snapshot[HASH]["download_state"]["status"] == TaskStatus.downloading
     await client.close()
+
+
+@pytest.mark.parametrize("terminal_state", ["complete", "removed"])
+async def test_steady_state_terminal_poll_performs_zero_db_writes(tmp_path, terminal_state):
+    """BE-1: 已终态（complete/removed）条目重复轮询不再重复写 SQLite，同时保留终态重放。"""
+
+    def handler(request):
+        method = json.loads(request.content)["method"]
+        if method == "aria2.addUri":
+            return reply(request, GID)
+        return reply(request, {"gid": GID, "status": terminal_state})
+
+    client = make_client(tmp_path, handler)
+    assert await client.add_magnet(MAGNET, "电影")
+    first = await client.poll_torrent_snapshot_with_removed()
+
+    write_count = 0
+    orig_write_tx = client._db.write_tx
+
+    def counting_write_tx():
+        nonlocal write_count
+        write_count += 1
+        return orig_write_tx()
+
+    client._db.write_tx = counting_write_tx  # type: ignore[method-assign]
+    second = await client.poll_torrent_snapshot_with_removed()
+    assert second == first
+    assert write_count == 0
+    await client.close()
+
+
+async def test_unlock_pending_binding_normalizes_rpc_url(tmp_path):
+    """BE-14: 未归一化 rpc_url（含首尾空白/尾部斜杠）仍能正确匹配并解锁 pending 绑定。"""
+
+    def handler(request):
+        raise httpx.ReadTimeout("timeout")
+
+    client = make_client(tmp_path, handler, rpc_url="http://nas.test:6800/jsonrpc")
+    assert not await client.add_magnet(MAGNET, "电影")
+    await client.close()
+
+    # 新实例传入带空白与尾斜杠的 rpc_url，调用 unlock_pending_binding 前未曾调用 validate()
+    client2 = make_client(tmp_path, handler, rpc_url="  http://nas.test:6800/jsonrpc/  ")
+    assert await client2.unlock_pending_binding(HASH) is True
+    await client2.close()

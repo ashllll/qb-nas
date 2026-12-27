@@ -27,6 +27,7 @@ services:
       TZ: UTC
       PYTHONUNBUFFERED: "1"
       PYTHONPATH: /app
+      PATH: /venv/bin:/usr/local/bin:/usr/bin:/bin
       HOME: /tmp
     working_dir: /app
     command:
@@ -34,16 +35,17 @@ services:
       - -c
       - |
         set -eu
-        if [ ! -f /venv/.deps-ready ]; then
-          echo "首次启动：在 /venv 安装锁定依赖（只做一次）"
+        REQ_SHA=$$(sha256sum /app/requirements.txt | cut -d' ' -f1)
+        if [ ! -f /venv/.deps-ready ] || [ "$$(cat /venv/.deps-ready 2>/dev/null || true)" != "$$REQ_SHA" ]; then
+          echo "初始化/同步 /venv 锁定依赖（requirements.txt 指纹变化时执行）"
           mkdir -p /venv/.tmp
           export TMPDIR=/venv/.tmp
-          rm -rf /venv/bin /venv/lib /venv/include /venv/pyvenv.cfg
+          rm -rf /venv/bin /venv/lib /venv/include /venv/pyvenv.cfg /venv/.deps-ready
           python -m venv /venv
           /venv/bin/pip install --no-cache-dir --index-url "$${PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}" -r requirements.txt
           /venv/bin/python -c "import magnet_harvester.main"
           rm -rf /venv/.tmp
-          touch /venv/.deps-ready
+          printf '%s\n' "$$REQ_SHA" > /venv/.deps-ready
         fi
         exec /venv/bin/python -m magnet_harvester.main
     ports:

@@ -9,7 +9,7 @@ import pytest
 from magnet_harvester.bus import Event, EventType, NullBus
 from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.pipeline import HarvestPipeline
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from tests.test_pipeline_phases import FakeClassifyPhase, FakeCrawlPhase, FakeDownloadPhase
 
 HASH = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
@@ -30,7 +30,7 @@ def make_item(**fields) -> MagnetItem:
 
 @pytest.mark.asyncio
 async def test_download_and_retry_replace_stored_category_and_save_path():
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     item = make_item()
     await store.add(item)
     classifier = FakeClassifyPhase(category="Documentaries")
@@ -71,7 +71,7 @@ async def test_classification_failure_never_submits_old_category(failure: str):
             if failure == "late":
                 raise RuntimeError("synthetic failure after callback")
 
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     await store.add(make_item(status=TaskStatus.error))
     downloader = FakeDownloadPhase()
     pipeline = HarvestPipeline(FakeCrawlPhase(), BrokenClassifier(), downloader, store, NullBus())
@@ -98,7 +98,7 @@ async def test_classification_failure_never_submits_old_category(failure: str):
     ],
 )
 async def test_download_leaves_active_and_ineligible_records_unchanged(status: TaskStatus):
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     item = make_item(status=status, category=None, progress=42, torrent_state="synthetic:active")
     await store.add(item)
     classifier = FakeClassifyPhase()
@@ -119,7 +119,7 @@ async def test_concurrent_duplicate_requests_classify_and_submit_once():
             await asyncio.sleep(0)
             await super().classify_stream_batch(items, on_result)
 
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     await store.add(make_item())
     classifier = YieldingClassifier(category="Nature")
     downloader = FakeDownloadPhase(success=False)
@@ -138,7 +138,7 @@ async def test_reentrant_download_during_classified_event_does_not_submit_twice(
             if event.type == EventType.CLASSIFY_DONE:
                 await pipeline.download([HASH])
 
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     await store.add(make_item())
     classifier = FakeClassifyPhase(category="Nature")
     downloader = FakeDownloadPhase(success=False)
@@ -157,7 +157,7 @@ async def test_ingest_auto_download_reclassifies_at_submission():
             self.category = "Preview" if not self.called_with else "Nature"
             await super().classify_stream_batch(items, on_result)
 
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     classifier = ChangingClassifier()
     downloader = FakeDownloadPhase()
     pipeline = HarvestPipeline(FakeCrawlPhase(), classifier, downloader, store, NullBus())
@@ -170,14 +170,14 @@ async def test_ingest_auto_download_reclassifies_at_submission():
 
 @pytest.mark.asyncio
 async def test_submitting_does_not_overwrite_concurrent_active_state():
-    class RacingStore(AsyncItemStore):
+    class RacingStore(InMemoryItemStore):
         async def get(self, hash_key: str) -> MagnetItem | None:
             item = await super().get(hash_key)
             if item is not None and item.status == TaskStatus.pending:
                 await self.update(hash_key, status=TaskStatus.downloading, progress=42)
             return item
 
-    store = RacingStore(InMemoryItemStore())
+    store = RacingStore()
     await store.add(make_item())
     downloader = FakeDownloadPhase()
     pipeline = HarvestPipeline(FakeCrawlPhase(), FakeClassifyPhase(), downloader, store, NullBus())
@@ -191,7 +191,7 @@ async def test_submitting_does_not_overwrite_concurrent_active_state():
 
 @pytest.mark.asyncio
 async def test_submission_failure_does_not_overwrite_synced_active_state():
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     await store.add(make_item())
 
     class SyncingDownloader(FakeDownloadPhase):
@@ -235,7 +235,7 @@ async def test_timeout_releases_only_owned_records_and_allows_retry(monkeypatch,
             ):
                 await release.wait()
 
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     await store.add(make_item())
     active = make_item(hash="B" * 40, status=TaskStatus.adding, progress=42)
     await store.add(active)

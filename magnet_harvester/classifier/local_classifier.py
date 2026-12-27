@@ -2,7 +2,7 @@
 LocalClassifier — 纯本地规则分类器，零外部依赖
 
 使用 ClassificationRule 链：KeywordRule → StudioRule → FallbackRule。
-缓存基于 cachetools.LRUCache 并以 (generation, clipped_name) 为键，
+缓存基于 cachetools.LRUCache(8192) 并以 (generation, clipped_name) 为键，
 规则重载或清理缓存时递增 generation，彻底杜绝多线程旧结果回写中毒。
 """
 
@@ -26,11 +26,14 @@ from magnet_harvester.classifier.rule import (
 
 log = logging.getLogger(__name__)
 
+# 小批量本地纯正则耗时 <0.5ms，直接事件循环执行避免 asyncio.to_thread 线程唤醒开销
+_THREAD_OFFLOAD_THRESHOLD = 32
+
 
 class LocalClassificationEngine:
     """Classifies names through the configured local rule chain with generation-safe LRUCache."""
 
-    CACHE_MAX_SIZE = 1024
+    CACHE_MAX_SIZE = 8192
 
     def __init__(
         self,
@@ -38,14 +41,15 @@ class LocalClassificationEngine:
         keyword_rules_file: Path | None = None,
         cache_enabled: bool = True,
     ):
-        if rule_chain is not None:
-            self._rule_chain = rule_chain
-        else:
-            self._rule_chain = [
+        self._rule_chain = (
+            rule_chain
+            if rule_chain is not None
+            else [
                 KeywordRule(rules_file=keyword_rules_file),
                 StudioRule(),
                 FallbackRule(),
             ]
+        )
         self._cache_enabled = cache_enabled
         self._cache: LRUCache[tuple[int, str], dict] = LRUCache(maxsize=self.CACHE_MAX_SIZE)
         self._generation = 0
@@ -59,26 +63,26 @@ class LocalClassificationEngine:
         if self._cache_enabled:
             with self._cache_lock:
                 gen = self._generation
-                key = (gen, safe_name)
-                cached = self._cache.get(key)
+                cached = self._cache.get((gen, safe_name))
                 if cached is not None:
                     self._cache_hits += 1
-                    return dict(cached)
+                    return cached.copy()
                 self._cache_misses += 1
         else:
             gen = self._generation
 
-        result = self._classify_uncached(safe_name)
+        result = self._classify_clipped(safe_name)
         if self._cache_enabled:
             with self._cache_lock:
-                # 仅当代际号未在分类计算期间变化时才回写缓存，彻底杜绝重载后旧线程回写中毒
                 if self._generation == gen:
-                    self._cache[(gen, safe_name)] = dict(result)
+                    self._cache[(gen, safe_name)] = result.copy()
         return result
 
     def _classify_uncached(self, name: str) -> dict:
-        """走完整规则链分类（不经过缓存）。"""
         safe_name = clip_name(name if isinstance(name, str) else str(name or ""))
+        return self._classify_clipped(safe_name)
+
+    def _classify_clipped(self, safe_name: str) -> dict:
         for rule in self._rule_chain:
             try:
                 result = rule.apply(safe_name)
@@ -94,32 +98,24 @@ class LocalClassificationEngine:
                     "reason": result.reason,
                     "save_path": result.save_path,
                 }
-        return {
-            "category": "其他",
-            "confidence": "low",
-            "reason": "no_match",
-            "save_path": "其他",
-        }
+        return {"category": "其他", "confidence": "low", "reason": "no_match", "save_path": "其他"}
 
     def get_cache_stats(self) -> dict:
-        """返回缓存统计：size / hits / misses / hit_rate_percent。"""
         with self._cache_lock:
             size = len(self._cache)
             hits = self._cache_hits
             misses = self._cache_misses
         total = hits + misses
-        hit_rate = round(100.0 * hits / total, 1) if total else 0.0
         return {
             "cache": {
                 "size": size,
                 "hits": hits,
                 "misses": misses,
-                "hit_rate_percent": hit_rate,
+                "hit_rate_percent": round(100.0 * hits / total, 1) if total else 0.0,
             }
         }
 
     def clear_cache(self) -> None:
-        """清空缓存、递增代际号并重置统计计数。"""
         with self._cache_lock:
             self._generation += 1
             self._cache.clear()
@@ -127,11 +123,6 @@ class LocalClassificationEngine:
             self._cache_misses = 0
 
     def reload_rules(self) -> dict:
-        """Reload file-backed rules in the chain.
-
-        只要任意一条规则实际重载成功即递增代际号并清缓存（即使另一条规则失败，
-        已成功重载的规则变更绝不能被陈旧缓存遮蔽）。
-        """
         reloaded = 0
         failed: List[str] = []
         for rule in self._rule_chain:
@@ -166,22 +157,21 @@ class LocalClassifier:
         )
 
     def _classify_batch_sync(self, items: list[dict]) -> list[tuple[int, dict]]:
-        out: list[tuple[int, dict]] = []
-        for item in items:
-            idx = item.get("index", -1)
-            result = self._engine.classify_name(item.get("name", ""))
-            out.append((idx, result))
-        return out
+        classify = self._engine.classify_name
+        return [(item.get("index", -1), classify(item.get("name", ""))) for item in items]
 
     async def classify_stream_batch(
         self,
         items: list[dict],
         on_result: Callable[[int, dict], None] | None = None,
     ) -> list[dict]:
-        """流式批量分类 — CPU 密集正则匹配下沉工作线程，避免大批量阻塞事件循环。"""
+        """流式批量分类：小批量免线程切换直接跑，大批量下沉工作线程避免阻塞事件循环。"""
         if not items:
             return []
-        classified = await asyncio.to_thread(self._classify_batch_sync, items)
+        if len(items) < _THREAD_OFFLOAD_THRESHOLD:
+            classified = self._classify_batch_sync(items)
+        else:
+            classified = await asyncio.to_thread(self._classify_batch_sync, items)
         results: list[dict] = []
         for idx, result in classified:
             results.append(result)
@@ -209,8 +199,6 @@ class LocalClassifier:
 
 
 class _NullUsageStats:
-    """占位 UsageStats — 保持分类器协议兼容"""
-
     input_tokens: int = 0
     output_tokens: int = 0
     api_calls: int = 0

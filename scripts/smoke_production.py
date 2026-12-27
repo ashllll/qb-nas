@@ -12,6 +12,7 @@ SMOKE_SUBMIT=1 时提交一个占位 magnet 并按持久化 GID 轮询；任务�
     SMOKE_ARIA2_SAVE_PATH   可选：NAS 下载根目录，空则使用桥接默认目录
     SMOKE_STATE_DB          可选：测试任务绑定库，默认 data/smoke-aria2.db
     SMOKE_SITE_COOKIES      可选：JSON 格式站点 Cookie
+    SMOKE_ALLOW_FAKE_IP     可选：设为 1/true 放行 198.18.0.0/15 fake-IP（默认跟随 settings.CRAWLER_ALLOW_FAKE_IP）
     SMOKE_SUBMIT            设为 1 才向下载中心创建测试任务
 
 退出码：全部步骤 PASS 为 0，任一 FAIL 为 1。
@@ -28,7 +29,7 @@ import traceback
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from magnet_harvester.classifier.local_classifier import LocalClassificationEngine
-from magnet_harvester.config import Aria2Config, CrawlerConfig
+from magnet_harvester.config import Aria2Config, CrawlerConfig, settings
 from magnet_harvester.crawler import MagnetCrawler
 from magnet_harvester.aria2_client import Aria2BridgeClient
 from magnet_harvester.services.site_auth import SiteAuth
@@ -94,8 +95,15 @@ async def _check_crawl(url: str, cookies_raw: str | None) -> None:
         timeout = int(os.environ.get("SMOKE_CRAWL_TIMEOUT", "60").strip())
     except ValueError:
         timeout = 60
+    raw_fake_ip = os.environ.get("SMOKE_ALLOW_FAKE_IP", "").strip().lower()
+    if raw_fake_ip in {"1", "true", "yes", "on"}:
+        allow_fake_ip = True
+    elif raw_fake_ip in {"0", "false", "no", "off"}:
+        allow_fake_ip = False
+    else:
+        allow_fake_ip = bool(settings.CRAWLER_ALLOW_FAKE_IP)
     crawler = MagnetCrawler(
-        config=CrawlerConfig(max_depth=1, timeout=timeout),
+        config=CrawlerConfig(max_depth=1, timeout=timeout, allow_fake_ip=allow_fake_ip),
         site_auth=SiteAuth.from_raw(cookies_raw) if cookies_raw else None,
     )
     await crawler.start()

@@ -21,10 +21,16 @@ from uvicorn.logging import AccessFormatter, DefaultFormatter
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 查询串或键值形式：api_key=... / API_KEY=...
     (re.compile(r"(api_key=)[^&\s\"']*", re.IGNORECASE), r"\1***"),
-    # 请求头形式：X-API-Key: ...
-    (re.compile(r"(x-api-key\s*:\s*)[^\s,;\"']+", re.IGNORECASE), r"\1***"),
-    # Authorization: Bearer ... / Basic ...
-    (re.compile(r"(authorization\s*:\s*(?:bearer|basic)\s+)[^\s,;\"']+", re.IGNORECASE), r"\1***"),
+    # 请求头或键值形式：X-API-Key: ... / X-API-Key=...
+    (re.compile(r"(x-api-key\s*[:=]\s*)[^\s,;\"']+", re.IGNORECASE), r"\1***"),
+    # Authorization: Bearer ... / Basic ... / Token ... / Digest ... 或裸凭证
+    (
+        re.compile(
+            r"(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest)\s+)?)[^\s,;\"']+",
+            re.IGNORECASE,
+        ),
+        r"\1***",
+    ),
     # aria2 JSON-RPC token:...
     (re.compile(r"(token:)[^\s\"',\]\}]+", re.IGNORECASE), r"\1***"),
 )

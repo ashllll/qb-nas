@@ -22,4 +22,4 @@
 
 ### 新增
 
-- 测试：`test_studio_recognizer.py`（厂牌开放识别与误匹配防护）；`reconcile_snapshot` 的 error_msg 透传/去重/恢复清除测试；`download` 预检受理数测试；`test_qbit_save_path_concurrency.py`（路径并发探测去重/负缓存/清缓存后再探测）
+- 测试：`test_studio_recognizer.py`（厂牌开放识别与误匹配防护）；`reconcile_snapshot` 的 error_msg 透传/去重/恢复清除测试；`download` 预检受理数测试；全栈剩余审计修复回归测试（前端 Tracker 注入/服务端分页筛选/WS 退避、后端 SQLite/WS 鉴权限流/脱敏/HTTP Cookie 隔离/Singleflight、Factory 沙箱与部署脚本）

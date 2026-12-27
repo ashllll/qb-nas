@@ -10,9 +10,10 @@ final class SelfCheckModel: ObservableObject {
     @Published var logTail: String = ""
     @Published var copied = false
 
-    private let snapshotProvider: () -> AgentSnapshot
+    private let snapshotProvider: @MainActor () -> AgentSnapshot
     private let settings: AgentSettings
     private let log: AgentLog
+    private var reloadTask: Task<Void, Never>?
 
     init(snapshot: AgentSnapshot, settings: AgentSettings, log: AgentLog) {
         self.snapshotProvider = { snapshot }
@@ -21,7 +22,7 @@ final class SelfCheckModel: ObservableObject {
         reload()
     }
 
-    init(snapshotProvider: @escaping () -> AgentSnapshot, settings: AgentSettings, log: AgentLog) {
+    init(snapshotProvider: @escaping @MainActor () -> AgentSnapshot, settings: AgentSettings, log: AgentLog) {
         self.snapshotProvider = snapshotProvider
         self.settings = settings
         self.log = log
@@ -30,16 +31,8 @@ final class SelfCheckModel: ObservableObject {
 
     func reload() {
         let s = snapshotProvider()
-        let keychainState = Keychain.readResult()
-        let keyLine: String
-        switch keychainState {
-        case .found:
-            keyLine = settings.keySourceDescription
-        case .notFound:
-            keyLine = "\(settings.keySourceDescription)（钥匙串可用，尚未写入 Key）"
-        case .error(let status):
-            keyLine = "\(settings.keySourceDescription) · 钥匙串访问失败（OSStatus \(status)）"
-        }
+        let keySource = settings.keySourceDescription
+        let keyLine = keySource == "未设置" ? "未设置（钥匙串可用，尚未写入 Key）" : keySource
         lines = [
             ("版本", "\(s.version) · \(Installer.currentBundle.path)"),
             ("地址", Redact.urlSummary(s.baseURL)),
@@ -47,15 +40,16 @@ final class SelfCheckModel: ObservableObject {
             ("队列", "\(s.queueCount) 条待发 · \(s.trackedJobCount) 个网页任务"),
             ("API Key", keyLine),
             ("登录项", loginItemText()),
-            ("已装到", Installer.isInstalled ? LaunchAgent.paths.app.path : "还在临时位置（未安装）"),
+            ("已装到", Installer.isInstalled ? Installer.currentBundle.path : "还在临时位置（未安装）"),
             ("数据目录", settings.supportDir.path),
             ("日志", log.url?.path ?? "未写日志"),
         ]
-        logTail = log.tail(40)
         copied = false
-        Task { [weak self] in
+        reloadTask?.cancel()
+        reloadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let freshTail = await self.log.tailAsync(40)
+            guard !Task.isCancelled else { return }
             self.logTail = freshTail
         }
     }
@@ -135,10 +129,10 @@ struct SelfCheckView: View {
 final class InstallViewModel: ObservableObject {
     let installed: Bool
     let targetPath: String
-    var onInstall: (() -> Void)?
-    var onLater: (() -> Void)?
+    var onInstall: (@MainActor () -> Void)?
+    var onLater: (@MainActor () -> Void)?
 
-    init(installed: Bool, targetPath: String, onInstall: (() -> Void)?, onLater: (() -> Void)?) {
+    init(installed: Bool, targetPath: String, onInstall: (@MainActor () -> Void)?, onLater: (@MainActor () -> Void)?) {
         self.installed = installed
         self.targetPath = targetPath
         self.onInstall = onInstall

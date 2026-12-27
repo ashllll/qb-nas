@@ -45,25 +45,29 @@ fi
 printf '  docker 可用\n'
 
 SRC=${QB_NAS_SRC:-$(git -C "$DIR/.." rev-parse --show-toplevel 2>/dev/null || echo "$DIR/..")}
-COMMIT=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
-printf '  源码：%s\n  构建标记：%s\n' "$SRC" "$COMMIT"
+COMMIT=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo "")
+printf '  源码：%s\n  构建标记：%s\n' "$SRC" "${COMMIT:-local}"
 "${SSH[@]}" bash -s <<'EOF' || fail "NAS 上建临时目录失败"
 mkdir -p /vol3/1000/qb-nas-bootstrap/src
 EOF
 RSYNC=(rsync -a --delete --exclude '.git/' --exclude '.venv/' --exclude 'node_modules/' --exclude '__pycache__/' --exclude '.pytest_cache/' --exclude '.ruff_cache/' --exclude 'tests/' --exclude 'docs/' --exclude '.env' --exclude '.env.*' \
-  --exclude '.agents/' --exclude '.planning/' --exclude '.reasonix/' --exclude 'qb-nas/' --exclude '.codegraph/' --exclude '.context/' --exclude '.codebase-memory/' --exclude 'research/' --exclude 'scripts/factory/')
+  --exclude '.agents/' --exclude '.planning/' --exclude '.reasonix/' --exclude 'qb-nas/' --exclude '.codegraph/' --exclude '.context/' --exclude '.codebase-memory/' --exclude 'deploy/导入包/' --exclude 'research/' --exclude 'scripts/factory/')
 "${RSYNC[@]}" "$SRC/" "$NAS_USER@$NAS_HOST:/vol3/1000/qb-nas-bootstrap/src/" || fail "传代码失败"
-rsync -a "./" "$NAS_USER@$NAS_HOST:/vol3/1000/qb-nas-bootstrap/src/deploy/" || fail "传安装脚本失败"
+rsync -a --exclude '导入包/' "./" "$NAS_USER@$NAS_HOST:/vol3/1000/qb-nas-bootstrap/src/deploy/" || fail "传安装脚本失败"
 "${SSH[@]}" bash -s -- "$COMMIT" "$PREFIX" "$PORT" <<'EOF' 2>&1
 set -euo pipefail
 commit=$1
 prefix=$2
 port=$3
-bash /vol3/1000/qb-nas-bootstrap/src/deploy/install.sh \
-  --source /vol3/1000/qb-nas-bootstrap/src \
-  --commit "$commit" \
-  --prefix "$prefix" \
+install_args=(
+  --source /vol3/1000/qb-nas-bootstrap/src
+  --prefix "$prefix"
   --port "$port"
+)
+if [ -n "$commit" ]; then
+  install_args+=(--commit "$commit")
+fi
+bash /vol3/1000/qb-nas-bootstrap/src/deploy/install.sh "${install_args[@]}"
 EOF
 rc=$?
 [ "${rc:-1}" -eq 0 ] || fail "安装没成功，上面是要排查的输出（NAS 上：docker logs 查看容器日志；构建日志 $PREFIX/run/build.log）"

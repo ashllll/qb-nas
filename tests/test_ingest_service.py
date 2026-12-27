@@ -13,7 +13,7 @@ from magnet_harvester.jobs import CrawlJob, JobStatus, JobStore
 from magnet_harvester.models import IngestKind, IngestRequest, TaskStatus
 from magnet_harvester.pipeline import HarvestPipeline
 from magnet_harvester.services.ingest import IngestService
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 
@@ -73,7 +73,7 @@ def found_event(hash_value: str, name: str, detail_url: str | None = None) -> di
 
 
 def build(tmp_path, crawler=None, *, task_manager=None):
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     bus = RecordingBus()
     jobs = JobStore(tmp_path / "jobs.db")
     classifier = LocalClassifier()
@@ -207,7 +207,7 @@ async def test_unsafe_url_is_rejected_before_any_fetch(tmp_path):
     assert result["status"] == "rejected"
     assert "不安全" in result["reason"]
     assert crawler.calls == []
-    assert jobs.counts()["total"] == 0
+    assert (await jobs.counts())["total"] == 0
 
 
 @pytest.mark.asyncio
@@ -238,7 +238,7 @@ async def test_url_job_streams_items_and_reports_batch_summary(tmp_path):
 
     await service._run_job(job_id)  # 直接跑一遍，避免依赖后台调度时序
 
-    job = jobs.get(job_id)
+    job = await jobs.get(job_id)
     assert job is not None
     assert job.status == JobStatus.done
     assert job.found == 1 and job.added == 1
@@ -278,7 +278,7 @@ async def test_url_job_without_magnets_explains_why(tmp_path):
     started = await service.ingest_url(ROOT_URL, source="mac", auto_start=False)
     await service._run_job(started["job_id"])
 
-    job = jobs.get(started["job_id"])
+    job = await jobs.get(started["job_id"])
     assert job is not None
     assert job.status == JobStatus.done
     assert job.found == 0
@@ -297,7 +297,7 @@ async def test_same_url_while_running_reuses_job(tmp_path):
 
     assert second["job_id"] == first["job_id"]
     assert "复用" in second["reason"]
-    assert jobs.counts()["total"] == 1
+    assert (await jobs.counts())["total"] == 1
 
 
 # ── 重启续跑 ─────────────────────────────────
@@ -312,21 +312,21 @@ async def test_auto_start_failure_is_reported_not_accepted(tmp_path):
     assert result["ok"] is False
     assert result["status"] == "error"
     assert "后台执行器" in result["reason"]
-    job = jobs.get(result["job_id"])
+    job = await jobs.get(result["job_id"])
     assert job is not None and job.status == JobStatus.queued
 
 
 @pytest.mark.asyncio
 async def test_retry_reports_executor_failure(tmp_path):
     service, _store, jobs, _bus = build(tmp_path)
-    jobs.create(CrawlJob(job_id="job-done", url=ROOT_URL, status=JobStatus.done))
+    await jobs.create(CrawlJob(job_id="job-done", url=ROOT_URL, status=JobStatus.done))
 
     result = await service.retry_job("job-done")
 
     assert result["ok"] is False
     assert result["status"] == "error"
     assert "后台执行器" in result["reason"]
-    requeued = jobs.get("job-done")
+    requeued = await jobs.get("job-done")
     assert requeued is not None and requeued.status == JobStatus.queued
 
 
@@ -340,7 +340,7 @@ async def test_resume_pending_reruns_interrupted_job(tmp_path):
 
     created = await service.ingest_url(ROOT_URL, source="mac", auto_start=False)
     # 模拟「抓取中进程被杀」：库里留下 running
-    jobs.update(created["job_id"], status=JobStatus.running, started_at="2026-11-01T10:00:00")
+    await jobs.update(created["job_id"], status=JobStatus.running, started_at="2026-11-01T10:00:00")
 
     # 新进程：同一个 DB 重新构建服务，启动时续跑
     restarted = IngestService(
@@ -386,7 +386,7 @@ async def test_shutdown_returns_running_job_to_queue(tmp_path):
 
     await service.shutdown()
 
-    job = jobs.get(started["job_id"])
+    job = await jobs.get(started["job_id"])
     assert job is not None
     assert job.status == JobStatus.queued
     assert job.message == "服务关闭，重启后继续"

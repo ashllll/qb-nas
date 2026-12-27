@@ -24,7 +24,7 @@ from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.pipeline import HarvestPipeline
 from magnet_harvester.services.item_queries import ItemQueryExecutor
 from magnet_harvester.services.user_actions import UserActionExecutor
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import (
     ClassificationTransitions,
     DiscoveryTransitions,
@@ -258,7 +258,7 @@ def make_test_app(
     (app, ctx, qbit) where qbit is the FakeQbit instance for assertions.
     """
     _backend = store or InMemoryItemStore()
-    _store = AsyncItemStore(_backend)
+    _store = _backend
     _bus = bus or NullBus()
     _crawler = crawler or FakeCrawler()
     _classifier = classifier or FakeClassifier()

@@ -1,5 +1,8 @@
 import SwiftUI
 import AppKit
+#if canImport(QBNASCore)
+import QBNASCore
+#endif
 
 // 沙箱里截不了屏，就用同一份 SwiftUI 视图放进离屏窗口渲染成 PNG，
 // 既是给用户的预览，也顺手验证窗口布局没有溢出。
@@ -10,6 +13,7 @@ app.setActivationPolicy(.accessory)
 let outDir = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "build")
 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
+@MainActor
 func capture<V: View>(_ view: V, size: NSSize, name: String, scale: CGFloat = 2) {
     let hosting = NSHostingController(rootView: view)
     let window = NSWindow(contentViewController: hosting)
@@ -30,6 +34,7 @@ func capture<V: View>(_ view: V, size: NSSize, name: String, scale: CGFloat = 2)
     window.orderOut(nil)
 }
 
+@MainActor
 func menuBarStrip() {
     let size = NSSize(width: 260, height: 30)
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
@@ -60,7 +65,7 @@ func menuBarStrip() {
     }
 }
 
-let settings = Settings()
+let settings = AgentSettings()
 let settingsModel = SettingsModel(settings: settings, launchAtLogin: true, installed: true)
 settingsModel.address = "http://192.168.20.193:8899"
 settingsModel.keySource = "钥匙串"

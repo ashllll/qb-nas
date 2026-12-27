@@ -1,16 +1,15 @@
-"""采集任务与上报事件的持久化（共享 SQLAlchemy 2.x Core Async + aiosqlite 引擎）。
+"""采集任务与上报事件的原生异步持久化（共享 SQLiteDatabase 引擎）。
 
 两张表，和资源库共用一个 SQLite 文件（``STORE_DB_PATH``）：
-- ``ingest_events``：Mac 上报事件的幂等表（``ON CONFLICT(event_id) DO NOTHING``）。
+- ``ingest_events``：Mac 上报事件的幂等表（``ON CONFLICT(event_id) DO NOTHING``），带 ``created_at DESC`` 索引。
 - ``crawl_jobs``：一个网址 = 一个任务。任务状态落盘，重启续跑不丢活。
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import threading
+import re
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -20,12 +19,12 @@ from urllib.parse import urlsplit, urlunsplit
 from sqlalchemy import text
 
 from magnet_harvester.db import SQLiteDatabase
-from magnet_harvester.utils.infohash import normalize_infohash
 from magnet_harvester.utils.timeutil import iso_utc, utc_now
 
 log = logging.getLogger(__name__)
 
 _SCHEMA_KEY = "crawl_jobs"
+_CANONICAL_HASH_RE = re.compile(r"^[0-9A-F]{40}$")
 
 
 def _canonical_url(url: str) -> str:
@@ -76,10 +75,7 @@ def reason_label(reason: str | None, message: str = "") -> str:
     text_val = (reason or "").strip()
     if not text_val:
         return (message or "").strip()
-    label = REASON_LABELS.get(text_val)
-    if label:
-        return label
-    return text_val
+    return REASON_LABELS.get(text_val) or text_val
 
 
 @dataclass
@@ -150,7 +146,7 @@ class CrawlJob:
         return "等待抓取"
 
     def as_dict(self) -> dict:
-        data = {
+        return {
             "job_id": self.job_id,
             "batch_id": self.batch_id,
             "url": self.url,
@@ -176,9 +172,8 @@ class CrawlJob:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "updated_at": self.updated_at,
+            "summary": self.summary,
         }
-        data["summary"] = self.summary
-        return data
 
 
 @dataclass
@@ -235,11 +230,55 @@ _JOB_COLUMNS = (
     "submission_unknown",
 )
 
+_INSERT_JOB_SQL = text(
+    f"INSERT OR REPLACE INTO crawl_jobs ({', '.join(_JOB_COLUMNS)}) "
+    f"VALUES ({', '.join(':' + c for c in _JOB_COLUMNS)})"
+)
+
+_CREATE_JOBS_SQL = """
+CREATE TABLE IF NOT EXISTS crawl_jobs (
+    job_id TEXT PRIMARY KEY,
+    batch_id TEXT DEFAULT '',
+    url TEXT NOT NULL,
+    depth INTEGER DEFAULT 1,
+    status TEXT NOT NULL,
+    source TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    message TEXT DEFAULT '',
+    found INTEGER DEFAULT 0,
+    added INTEGER DEFAULT 0,
+    duplicates INTEGER DEFAULT 0,
+    pages INTEGER DEFAULT 0,
+    browser_used INTEGER DEFAULT 0,
+    first_item_ms INTEGER,
+    elapsed_ms INTEGER,
+    errors TEXT DEFAULT '[]',
+    attempts INTEGER DEFAULT 0,
+    created_at TEXT,
+    started_at TEXT DEFAULT '',
+    finished_at TEXT DEFAULT '',
+    updated_at TEXT,
+    submitted_hashes TEXT DEFAULT '[]',
+    submission_unknown INTEGER DEFAULT 1
+)
+"""
+
+_CREATE_EVENTS_SQL = """
+CREATE TABLE IF NOT EXISTS ingest_events (
+    event_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    value_hash TEXT DEFAULT '',
+    status TEXT NOT NULL,
+    item_id TEXT DEFAULT '',
+    job_id TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    created_at TEXT
+)
+"""
+
 
 class JobStore:
-    """crawl_jobs + ingest_events 的持久化适配器（共享 SQLiteDatabase 引擎）。"""
-
-    blocks_event_loop = True
+    """crawl_jobs + ingest_events 的原生异步持久化适配器（共享 SQLiteDatabase）。"""
 
     MAX_EVENTS = 5000
     MAX_JOBS = 500
@@ -255,9 +294,7 @@ class JobStore:
         self._db_path = Path(db_path) if db is None else Path(db.db_path)
         self._db = db if db is not None else SQLiteDatabase(db_path)
         self._owns_db = db is None
-        self._prune_lock = threading.Lock()
         self._writes_since_prune = 0
-        self._init_db_sync()
 
     @property
     def db(self) -> SQLiteDatabase:
@@ -267,82 +304,12 @@ class JobStore:
         if self._owns_db:
             await self._db.dispose()
 
-    # ── Schema 初始化 ────────────────────────
-
-    @staticmethod
-    def _create_jobs_sql() -> str:
-        return """
-            CREATE TABLE IF NOT EXISTS crawl_jobs (
-                job_id TEXT PRIMARY KEY,
-                batch_id TEXT DEFAULT '',
-                url TEXT NOT NULL,
-                depth INTEGER DEFAULT 1,
-                status TEXT NOT NULL,
-                source TEXT DEFAULT '',
-                reason TEXT DEFAULT '',
-                message TEXT DEFAULT '',
-                found INTEGER DEFAULT 0,
-                added INTEGER DEFAULT 0,
-                duplicates INTEGER DEFAULT 0,
-                pages INTEGER DEFAULT 0,
-                browser_used INTEGER DEFAULT 0,
-                first_item_ms INTEGER,
-                elapsed_ms INTEGER,
-                errors TEXT DEFAULT '[]',
-                attempts INTEGER DEFAULT 0,
-                created_at TEXT,
-                started_at TEXT DEFAULT '',
-                finished_at TEXT DEFAULT '',
-                updated_at TEXT,
-                submitted_hashes TEXT DEFAULT '[]',
-                submission_unknown INTEGER DEFAULT 1
-            )
-        """
-
-    @staticmethod
-    def _create_events_sql() -> str:
-        return """
-            CREATE TABLE IF NOT EXISTS ingest_events (
-                event_id TEXT PRIMARY KEY,
-                kind TEXT NOT NULL,
-                value_hash TEXT DEFAULT '',
-                status TEXT NOT NULL,
-                item_id TEXT DEFAULT '',
-                job_id TEXT DEFAULT '',
-                reason TEXT DEFAULT '',
-                created_at TEXT
-            )
-        """
-
-    def _init_db_sync(self) -> None:
-        with self._db.sync_write_tx() as conn:
-            conn.exec_driver_sql(self._create_jobs_sql())
-            conn.exec_driver_sql(self._create_events_sql())
-            columns = {
-                row[1] for row in conn.exec_driver_sql("PRAGMA table_info(crawl_jobs)").fetchall()
-            }
-            if "submitted_hashes" not in columns:
-                conn.exec_driver_sql(
-                    "ALTER TABLE crawl_jobs ADD COLUMN submitted_hashes TEXT DEFAULT '[]'"
-                )
-            if "submission_unknown" not in columns:
-                conn.exec_driver_sql(
-                    "ALTER TABLE crawl_jobs ADD COLUMN submission_unknown INTEGER DEFAULT 1"
-                )
-            conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS idx_crawl_jobs_created ON crawl_jobs(created_at DESC)"
-            )
-            conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS idx_crawl_jobs_status ON crawl_jobs(status)"
-            )
-        self._db.mark_schema_initialized(_SCHEMA_KEY)
-
     async def ensure_schema(self) -> None:
         if self._db.is_schema_initialized(_SCHEMA_KEY):
             return
         async with self._db.write_tx() as conn:
-            await conn.exec_driver_sql(self._create_jobs_sql())
-            await conn.exec_driver_sql(self._create_events_sql())
+            await conn.exec_driver_sql(_CREATE_JOBS_SQL)
+            await conn.exec_driver_sql(_CREATE_EVENTS_SQL)
             rows = (await conn.exec_driver_sql("PRAGMA table_info(crawl_jobs)")).fetchall()
             columns = {row[1] for row in rows}
             if "submitted_hashes" not in columns:
@@ -359,28 +326,32 @@ class JobStore:
             await conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS idx_crawl_jobs_status ON crawl_jobs(status)"
             )
+            await conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS idx_ingest_events_created "
+                "ON ingest_events(created_at DESC)"
+            )
         self._db.mark_schema_initialized(_SCHEMA_KEY)
 
-    # ── 原生异步接口（SQLAlchemy 2.x Core Async）──────────────
+    def _bump_prune_counter(self) -> bool:
+        self._writes_since_prune += 1
+        if self._writes_since_prune >= self._PRUNE_EVERY:
+            self._writes_since_prune = 0
+            return True
+        return False
 
-    async def a_create(self, job: CrawlJob) -> CrawlJob:
+    async def create(self, job: CrawlJob) -> CrawlJob:
         await self.ensure_schema()
         now = _now()
         job.created_at = job.created_at or now
         job.updated_at = now
-        sql = (
-            f"INSERT OR REPLACE INTO crawl_jobs ({', '.join(_JOB_COLUMNS)}) "
-            f"VALUES ({', '.join(':' + c for c in _JOB_COLUMNS)})"
-        )
-        should_prune = False
+        should_prune = self._bump_prune_counter()
         async with self._db.write_tx() as conn:
-            await conn.execute(text(sql), self._row_from_job(job))
-            should_prune = self._bump_prune_counter()
-            if should_prune:
-                await self._prune_in_tx_async(conn)
+            await conn.execute(_INSERT_JOB_SQL, self._row_from_job(job))
+        if should_prune:
+            await self.prune()
         return job
 
-    async def a_get(self, job_id: str) -> Optional[CrawlJob]:
+    async def get(self, job_id: str) -> Optional[CrawlJob]:
         await self.ensure_schema()
         async with self._db.read_tx() as conn:
             row = (
@@ -395,10 +366,10 @@ class JobStore:
             )
         return self._job_from_row(row)
 
-    async def a_update(self, job_id: str, **fields) -> Optional[CrawlJob]:
+    async def update(self, job_id: str, **fields) -> Optional[CrawlJob]:
         await self.ensure_schema()
         if not fields:
-            return await self.a_get(job_id)
+            return await self.get(job_id)
         unknown = [k for k in fields if k not in _JOB_COLUMNS]
         if unknown:
             raise ValueError(f"未知的任务字段: {unknown}")
@@ -407,15 +378,13 @@ class JobStore:
         params["updated_at"] = _now()
         assignments = ", ".join(f"{name} = :{name}" for name in params if name != "job_id")
         async with self._db.write_tx() as conn:
-            await conn.execute(
-                text(f"UPDATE crawl_jobs SET {assignments} WHERE job_id = :job_id"),
-                params,
-            )
             row = (
                 (
                     await conn.execute(
-                        text("SELECT * FROM crawl_jobs WHERE job_id = :job_id"),
-                        {"job_id": job_id},
+                        text(
+                            f"UPDATE crawl_jobs SET {assignments} WHERE job_id = :job_id RETURNING *"
+                        ),
+                        params,
                     )
                 )
                 .mappings()
@@ -423,7 +392,7 @@ class JobStore:
             )
         return self._job_from_row(row)
 
-    async def a_list(self, limit: int = 20, status: Optional[str] = None) -> List[CrawlJob]:
+    async def list(self, limit: int = 20, status: Optional[str] = None) -> List[CrawlJob]:
         await self.ensure_schema()
         limit = max(0, min(int(limit), 200))
         if limit == 0:
@@ -438,7 +407,7 @@ class JobStore:
             rows = (await conn.execute(text(sql), params)).mappings().fetchall()
         return [job for row in rows if (job := self._job_from_row(row)) is not None]
 
-    async def a_find_active_by_url(
+    async def find_active_by_url(
         self, url: str, *, source: Optional[str] = None
     ) -> Optional[CrawlJob]:
         await self.ensure_schema()
@@ -467,7 +436,7 @@ class JobStore:
                 return job
         return None
 
-    async def a_claim_resumable(self, max_attempts: int = 2) -> List[str]:
+    async def claim_resumable(self, max_attempts: int = 2) -> List[str]:
         await self.ensure_schema()
         resumed: List[str] = []
         now = _now()
@@ -499,15 +468,12 @@ class JobStore:
                     )
                     resumed.append(job.job_id)
                     continue
-                await conn.execute(
-                    text("UPDATE crawl_jobs SET submission_unknown=1 WHERE job_id=:job_id"),
-                    {"job_id": job.job_id},
-                )
                 if job.attempts >= max_attempts:
                     await conn.execute(
                         text(
-                            "UPDATE crawl_jobs SET status=:st, reason=:reason, message=:msg, "
-                            "finished_at=:now, updated_at=:now WHERE job_id=:job_id"
+                            "UPDATE crawl_jobs SET submission_unknown=1, status=:st, "
+                            "reason=:reason, message=:msg, finished_at=:now, updated_at=:now "
+                            "WHERE job_id=:job_id"
                         ),
                         {
                             "st": JobStatus.error,
@@ -520,8 +486,8 @@ class JobStore:
                     continue
                 await conn.execute(
                     text(
-                        "UPDATE crawl_jobs SET status=:st, attempts=attempts+1, message=:msg, "
-                        "updated_at=:now WHERE job_id=:job_id"
+                        "UPDATE crawl_jobs SET submission_unknown=1, status=:st, "
+                        "attempts=attempts+1, message=:msg, updated_at=:now WHERE job_id=:job_id"
                     ),
                     {
                         "st": JobStatus.queued,
@@ -533,7 +499,7 @@ class JobStore:
                 resumed.append(job.job_id)
         return resumed
 
-    async def a_counts(self) -> dict:
+    async def counts(self) -> dict:
         await self.ensure_schema()
         async with self._db.read_tx() as conn:
             rows = (
@@ -548,7 +514,55 @@ class JobStore:
             "error": by_status.get(JobStatus.error, 0),
         }
 
-    async def a_get_event(self, event_id: str) -> Optional[IngestRecord]:
+    async def status_snapshot(
+        self, *, job_limit: int = 20, event_limit: int = 8
+    ) -> tuple[dict, List[CrawlJob], List[IngestRecord], Optional[str]]:
+        """单只读事务一次性读取状态面板所需全部 Job/Event 快照。"""
+        await self.ensure_schema()
+        j_lim = max(0, min(int(job_limit), 200))
+        e_lim = max(0, min(int(event_limit), 100))
+        async with self._db.read_tx() as conn:
+            cnt_rows = (
+                await conn.execute(text("SELECT status, COUNT(*) FROM crawl_jobs GROUP BY status"))
+            ).fetchall()
+            job_rows = (
+                (
+                    await conn.execute(
+                        text("SELECT * FROM crawl_jobs ORDER BY created_at DESC LIMIT :limit"),
+                        {"limit": j_lim},
+                    )
+                )
+                .mappings()
+                .fetchall()
+                if j_lim > 0
+                else []
+            )
+            ev_rows = (
+                (
+                    await conn.execute(
+                        text("SELECT * FROM ingest_events ORDER BY created_at DESC LIMIT :limit"),
+                        {"limit": e_lim},
+                    )
+                )
+                .mappings()
+                .fetchall()
+                if e_lim > 0
+                else []
+            )
+        by_status = {row[0]: int(row[1]) for row in cnt_rows}
+        counts = {
+            "total": sum(by_status.values()),
+            "queued": by_status.get(JobStatus.queued, 0),
+            "running": by_status.get(JobStatus.running, 0),
+            "done": by_status.get(JobStatus.done, 0),
+            "error": by_status.get(JobStatus.error, 0),
+        }
+        jobs = [j for r in job_rows if (j := self._job_from_row(r)) is not None]
+        events = [e for r in ev_rows if (e := self._record_from_row(r)) is not None]
+        last_at = events[0].created_at if events else None
+        return counts, jobs, events, last_at
+
+    async def get_event(self, event_id: str) -> Optional[IngestRecord]:
         await self.ensure_schema()
         if not event_id:
             return None
@@ -565,7 +579,7 @@ class JobStore:
             )
         return self._record_from_row(row)
 
-    async def a_record_event(
+    async def record_event(
         self,
         *,
         event_id: str,
@@ -620,15 +634,15 @@ class JobStore:
                 if existing is not None:
                     return self._record_from_row(existing) or record
             if self._bump_prune_counter():
-                await self._prune_in_tx_async(conn)
+                await self._prune_in_tx(conn)
         return record
 
-    async def a_prune(self) -> None:
+    async def prune(self) -> None:
         await self.ensure_schema()
         async with self._db.write_tx() as conn:
-            await self._prune_in_tx_async(conn)
+            await self._prune_in_tx(conn)
 
-    async def _prune_in_tx_async(self, conn: Any) -> None:
+    async def _prune_in_tx(self, conn: Any) -> None:
         try:
             await conn.execute(
                 text(
@@ -652,13 +666,13 @@ class JobStore:
         except Exception:
             log.warning("清理历史事件/任务失败", exc_info=True)
 
-    async def a_last_event_at(self) -> Optional[str]:
+    async def last_event_at(self) -> Optional[str]:
         await self.ensure_schema()
         async with self._db.read_tx() as conn:
             val = (await conn.execute(text("SELECT MAX(created_at) FROM ingest_events"))).scalar()
         return str(val) if val else None
 
-    async def a_recent_events(self, limit: int = 10) -> List[IngestRecord]:
+    async def recent_events(self, limit: int = 10) -> List[IngestRecord]:
         await self.ensure_schema()
         limit = max(0, min(int(limit), 100))
         if limit == 0:
@@ -670,304 +684,6 @@ class JobStore:
                         text("SELECT * FROM ingest_events ORDER BY created_at DESC LIMIT :limit"),
                         {"limit": limit},
                     )
-                )
-                .mappings()
-                .fetchall()
-            )
-        return [rec for row in rows if (rec := self._record_from_row(row)) is not None]
-
-    # ── 同步兼容接口（供遗留同步单测直接调用）──────────────
-
-    def _bump_prune_counter(self) -> bool:
-        with self._prune_lock:
-            self._writes_since_prune += 1
-            if self._writes_since_prune < self._PRUNE_EVERY:
-                return False
-            self._writes_since_prune = 0
-            return True
-
-    def create(self, job: CrawlJob) -> CrawlJob:
-        now = _now()
-        job.created_at = job.created_at or now
-        job.updated_at = now
-        sql = (
-            f"INSERT OR REPLACE INTO crawl_jobs ({', '.join(_JOB_COLUMNS)}) "
-            f"VALUES ({', '.join(':' + c for c in _JOB_COLUMNS)})"
-        )
-        should_prune = False
-        with self._db.sync_write_tx() as conn:
-            conn.execute(text(sql), self._row_from_job(job))
-            should_prune = self._bump_prune_counter()
-        if should_prune:
-            try:
-                self.prune()
-            except Exception:
-                log.warning("清理历史事件/任务失败", exc_info=True)
-        return job
-
-    def get(self, job_id: str) -> Optional[CrawlJob]:
-        with self._db.sync_read_tx() as conn:
-            row = (
-                conn.execute(
-                    text("SELECT * FROM crawl_jobs WHERE job_id = :job_id"),
-                    {"job_id": job_id},
-                )
-                .mappings()
-                .fetchone()
-            )
-        return self._job_from_row(row)
-
-    def update(self, job_id: str, **fields) -> Optional[CrawlJob]:
-        if not fields:
-            return self.get(job_id)
-        unknown = [k for k in fields if k not in _JOB_COLUMNS]
-        if unknown:
-            raise ValueError(f"未知的任务字段: {unknown}")
-        params = dict(self._coerce_fields(fields))
-        params["job_id"] = job_id
-        params["updated_at"] = _now()
-        assignments = ", ".join(f"{name} = :{name}" for name in params if name != "job_id")
-        with self._db.sync_write_tx() as conn:
-            conn.execute(
-                text(f"UPDATE crawl_jobs SET {assignments} WHERE job_id = :job_id"),
-                params,
-            )
-            row = (
-                conn.execute(
-                    text("SELECT * FROM crawl_jobs WHERE job_id = :job_id"),
-                    {"job_id": job_id},
-                )
-                .mappings()
-                .fetchone()
-            )
-        return self._job_from_row(row)
-
-    def list(self, limit: int = 20, status: Optional[str] = None) -> List[CrawlJob]:
-        limit = max(0, min(int(limit), 200))
-        if limit == 0:
-            return []
-        sql = "SELECT * FROM crawl_jobs"
-        params: dict[str, Any] = {"limit": limit}
-        if status:
-            sql += " WHERE status = :status"
-            params["status"] = status
-        sql += " ORDER BY created_at DESC LIMIT :limit"
-        with self._db.sync_read_tx() as conn:
-            rows = conn.execute(text(sql), params).mappings().fetchall()
-        return [job for row in rows if (job := self._job_from_row(row)) is not None]
-
-    def find_active_by_url(self, url: str, *, source: Optional[str] = None) -> Optional[CrawlJob]:
-        target = _canonical_url(url)
-        with self._db.sync_read_tx() as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT * FROM crawl_jobs "
-                        "WHERE status IN (:s0, :s1) ORDER BY created_at DESC"
-                    ),
-                    {"s0": JobStatus.queued, "s1": JobStatus.running},
-                )
-                .mappings()
-                .fetchall()
-            )
-        for row in rows:
-            job = self._job_from_row(row)
-            if (
-                job is not None
-                and (source is None or job.source == source)
-                and _canonical_url(job.url) == target
-            ):
-                return job
-        return None
-
-    def claim_resumable(self, max_attempts: int = 2) -> List[str]:
-        resumed: List[str] = []
-        now = _now()
-        with self._db.sync_write_tx() as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT * FROM crawl_jobs "
-                        "WHERE status IN (:s0, :s1) ORDER BY created_at ASC"
-                    ),
-                    {"s0": JobStatus.queued, "s1": JobStatus.running},
-                )
-                .mappings()
-                .fetchall()
-            )
-            for row in rows:
-                job = self._job_from_row(row)
-                if job is None:
-                    continue
-                if job.status == JobStatus.queued:
-                    conn.execute(
-                        text(
-                            "UPDATE crawl_jobs SET message=:msg, updated_at=:now "
-                            "WHERE job_id=:job_id"
-                        ),
-                        {"msg": "服务重启后继续", "now": now, "job_id": job.job_id},
-                    )
-                    resumed.append(job.job_id)
-                    continue
-                conn.execute(
-                    text("UPDATE crawl_jobs SET submission_unknown=1 WHERE job_id=:job_id"),
-                    {"job_id": job.job_id},
-                )
-                if job.attempts >= max_attempts:
-                    conn.execute(
-                        text(
-                            "UPDATE crawl_jobs SET status=:st, reason=:reason, message=:msg, "
-                            "finished_at=:now, updated_at=:now WHERE job_id=:job_id"
-                        ),
-                        {
-                            "st": JobStatus.error,
-                            "reason": "服务重启多次仍未完成，已停止自动重试",
-                            "msg": "需要手动重试",
-                            "now": now,
-                            "job_id": job.job_id,
-                        },
-                    )
-                    continue
-                conn.execute(
-                    text(
-                        "UPDATE crawl_jobs SET status=:st, attempts=attempts+1, message=:msg, "
-                        "updated_at=:now WHERE job_id=:job_id"
-                    ),
-                    {
-                        "st": JobStatus.queued,
-                        "msg": "服务重启后继续",
-                        "now": now,
-                        "job_id": job.job_id,
-                    },
-                )
-                resumed.append(job.job_id)
-        return resumed
-
-    def counts(self) -> dict:
-        with self._db.sync_read_tx() as conn:
-            rows = conn.execute(
-                text("SELECT status, COUNT(*) FROM crawl_jobs GROUP BY status")
-            ).fetchall()
-        by_status = {row[0]: int(row[1]) for row in rows}
-        return {
-            "total": sum(by_status.values()),
-            "queued": by_status.get(JobStatus.queued, 0),
-            "running": by_status.get(JobStatus.running, 0),
-            "done": by_status.get(JobStatus.done, 0),
-            "error": by_status.get(JobStatus.error, 0),
-        }
-
-    def get_event(self, event_id: str) -> Optional[IngestRecord]:
-        if not event_id:
-            return None
-        with self._db.sync_read_tx() as conn:
-            row = (
-                conn.execute(
-                    text("SELECT * FROM ingest_events WHERE event_id = :event_id"),
-                    {"event_id": event_id},
-                )
-                .mappings()
-                .fetchone()
-            )
-        return self._record_from_row(row)
-
-    def record_event(
-        self,
-        *,
-        event_id: str,
-        kind: str,
-        value_hash: str,
-        status: str,
-        item_id: str = "",
-        job_id: str = "",
-        reason: str = "",
-    ) -> IngestRecord:
-        record = IngestRecord(
-            event_id=event_id,
-            kind=kind,
-            value_hash=value_hash,
-            status=status,
-            item_id=item_id,
-            job_id=job_id,
-            reason=reason,
-            created_at=_now(),
-        )
-        with self._db.sync_write_tx() as conn:
-            result = conn.execute(
-                text(
-                    "INSERT INTO ingest_events "
-                    "(event_id, kind, value_hash, status, item_id, job_id, reason, created_at) "
-                    "VALUES (:event_id, :kind, :value_hash, :status, :item_id, :job_id, :reason, :created_at) "
-                    "ON CONFLICT(event_id) DO NOTHING"
-                ),
-                {
-                    "event_id": record.event_id,
-                    "kind": record.kind,
-                    "value_hash": record.value_hash,
-                    "status": record.status,
-                    "item_id": record.item_id,
-                    "job_id": record.job_id,
-                    "reason": record.reason,
-                    "created_at": record.created_at,
-                },
-            )
-            if (result.rowcount or 0) == 0:
-                existing = (
-                    conn.execute(
-                        text("SELECT * FROM ingest_events WHERE event_id = :event_id"),
-                        {"event_id": event_id},
-                    )
-                    .mappings()
-                    .fetchone()
-                )
-                if existing is not None:
-                    return self._record_from_row(existing) or record
-            if self._bump_prune_counter():
-                self._prune_in_tx_sync(conn)
-        return record
-
-    def _prune_in_tx_sync(self, conn: Any) -> None:
-        try:
-            conn.execute(
-                text(
-                    "DELETE FROM ingest_events WHERE event_id NOT IN "
-                    "(SELECT event_id FROM ingest_events ORDER BY created_at DESC LIMIT :max_events)"
-                ),
-                {"max_events": self.MAX_EVENTS},
-            )
-            conn.execute(
-                text(
-                    "DELETE FROM crawl_jobs WHERE status NOT IN (:s0, :s1) AND job_id NOT IN "
-                    "(SELECT job_id FROM crawl_jobs ORDER BY created_at DESC LIMIT :max_jobs)"
-                ),
-                {"s0": JobStatus.queued, "s1": JobStatus.running, "max_jobs": self.MAX_JOBS},
-            )
-            cutoff = iso_utc(utc_now() - timedelta(days=self.QUEUED_RETENTION_DAYS))
-            conn.execute(
-                text("DELETE FROM crawl_jobs WHERE status = :st AND created_at < :cutoff"),
-                {"st": JobStatus.queued, "cutoff": cutoff},
-            )
-        except Exception:
-            log.warning("清理历史事件/任务失败", exc_info=True)
-
-    def prune(self) -> None:
-        with self._db.sync_write_tx() as conn:
-            self._prune_in_tx_sync(conn)
-
-    def last_event_at(self) -> Optional[str]:
-        with self._db.sync_read_tx() as conn:
-            val = conn.execute(text("SELECT MAX(created_at) FROM ingest_events")).scalar()
-        return str(val) if val else None
-
-    def recent_events(self, limit: int = 10) -> List[IngestRecord]:
-        limit = max(0, min(int(limit), 100))
-        if limit == 0:
-            return []
-        with self._db.sync_read_tx() as conn:
-            rows = (
-                conn.execute(
-                    text("SELECT * FROM ingest_events ORDER BY created_at DESC LIMIT :limit"),
-                    {"limit": limit},
                 )
                 .mappings()
                 .fetchall()
@@ -1044,7 +760,7 @@ class JobStore:
         try:
             hashes = json.loads(row["submitted_hashes"])
             if not isinstance(hashes, list) or any(
-                not isinstance(value, str) or normalize_infohash(value) != value for value in hashes
+                not isinstance(v, str) or not _CANONICAL_HASH_RE.match(v) for v in hashes
             ):
                 raise ValueError("无效的提交回执")
         except (TypeError, ValueError):
@@ -1076,72 +792,5 @@ class JobStore:
             updated_at=row["updated_at"] or "",
         )
 
-
-class AsyncJobStore:
-    """``JobStore`` 的异步外壳：原生调用 SQLAlchemy Core Async (`a_*`) 方法，零线程池阻塞。"""
-
-    def __init__(self, backend: JobStore):
-        self._backend = backend
-
-    async def _invoke(self, name: str, /, *args, **kwargs) -> Any:
-        native_async = getattr(self._backend, f"a_{name}", None)
-        if callable(native_async):
-            return await native_async(*args, **kwargs)
-        operation = getattr(self._backend, name)
-        if getattr(self._backend, "blocks_event_loop", False):
-            return await asyncio.to_thread(operation, *args, **kwargs)
-        return operation(*args, **kwargs)
-
-    async def create(self, job: CrawlJob) -> CrawlJob:
-        return await self._invoke("create", job)
-
-    async def get(self, job_id: str) -> Optional[CrawlJob]:
-        return await self._invoke("get", job_id)
-
-    async def update(self, job_id: str, **fields) -> Optional[CrawlJob]:
-        return await self._invoke("update", job_id, **fields)
-
-    async def list(self, limit: int = 20, status: Optional[str] = None) -> List[CrawlJob]:
-        return await self._invoke("list", limit=limit, status=status)
-
-    async def find_active_by_url(
-        self, url: str, *, source: Optional[str] = None
-    ) -> Optional[CrawlJob]:
-        return await self._invoke("find_active_by_url", url, source=source)
-
-    async def claim_resumable(self, max_attempts: int = 2) -> List[str]:
-        return await self._invoke("claim_resumable", max_attempts=max_attempts)
-
-    async def counts(self) -> dict:
-        return await self._invoke("counts")
-
-    async def get_event(self, event_id: str) -> Optional[IngestRecord]:
-        return await self._invoke("get_event", event_id)
-
-    async def record_event(
-        self,
-        *,
-        event_id: str,
-        kind: str,
-        value_hash: str,
-        status: str,
-        item_id: str = "",
-        job_id: str = "",
-        reason: str = "",
-    ) -> IngestRecord:
-        return await self._invoke(
-            "record_event",
-            event_id=event_id,
-            kind=kind,
-            value_hash=value_hash,
-            status=status,
-            item_id=item_id,
-            job_id=job_id,
-            reason=reason,
-        )
-
-    async def last_event_at(self) -> Optional[str]:
-        return await self._invoke("last_event_at")
-
-    async def recent_events(self, limit: int = 10) -> List[IngestRecord]:
-        return await self._invoke("recent_events", limit)
+    async def dispose(self) -> None:
+        await self.close()

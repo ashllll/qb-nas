@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from magnet_harvester.models import MagnetItem, TaskStatus
-from magnet_harvester.store import AsyncItemStore, FakeStore
+from magnet_harvester.store import FakeStore
 from magnet_harvester.bus import NullBus, Event, EventType, MessageBus
 
 
@@ -133,31 +133,32 @@ class SlowClassifiedTransitions:
         self.failed_calls: list[tuple[str, str]] = []
 
     async def found(self, item: MagnetItem) -> bool:
-        return self._store.add(item)
+        return await self._store.add(item)
 
-    async def started(self, hash_key: str):
-        self._store.update(hash_key, status=TaskStatus.classifying)
-        return True
-
-    async def classified(self, hash_key: str, result: dict):
-        await asyncio.sleep(10)
-
-    async def failed(self, hash_key: str, error_msg: str):
-        self.failed_calls.append((hash_key, error_msg))
-        return self._store.update(
-            hash_key,
-            status=TaskStatus.error,
-            error_msg=error_msg,
+    async def started_many(self, hashes):
+        return await self._store.update_if_status_many(
+            hashes, {TaskStatus.pending, TaskStatus.error}, status=TaskStatus.classifying
         )
 
+    async def classified_many(self, pairs):
+        await asyncio.sleep(10)
+        return []
 
-def test_pipeline_with_fake_phases():
+    async def failed_many(self, hashes, error_msg: str):
+        for h in hashes:
+            self.failed_calls.append((h, error_msg))
+            await self._store.update(h, status=TaskStatus.error, error_msg=error_msg)
+        return []
+
+
+@pytest.mark.asyncio
+async def test_pipeline_with_fake_phases():
     """用 FakePhase 测试完整编排"""
     store = FakeStore()
     bus = NullBus()
 
     # 添加一些已有条目
-    store.add(MagnetItem(hash="ZZZZ", name="Existing", magnet="magnet:?xt=urn:btih:ZZZZ"))
+    await store.add(MagnetItem(hash="ZZZZ", name="Existing", magnet="magnet:?xt=urn:btih:ZZZZ"))
 
     crawl_phase = FakeCrawlPhase(
         items=[
@@ -172,29 +173,22 @@ def test_pipeline_with_fake_phases():
         crawler=crawl_phase,
         classifier=classify_phase,
         qbit=download_phase,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
-    # 执行管道（auto_download=True 触发第三阶段）
-    import asyncio
+    await pipeline.execute("https://example.com", depth=1, auto_download=True)
 
-    asyncio.run(pipeline.execute("https://example.com", depth=1, auto_download=True))
-
-    # 验证 crawl phase 被调用
     assert len(crawl_phase.called_with) == 1
     assert crawl_phase.called_with[0][0] == "https://example.com"
 
-    # 验证新的磁力链接已存储
-    assert store.get("AAAA") is not None
-    assert store.get("BBBB") is not None
+    assert await store.get("AAAA") is not None
+    assert await store.get("BBBB") is not None
 
-    # 验证分类结果（下载前状态暂存为 pending）
-    item_a = store.get("AAAA")
+    item_a = await store.get("AAAA")
     assert item_a is not None
     assert item_a.category == "电影"
 
-    # 验证下载被触发（auto_download=True）→ 状态变为 queued，后续由 qB 同步器推进
     assert len(download_phase.called_with) >= 1
     assert item_a.status == TaskStatus.queued
     assert item_a.torrent_state == "submitted"
@@ -209,7 +203,7 @@ def test_start_crawl_returns_trackable_task_id():
             crawler=FakeCrawlPhase(),
             classifier=FakeClassifyPhase(),
             qbit=FakeDownloadPhase(),
-            store=AsyncItemStore(store),
+            store=store,
             bus=bus,
             task_manager=task_manager,
         )
@@ -243,7 +237,7 @@ def test_pipeline_skip_download():
         crawler=crawl_phase,
         classifier=classify_phase,
         qbit=download_phase,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
@@ -271,7 +265,7 @@ def test_classify_item_events_are_observable_before_all_done():
         crawler=crawl_phase,
         classifier=classify_phase,
         qbit=download_phase,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
@@ -302,7 +296,7 @@ async def test_classify_failure_rolls_back_cancelled_result_task():
         crawler=FakeCrawlPhase(items=[item]),
         classifier=ExplodingClassifyPhase(),
         qbit=FakeDownloadPhase(),
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
         classification=transitions,
     )
@@ -311,7 +305,7 @@ async def test_classify_failure_rolls_back_cancelled_result_task():
         await pipeline.execute("https://example.com", depth=1)
 
     assert transitions.failed_calls == [("CANCELLED01", "classifier exploded")]
-    current = store.get("CANCELLED01")
+    current = await store.get("CANCELLED01")
     assert current is not None
     assert current.status == TaskStatus.error
 
@@ -333,7 +327,7 @@ def test_download_result_is_observable_after_queued_store_change():
         crawler=crawl_phase,
         classifier=classify_phase,
         qbit=download_phase,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
@@ -358,7 +352,8 @@ def test_download_result_is_observable_after_queued_store_change():
     assert queued_store_index < download_result_index
 
 
-def test_download_skips_items_that_cannot_enter_submitting():
+@pytest.mark.asyncio
+async def test_download_skips_items_that_cannot_enter_submitting():
     store = FakeStore()
     bus = NullBus()
     item = MagnetItem(
@@ -369,20 +364,20 @@ def test_download_skips_items_that_cannot_enter_submitting():
         save_path="/downloads/电影",
         status=TaskStatus.success,
     )
-    store.add(item)
+    await store.add(item)
     download_phase = FakeDownloadPhase(success=True)
     pipeline = HarvestPipeline(
         crawler=FakeCrawlPhase(),
         classifier=FakeClassifyPhase(),
         qbit=download_phase,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
-    asyncio.run(pipeline.download(["DONE"]))
+    await pipeline.download(["DONE"])
 
     assert download_phase.called_with == []
-    assert store.get("DONE").status == TaskStatus.success
+    assert (await store.get("DONE")).status == TaskStatus.success
 
 
 def test_no_new_items_skips_classify():
@@ -398,7 +393,7 @@ def test_no_new_items_skips_classify():
         crawler=crawl_phase,
         classifier=classify_phase,
         qbit=download_phase,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
@@ -410,27 +405,32 @@ def test_no_new_items_skips_classify():
     assert len(download_phase.called_with) == 0, "无新条目时不应下载"
 
 
-def test_classify_stream_uses_injected_task_manager():
+@pytest.mark.asyncio
+async def test_classify_stream_batches_without_per_item_tasks():
     store = FakeStore()
     bus = NullBus()
     tasks = FakeTaskManager()
     item = MagnetItem(hash="FFFF", name="UsesTaskManager", magnet="magnet:?xt=urn:btih:FFFF")
+    await store.add(item)
 
     pipeline = HarvestPipeline(
         crawler=FakeCrawlPhase(),
         classifier=FakeClassifyPhase(category="电影"),
         qbit=FakeDownloadPhase(),
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
         task_manager=tasks,
     )
 
-    asyncio.run(pipeline._stream_classify([item]))
+    await pipeline._stream_classify([item])
 
-    assert tasks.calls == ["classify:FFFF"]
+    assert tasks.calls == []
+    saved = await store.get("FFFF")
+    assert saved is not None and saved.category == "电影"
 
 
-def test_reclassify_includes_error_status_items():
+@pytest.mark.asyncio
+async def test_reclassify_includes_error_status_items():
     """reclassify() 应包含 error 状态的条目，不应排除它们。"""
     store = FakeStore()
     bus = NullBus()
@@ -442,7 +442,7 @@ def test_reclassify_includes_error_status_items():
         status=TaskStatus.error,
         category="电影",
     )
-    store.add(error_item)
+    await store.add(error_item)
 
     classify_phase = FakeClassifyPhase(category="电视剧")
 
@@ -450,13 +450,11 @@ def test_reclassify_includes_error_status_items():
         crawler=FakeCrawlPhase(),
         classifier=classify_phase,
         qbit=FakeDownloadPhase(),
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
-    import asyncio
-
-    asyncio.run(pipeline.reclassify(["ERR01"]))
+    await pipeline.reclassify(["ERR01"])
 
     # reclassify 应将 error 状态条目发送到分类阶段
     assert len(classify_phase.called_with) == 1, "error 状态应被 reclassify 包含"
@@ -496,7 +494,7 @@ def test_crawl_error_event_type_not_overridden_by_data():
         crawler=ErrorCrawlPhase(),
         classifier=FakeClassifyPhase(),
         qbit=FakeDownloadPhase(success=True),
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
@@ -534,7 +532,7 @@ def test_crawl_progress_event_type_not_overridden_by_data():
         crawler=ProgressCrawlPhase(),
         classifier=FakeClassifyPhase(),
         qbit=FakeDownloadPhase(success=True),
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 

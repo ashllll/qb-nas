@@ -106,10 +106,13 @@ if __name__ == "__main__":
 
     from magnet_harvester.logger import uvicorn_log_config
 
+    trusted_proxies = settings.TRUSTED_PROXY_IPS.strip()
     uvicorn.run(
         "magnet_harvester.main:app",
         host=settings.SERVICE_HOST,
         port=settings.SERVICE_PORT,
         reload=False,
+        proxy_headers=bool(trusted_proxies),
+        forwarded_allow_ips=trusted_proxies or "127.0.0.1",
         log_config=uvicorn_log_config(),
     )

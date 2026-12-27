@@ -58,6 +58,8 @@ SMOKE_SUBMIT=1 python scripts/smoke_production.py  # 其余变量同上，需先
 
 提交超时、取消或断电后，`aria2_bindings` 中可能留下 `gid IS NULL` 的未决记录。此时自动重试会被拒绝：桥接的任务列表可能没有原磁力/hash，不能凭文件名认领一个任务。先在 NAS 下载中心核对这条**完整磁力**是否已创建，再决定恢复方式。
 
+> 若已人工确认下载中心**没有**创建该任务，可直接调用 `POST /api/items/{hash_key}/unlock-pending`（走写接口鉴权）在线清除该条 `gid IS NULL` 占位行，无需停容器；若已存在并需要绑定精确 GID，按下方步骤在停服后操作 SQLite。
+
 1. 停止采集中心服务（标准部署为 `docker stop qb-nas-center`），保持下载中心运行。
 2. 在 NAS 上运行 `python3`，按实际部署修改下列路径、RPC 地址和完整哈希。先用 SQLite 的备份接口保存数据库，包含仍在 WAL 中的数据；不要只复制主 `.db` 文件。
 
@@ -116,9 +118,9 @@ with conn:
 - 必须先 `ws.accept()` 再收第一帧，否则浏览器只能看到 1006/403，
   界面分不清「没带 key」「key 不对」「服务端没配 key」。
 - 认证失败（4401）不进入广播器；比较使用 `secrets.compare_digest`（恒定时间），
-  日志只记 `api_key_missing`/`api_key_invalid`，不含 key 内容。
-- 未配置 `API_KEY` 时 `/ws` 保持开放（本地回环默认部署兼容模式）；
-  非本机部署必须配置 `API_KEY`，否则资源名称/来源/下载状态可被未授权订阅。
+  日志只记 `api_key_missing`/`api_key_invalid`，不含 key 内容；连续鉴权失败共享滑动窗口限流（触发返回 4429 `auth_rate_limited`），握手前受 `max_connections` 预占上限保护（超限返回 1013）。
+- 默认 `AUTH_MODE=trusted` 下，通过 Host/Origin 校验的局域网连接无需 key 即可接入 `/ws`；
+  `AUTH_MODE=strict` 且未配置 `API_KEY` 时 `/ws` 默认 fail-closed（返回 4401 `auth_not_configured`），仅显式设置 `ALLOW_INSECURE_WRITE_API=true`（限本地开发）才放行无 key 连接。
 
 ## 4. 验收结论判定
 

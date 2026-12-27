@@ -103,7 +103,7 @@ def test_build_runtime_uses_configured_store_backend(
 
     runtime = assembly_module.build_runtime()
 
-    assert isinstance(runtime.ctx.core.store._backend, getattr(store_module, backend_type))
+    assert isinstance(runtime.ctx.core.store, getattr(store_module, backend_type))
 
 
 def test_build_store_rejects_unknown_backend(monkeypatch):

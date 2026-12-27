@@ -18,7 +18,7 @@ from magnet_harvester.classifier.local_classifier import LocalClassifier
 from magnet_harvester.jobs import JobStore
 from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.services.ingest import IngestService
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore, SQLiteItemStore
+from magnet_harvester.store import InMemoryItemStore, SQLiteItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from magnet_harvester.utils.timeutil import iso_utc, parse_iso_utc, to_utc, utc_now
 
@@ -122,10 +122,11 @@ def test_naive_input_is_normalized_not_stored_naive():
 # ── SQLite 落盘与读回 ──────────────────────────
 
 
-def test_sqlite_write_uses_offset_and_roundtrip_keeps_utc(tmp_path):
+@pytest.mark.asyncio
+async def test_sqlite_write_uses_offset_and_roundtrip_keeps_utc(tmp_path):
     db_path = tmp_path / "items.db"
     backend = SQLiteItemStore(db_path)
-    backend.add(_item())
+    await backend.add(_item())
 
     with sqlite3.connect(str(db_path)) as db:
         created_at, updated_at = db.execute(
@@ -134,31 +135,38 @@ def test_sqlite_write_uses_offset_and_roundtrip_keeps_utc(tmp_path):
     assert created_at.endswith("+00:00"), created_at
     assert updated_at.endswith("+00:00"), updated_at
 
-    loaded = backend.get("A" * 40)
+    loaded = await backend.get("A" * 40)
     assert loaded is not None
     assert loaded.created_at.tzinfo is not None
     assert loaded.created_at.utcoffset().total_seconds() == 0
+    await backend.dispose()
 
 
-def test_legacy_naive_row_is_read_as_utc(tmp_path):
+@pytest.mark.asyncio
+async def test_legacy_naive_row_is_read_as_utc(tmp_path):
     db_path = tmp_path / "items.db"
     backend = SQLiteItemStore(db_path)
+    await backend.ensure_schema()
     _insert_raw_row(db_path)
 
-    item = backend.get("B" * 40)
+    item = await backend.get("B" * 40)
     assert item is not None, "历史 naive 行不能被丢掉"
     assert item.created_at.isoformat() == "2026-11-01T08:13:36.898188+00:00"
+    await backend.dispose()
 
 
-def test_corrupt_timestamp_row_is_still_visible(tmp_path):
+@pytest.mark.asyncio
+async def test_corrupt_timestamp_row_is_still_visible(tmp_path):
     db_path = tmp_path / "items.db"
     backend = SQLiteItemStore(db_path)
+    await backend.ensure_schema()
     _insert_raw_row(db_path, created_at="garbage", updated_at="")
 
-    item = backend.get("B" * 40)
+    item = await backend.get("B" * 40)
     assert item is not None, "时间戳脏了也不能把整行从列表里弄没"
     assert item.status == TaskStatus.error
     assert item.created_at.tzinfo is not None
+    await backend.dispose()
 
 
 # ── 任务（crawl_jobs）与入库任务的时间 ─────────────────
@@ -169,18 +177,19 @@ async def test_job_store_timestamps_are_utc(tmp_path):
     jobs = JobStore(tmp_path / "jobs.db")
     from magnet_harvester.jobs import CrawlJob
 
-    job = jobs.create(CrawlJob(job_id="job-1", url="https://example.com/x"))
+    job = await jobs.create(CrawlJob(job_id="job-1", url="https://example.com/x"))
     assert job.created_at.endswith("+00:00")
     assert job.updated_at.endswith("+00:00")
 
-    stored = jobs.get("job-1")
+    stored = await jobs.get("job-1")
     assert stored is not None
     assert parse_iso_utc(stored.created_at) is not None
+    await jobs.dispose()
 
 
 @pytest.mark.asyncio
 async def test_ingest_job_started_and_finished_are_utc(tmp_path):
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     bus = MessageBus()
     jobs = JobStore(tmp_path / "jobs.db")
     service = IngestService(
@@ -199,8 +208,9 @@ async def test_ingest_job_started_and_finished_are_utc(tmp_path):
     assert result["status"] == "accepted"
     job_id = result["job_id"]
     await service._run_job(job_id)  # 直接跑一遍，不依赖后台调度时序
-    job = jobs.get(job_id)
+    job = await jobs.get(job_id)
     assert job is not None and job.status == "done"
     assert job.started_at.endswith("+00:00"), job.started_at
     assert job.finished_at.endswith("+00:00"), job.finished_at
     assert parse_iso_utc(job.started_at) is not None
+    await jobs.dispose()

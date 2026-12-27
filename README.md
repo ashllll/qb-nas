@@ -74,14 +74,15 @@ Magnet Harvester（`qb-nas`）是一套**自托管的磁力采集 → 分类 →
 在 Mac 的仓库目录里把源码同步到 NAS，再执行安装脚本：
 
 ```bash
-# 1) 同步源码（排除虚拟环境与缓存）
+# 1) 同步源码到 /vol3 临时目录（排除虚拟环境与缓存；fnOS 的 /tmp 普通用户不可写）
+ssh llll@192.168.20.193 'mkdir -p /vol3/1000/qb-nas-bootstrap/src'
 rsync -a --exclude '.git/' --exclude '.venv/' --exclude 'node_modules/' \
   --exclude '__pycache__/' --exclude '.pytest_cache/' --exclude '.ruff_cache/' \
-  ./ llll@192.168.20.193:/tmp/qbnas-src/
+  ./ llll@192.168.20.193:/vol3/1000/qb-nas-bootstrap/src/
 
 # 2) 在 NAS 上安装（幂等；已存在的配置与数据会保留）
 ssh llll@192.168.20.193 \
-  'cd /tmp/qbnas-src && bash deploy/install.sh --source /tmp/qbnas-src --commit <short-sha>'
+  'cd /vol3/1000/qb-nas-bootstrap/src && bash deploy/install.sh --source /vol3/1000/qb-nas-bootstrap/src --commit <short-sha>'
 ```
 
 `--commit` 会把本次构建对应的 commit 写进镜像标签与容器环境变量（`docker image inspect` → `org.opencontainers.image.revision`），线上镜像因此可追溯。
@@ -134,7 +135,7 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 | NAS 地址 | `http://192.168.20.193:8899`（局域网地址，不要写 localhost） |
 | API Key  | 从 NAS 的 `api-key.txt` 复制；只存钥匙串，不落配置文件       |
 
-菜单栏状态一眼可读：在线（绿）/ 离线（灰，自动退避重试）/ 暂停（暂停期间不读剪贴板）/ 无 Key（红）。运行数据在：
+菜单栏状态一眼可读：在线（绿）/ 离线（红，自动退避重试）/ 暂停（灰，暂停期间不读剪贴板）/ 未配置 Key（橙）/ Key 被拒绝（红）。运行数据在：
 
 ```text
 ~/Library/Application Support/QBNASMacAgent/
@@ -158,8 +159,8 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 ### 采集任务
 
 - 深度 1 = 只抓当前页；2–3 会跟进详情页（受 `CRAWLER_MAX_DETAIL_LINKS` 限制）。
-- 任务面板保留最近 20 条，`status` 为 `queued / running / done / failed`；失败原因会写明 `no_magnet`、`http_error`、`sslerror`、`timeout` 等，并保留触发 URL。
-- 「只入库，不下载」是默认行为：采集只写资源库，不会自动提交下载中心（除非你打开自动下载开关）。
+- 任务面板保留最近 20 条，`status` 为 `queued / running / done / error`；失败原因会写明 `no_magnet`、`http_error`、`sslerror`、`timeout` 等，并保留触发 URL。
+- 「只入库，不下载」是采集页默认且固定的行为：网页采集只写资源库，不会自动提交下载中心（采集完成后在资源库勾选提交下载；Mac 代理上报则会按来源自动提交）。
 
 ### 资源库与下载
 
@@ -216,11 +217,14 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 | `AUTH_MODE`                                                              | `trusted`（局域网内直接读写）/ `strict`（写必须带 API Key） | `trusted`                                 |
 | `API_KEY`                                                                | 程序通道 `X-API-Key`（Mac 代理等）；浏览器不使用            | 空（strict 下必填）                       |
 | `TRUSTED_HOSTS`                                                          | 额外允许的 Host（域名/反代场景，防 DNS rebinding）          | 空                                        |
+| `TRUSTED_PROXY_IPS`                                                      | 反向代理信任 IP（逗号分隔，开启 `X-Forwarded-Proto/For`）   | 空（禁用）                                |
+| `CORS_ALLOWED_ORIGINS`                                                   | 显式允许的跨源 Origin 白名单（逗号分隔）                    | 空（仅同源）                              |
 | `SITE_COOKIES`                                                           | 需要登录站点的 Cookie 注入，JSON `{"domain": "cookie"}`     | `{}`                                      |
 | `CRAWLER_TIMEOUT` / `CRAWLER_MAX_DEPTH` / `CRAWLER_PER_HOST_CONCURRENCY` | 抓取超时 / 最大深度 / 同一站点并发                          | `30` / `2` / `4`                          |
 | `CRAWLER_ALLOWED_RESOLUTIONS`                                            | 只保留标题含这些标识的条目（默认 4K-only）                  | `2160p,4k,uhd`                            |
 | `CRAWLER_ALLOW_FAKE_IP`                                                  | 允许 mihomo/Clash fake-IP 作为抓取目标（SSRF 豁免）         | `false`                                   |
-| `STORE_BACKEND` / `STORE_DB_PATH`                                        | `memory` 或 `sqlite` 及数据库路径                           | Docker 默认 `sqlite`（代码默认 `memory`） |
+| `CRAWLER_EGRESS_PROXY`                                                   | 可选受控 SSRF 出口代理（如 smokescreen）                    | 空（直连）                                |
+| `STORE_BACKEND` / `STORE_DB_PATH`                                        | `sqlite` 或 `memory` 及数据库路径                           | `sqlite` / `data/magnet_items.db`         |
 | `MIN_DISK_SPACE_GB`                                                      | 磁盘告警阈值                                                | `10.0`                                    |
 | `LOG_LEVEL` / `LOG_FILE`                                                 | 日志级别与文件输出（轮转）                                  | `INFO` / 控制台                           |
 

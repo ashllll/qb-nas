@@ -292,12 +292,21 @@ async def test_overlapping_sessions_keep_independent_metrics():
 
 
 @pytest.mark.asyncio
-async def test_result_extraction_does_not_block_event_loop():
-    """大页面解析不得阻塞事件循环（to_thread 化）。"""
+async def test_result_extraction_does_not_block_event_loop(monkeypatch):
+    """大页面（>= 64KB）解析不得阻塞事件循环（to_thread 化）。"""
+    import time
+
     magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
-    heavy = f"<a href='{magnet}'>{magnet}</a>" * 20000
+    heavy = f"<a href='{magnet}'>{magnet}</a>" * 2000
     root = "https://site.test/big"
     crawler = ScriptedCrawler([page_event(root, heavy, detail_links=1)])
+    orig_extract = crawler._extract_page_items
+
+    def slow_extract(html: str, *, source_url: str, detail_url: str):
+        time.sleep(0.06)
+        return orig_extract(html, source_url=source_url, detail_url=detail_url)
+
+    monkeypatch.setattr(crawler, "_extract_page_items", slow_extract)
     heartbeat = 0
 
     async def beat():
@@ -312,8 +321,7 @@ async def test_result_extraction_does_not_block_event_loop():
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    # 阈值只用来抓「整段解析卡在事件循环里」：真阻塞时心跳会停在 0–1；
-    # 机器负载高时 2ms 心跳本身也会抖，留出余量避免假红。
+    # 60ms 同步解析在线程中执行时，事件循环心跳正常推进；真阻塞会停在 0–1。
     assert heartbeat >= 5
 
 

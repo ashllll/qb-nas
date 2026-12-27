@@ -38,6 +38,7 @@ ROTATE_KEY=0
 START=1
 WITH_BROWSER=0
 PYPI_INDEX=""
+PYPI_INDEX_SET=0
 ARIA2_RPC_URL=""
 ARIA2_SAVE_PATH=""
 ARIA2_SECRET=""
@@ -121,7 +122,7 @@ while [ $# -gt 0 ]; do
     --git-repo) GIT_REPO=${2:?}; shift 2 ;;
     --api-key) API_KEY=${2:?}; shift 2 ;;
     --rotate-key) ROTATE_KEY=1; shift ;;
-    --pypi-index) PYPI_INDEX=${2:?}; shift 2 ;;
+    --pypi-index) PYPI_INDEX=${2?}; PYPI_INDEX_SET=1; shift 2 ;;
     --aria2-url) ARIA2_RPC_URL=${2:?}; shift 2 ;;
     --aria2-path) ARIA2_SAVE_PATH=${2:?}; shift 2 ;;
     --aria2-secret) ARIA2_SECRET=${2:?}; shift 2 ;;
@@ -172,9 +173,11 @@ OLD_ENV=""
 NEW_ENV=""
 PRE_UPGRADE_ENV=""
 PRE_UPGRADE_COMPOSE=""
+PRE_UPGRADE_KEY=""
 cleanup() {
   rm -rf ${STAGE:+"$STAGE"} ${OLD_ENV:+"$OLD_ENV"} ${NEW_ENV:+"$NEW_ENV"} \
-    ${PRE_UPGRADE_ENV:+"$PRE_UPGRADE_ENV"} ${PRE_UPGRADE_COMPOSE:+"$PRE_UPGRADE_COMPOSE"}
+    ${PRE_UPGRADE_ENV:+"$PRE_UPGRADE_ENV"} ${PRE_UPGRADE_COMPOSE:+"$PRE_UPGRADE_COMPOSE"} \
+    ${PRE_UPGRADE_KEY:+"$PRE_UPGRADE_KEY"}
 }
 trap cleanup EXIT
 
@@ -200,7 +203,6 @@ dim "项目   $PROJECT · 容器 $CONTAINER · 镜像 $IMAGE"
 # ── 0. 现场检查 ──────────────────────────────────────────────────────────────
 step "0/8 检查现场"
 [ "$(id -u)" -ne 0 ] || die "请用普通用户（llll）运行，不要用 root"
-command -v docker >/dev/null || die "没有 docker 命令"
 command -v curl >/dev/null || die "没有 curl"
 case "$PREFIX" in
   /vol3/*) : ;;
@@ -214,25 +216,35 @@ FREE_GB=$(df -Pk "$PREFIX" | awk 'NR==2{printf "%d", $4/1048576}')
 info "存储空间 3 剩余 ${FREE_GB}GB · $(df -Pk "$PREFIX" | awk 'NR==2{print $6}')"
 
 DOCKER_OK=1
-if ! docker info >/dev/null 2>&1; then
+if ! command -v docker >/dev/null 2>&1; then
+  DOCKER_OK=0
+  if [ "$START" = "1" ]; then
+    die "没有 docker 命令"
+  fi
+  warn "未检测到 docker 命令（--prepare/--no-start 模式仅准备文件）"
+elif ! docker info >/dev/null 2>&1; then
   DOCKER_OK=0
   printf '\n%s! 当前用户 llll 用不了 docker（socket 属 root:docker，660）%s\n' "$c_warn" "$c_0" >&2
   printf '  先把代码/配置/compose 摆到 %s，容器这一步等权限或界面导入。\n' "$PREFIX" >&2
 fi
-DOCKER_VER=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')
-COMPOSE_VER=$(docker compose version --short 2>/dev/null || echo '?')
-info "docker $DOCKER_VER · compose $COMPOSE_VER"
-info "docker 根：$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo '?')"
-ROOT_DIR=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo "")
-case "$ROOT_DIR" in
-  /vol3/*) : ;;
-  "") warn "读不到 docker 根目录" ;;
-  *) warn "docker 根在 ${ROOT_DIR}（不在 /vol3），镜像层可能落在别的存储空间" ;;
-esac
+if command -v docker >/dev/null 2>&1; then
+  DOCKER_VER=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')
+  COMPOSE_VER=$(docker compose version --short 2>/dev/null || echo '?')
+  info "docker $DOCKER_VER · compose $COMPOSE_VER"
+  info "docker 根：$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo '?')"
+  ROOT_DIR=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo "")
+  case "$ROOT_DIR" in
+    /vol3/*) : ;;
+    "") warn "读不到 docker 根目录" ;;
+    *) warn "docker 根在 ${ROOT_DIR}（不在 /vol3），镜像层可能落在别的存储空间" ;;
+  esac
+fi
 
-# 端口占用（同端口被别的容器/进程占了先停）
-if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$HOST_PORT\$"; then
-  if docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -q "$CONTAINER"; then
+# 端口占用（同端口被别的容器/进程占了先停；严格锚定容器名与端口映射，避免前缀误判）
+if [ "$START" = "1" ] && ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$HOST_PORT\$"; then
+  if [ "$DOCKER_OK" = "1" ] \
+    && docker ps --filter "name=^/${CONTAINER}\$" --format '{{.Ports}}' 2>/dev/null \
+      | grep -qE "[:.]${HOST_PORT}->"; then
     info "端口 $HOST_PORT 由本服务旧容器占用，稍后会重建"
   else
     die "端口 $HOST_PORT 已被占用：$(ss -ltnp 2>/dev/null | grep -E "[:.]$HOST_PORT\b" || true)"
@@ -253,7 +265,7 @@ if [ -n "$GIT_REF" ]; then
   git -C "$GIT_REPO" rev-parse --verify --quiet "$GIT_REF^{commit}" >/dev/null \
     || die "仓库 $GIT_REPO 里没有这个 ref：$GIT_REF"
   COMMIT=$(git -C "$GIT_REPO" rev-parse --short "$GIT_REF")
-  tar -C "$STAGE" -xf <(git -C "$GIT_REPO" archive "$GIT_REF")
+  git -C "$GIT_REPO" archive "$GIT_REF" | tar -C "$STAGE" -xf -
   info "来源：$GIT_REPO @ ${GIT_REF}（${COMMIT}）"
 else
   if [ -z "$SOURCE" ]; then
@@ -271,7 +283,7 @@ else
     --exclude '.husky/' --exclude '.claude/' --exclude '.codegraph/' --exclude '.context/' \
     --exclude '.codebase-memory/' --exclude '.DS_Store' \
     --exclude '.agents/' --exclude '.planning/' --exclude '.reasonix/' --exclude 'qb-nas/' \
-    --exclude 'research/' --exclude 'scripts/factory/' "$SRC_RO/" "$STAGE/"
+    --exclude 'deploy/导入包/' --exclude 'research/' --exclude 'scripts/factory/' "$SRC_RO/" "$STAGE/"
   info "来源：本地目录 $SRC_RO"
 fi
 # 这台 NAS（fnOS/btrfs）新建文件默认 700，从 tar 解出来的甚至会是 000：
@@ -333,31 +345,46 @@ LEGACY_ENV="$PREFIX/.env"
 LEGACY_DATA_ENV="$DATA/.env"
 OLD_ENV="$CONFIG_DIR/.env.old.$$"
 {
-  [ -f "$ENV_FILE" ] && cat "$ENV_FILE"
-  [ -f "$LEGACY_DATA_ENV" ] && cat "$LEGACY_DATA_ENV"
-  [ -f "$LEGACY_ENV" ] && cat "$LEGACY_ENV"
+  if [ -f "$ENV_FILE" ]; then cat "$ENV_FILE"; printf '\n'; fi
+  if [ -f "$LEGACY_DATA_ENV" ]; then cat "$LEGACY_DATA_ENV"; printf '\n'; fi
+  if [ -f "$LEGACY_ENV" ]; then cat "$LEGACY_ENV"; printf '\n'; fi
 } > "$OLD_ENV" || true
 chmod 600 "$OLD_ENV"
 [ -s "$OLD_ENV" ] || : > "$OLD_ENV"
 if [ -f "$LEGACY_DATA_ENV" ] || [ -f "$LEGACY_ENV" ]; then
   info "迁移旧配置：$([ -f "$LEGACY_DATA_ENV" ] && echo "$LEGACY_DATA_ENV ") $([ -f "$LEGACY_ENV" ] && echo "$LEGACY_ENV ")→ $ENV_FILE（值原样保留）"
 fi
-[ -f "$ENV_FILE" ] || : > "$ENV_FILE"
-chmod 600 "$ENV_FILE"
 
-# 升级前完整备份现有 .env 与 compose.yaml，健康检查失败时随旧镜像一并回滚
+# 升级前完整备份已存在的 .env / api-key.txt / compose.yaml（必须在首次创建占位 .env 之前执行），
+# 健康检查失败时随旧镜像一并回滚。
 if [ -f "$ENV_FILE" ]; then
   PRE_UPGRADE_ENV="$RUN/pre-upgrade-env.$$"
   cp -p "$ENV_FILE" "$PRE_UPGRADE_ENV" 2>/dev/null || PRE_UPGRADE_ENV=""
   [ -n "$PRE_UPGRADE_ENV" ] && chmod 600 "$PRE_UPGRADE_ENV" 2>/dev/null || true
+fi
+if [ -f "$PREFIX/api-key.txt" ]; then
+  PRE_UPGRADE_KEY="$RUN/pre-upgrade-api-key.$$"
+  cp -p "$PREFIX/api-key.txt" "$PRE_UPGRADE_KEY" 2>/dev/null || PRE_UPGRADE_KEY=""
+  [ -n "$PRE_UPGRADE_KEY" ] && chmod 600 "$PRE_UPGRADE_KEY" 2>/dev/null || true
 fi
 if [ -f "$COMPOSE" ]; then
   PRE_UPGRADE_COMPOSE="$RUN/pre-upgrade-compose.$$"
   cp -p "$COMPOSE" "$PRE_UPGRADE_COMPOSE" 2>/dev/null || PRE_UPGRADE_COMPOSE=""
 fi
 
-# 老值一律「原样保留整行」：不解析、不改引号/转义。值提取经 lib_env.py 与 python-dotenv 1.2.3 对齐。
-old_line() { grep -E "^$1=" "$OLD_ENV" 2>/dev/null | head -1 || true; }
+[ -f "$ENV_FILE" ] || : > "$ENV_FILE"
+chmod 600 "$ENV_FILE"
+
+# 老值一律「原样保留整行」：优先命中首个非空值行，避免空占位覆盖旧文件中的真实配置。
+old_line() {
+  local non_empty
+  non_empty=$(grep -E "^$1=" "$OLD_ENV" 2>/dev/null | grep -Ev "^$1=(\"\"|''|)$" | head -1 || true)
+  if [ -n "$non_empty" ]; then
+    printf '%s\n' "$non_empty"
+  else
+    grep -E "^$1=" "$OLD_ENV" 2>/dev/null | head -1 || true
+  fi
+}
 # 取第一个「非空」值：按 config/.env > /data/.env > $PREFIX/.env 顺序解析，避免空行触发轮换
 old_value() {
   python3 "$SELF_DIR/lib_env.py" get-first-nonempty "$1" \
@@ -391,9 +418,9 @@ fi
 # 否则所有公开网址都会被判「不安全」。显式 > 旧值 > 现场探测。
 if [ -z "$ALLOW_FAKE_IP" ]; then ALLOW_FAKE_IP=$(old_value CRAWLER_ALLOW_FAKE_IP); fi
 if [ -z "$ALLOW_FAKE_IP" ]; then
-  if getent hosts example.com 2>/dev/null | grep -qE '^198\.18\.'; then
+  if getent hosts example.com 2>/dev/null | grep -qE '^198\.1[89]\.'; then
     ALLOW_FAKE_IP=1
-    info "探测到 fake-IP（example.com → 198.18.x.x）：CRAWLER_ALLOW_FAKE_IP=1"
+    info "探测到 fake-IP（example.com → 198.18.0.0/15）：CRAWLER_ALLOW_FAKE_IP=1"
   else
     ALLOW_FAKE_IP=0
   fi
@@ -414,7 +441,7 @@ umask 077
 # 改完生效：docker compose -f ${COMPOSE} --project-name ${PROJECT} up -d
 ENV_HEAD
   printf '\n# 鉴权（Mac 代理用；不轮换）\n'
-  printf 'API_KEY=%s\n' "$API_KEY"
+  python3 "$SELF_DIR/lib_env.py" format API_KEY "$API_KEY"
   printf '\n# 存储：容器内 /data ← %s（/vol3，持久）\n' "$DATA"
   keep_or STORE_BACKEND 'STORE_BACKEND=sqlite'
   printf '\n# 取页：公开页 HTTP 优先；只收 4K（2160p/4K/UHD）；旧空值由代码回落到 4K\n'
@@ -489,27 +516,30 @@ if [ "$CFG_UID" != "$CONTAINER_UID" ] || [ "$CFG_GID" != "$CONTAINER_GID" ]; the
 fi
 info "配置 ${ENV_FILE} · ${CFG_MODE} ${CFG_UID}:${CFG_GID} · 目录 ${DIR_MODE} · Key 存 $PREFIX/api-key.txt"
 
-# 两处旧文件都归档：从这一刻起只有 config/.env 一个事实源
-for legacy in "$LEGACY_ENV" "$LEGACY_DATA_ENV"; do
-  [ -f "$legacy" ] || continue
-  archive="$PREFIX/backup/env-legacy-$(basename "$(dirname "$legacy")")-$(date +%Y%m%d-%H%M%S).bak"
-  mv -f "$legacy" "$archive" 2>/dev/null || continue
-  chmod 600 "$archive" 2>/dev/null || true
-  info "旧配置已归档：$legacy → $archive（不再参与运行）"
-done
+archive_legacy_envs() {
+  local legacy archive
+  for legacy in "$LEGACY_ENV" "$LEGACY_DATA_ENV"; do
+    [ -f "$legacy" ] || continue
+    archive="$PREFIX/backup/env-legacy-$(basename "$(dirname "$legacy")")-$(date +%Y%m%d-%H%M%S).bak"
+    mv -f "$legacy" "$archive" 2>/dev/null || continue
+    chmod 600 "$archive" 2>/dev/null || true
+    info "旧配置已归档：$legacy → $archive（不再参与运行）"
+  done
+}
 
 # ── 4. compose.yaml ──────────────────────────────────────────────────────────
 step "4/8 生成 compose.yaml"
 # 构建源要「粘住」：--build-arg 变化会让 RUN pip install 整层缓存失效，
 # 每次重建都重下 ~200MB（实测在这台 NAS 上多花 10–20 分钟）。
-# 优先级：显式参数 > 上次生成的 compose 里那个值 > 环境变量 > 现场探测。
-if [ -z "$PYPI_INDEX" ] && [ -f "$COMPOSE" ]; then
-  PYPI_INDEX=$(sed -n 's/^ *PYPI_INDEX: "\(.*\)"$/\1/p' "$COMPOSE" 2>/dev/null | head -1)
+# 优先级：显式参数（含 --pypi-index ""）> 上次生成的 compose 里那个值 > 环境变量 > 阿里云默认。
+if [ "$PYPI_INDEX_SET" = "0" ]; then
+  if [ -z "$PYPI_INDEX" ] && [ -f "$COMPOSE" ]; then
+    PYPI_INDEX=$(sed -n 's/^ *PYPI_INDEX: "\(.*\)"$/\1/p' "$COMPOSE" 2>/dev/null | head -1)
+  fi
+  [ -n "${PYPI_INDEX:-}" ] || PYPI_INDEX=${QB_NAS_PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}
 fi
-# 默认用阿里云镜像：这台 NAS 在国内，直连 pypi.org 常超时；要直连就 --pypi-index ""
-[ -n "${PYPI_INDEX:-}" ] || PYPI_INDEX=${QB_NAS_PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}
-[ -n "$PYPI_INDEX" ] && dim "构建源 $PYPI_INDEX"
-python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/compose.yaml.tpl" "$COMPOSE" \
+[ -n "$PYPI_INDEX" ] && dim "构建源 $PYPI_INDEX" || dim "构建源 PyPI 官方直连（PYPI_INDEX 为空）"
+python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/compose.yaml.tpl" "$COMPOSE" \
   "PROJECT=$PROJECT" \
   "APP=$APP" \
   "IMAGE=$IMAGE" \
@@ -525,7 +555,7 @@ python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/compose.yaml.tpl" "$COMPOSE" \
   "GIT_COMMIT=$COMMIT"
 chmod 640 "$COMPOSE"
 # 备用 compose（界面不能构建时用）：官方镜像 + 首次启动装依赖
-python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/docker/compose.nobuild.yaml" "$PREFIX/compose.nobuild.yaml" \
+python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.yaml" "$PREFIX/compose.nobuild.yaml" \
   "PREFIX=$PREFIX" \
   "APP=$APP" \
   "CONFIG_DIR=$CONFIG_DIR" \
@@ -536,8 +566,12 @@ python3 "$SELF_DIR/lib_env.py" render "$SELF_DIR/docker/compose.nobuild.yaml" "$
   "PROJECT=$PROJECT" \
   "CONTAINER=$CONTAINER"
 chmod 640 "$PREFIX/compose.nobuild.yaml"
-docker compose -f "$COMPOSE" --project-name "$PROJECT" config >/dev/null \
-  || die "生成的 compose.yaml 不合法（${COMPOSE}）"
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  docker compose -f "$COMPOSE" --project-name "$PROJECT" config >/dev/null \
+    || die "生成的 compose.yaml 不合法（${COMPOSE}）"
+else
+  warn "跳过 docker compose config 校验（宿主机未安装 docker compose）"
+fi
 info "$COMPOSE"
 
 # ── 5. 构建 + 启动 ──────────────────────────────────────────────────────────
@@ -581,6 +615,10 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
         cp -p "$PRE_UPGRADE_ENV" "$ENV_FILE" 2>/dev/null || true
         chmod 600 "$ENV_FILE" 2>/dev/null || true
       fi
+      if [ -n "$PRE_UPGRADE_KEY" ] && [ -f "$PRE_UPGRADE_KEY" ]; then
+        cp -p "$PRE_UPGRADE_KEY" "$PREFIX/api-key.txt" 2>/dev/null || true
+        chmod 600 "$PREFIX/api-key.txt" 2>/dev/null || true
+      fi
       if [ -n "$PRE_UPGRADE_COMPOSE" ] && [ -f "$PRE_UPGRADE_COMPOSE" ]; then
         cp -p "$PRE_UPGRADE_COMPOSE" "$COMPOSE" 2>/dev/null || true
         chmod 640 "$COMPOSE" 2>/dev/null || true
@@ -606,8 +644,10 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
   info "健康检查通过：$HEALTH_URL"
   HC=$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null || echo unknown)
   info "容器 $CONTAINER · $(docker inspect -f '{{.State.Status}}' "$CONTAINER") · health=$HC"
+  archive_legacy_envs
 else
   info "跳过健康检查（构建/启动未执行）"
+  archive_legacy_envs
 fi
 
 # ── 7. 结果 ─────────────────────────────────────────────────────────────────
@@ -650,7 +690,7 @@ INFO_EOF
 chmod 600 "$PREFIX/部署信息.txt"
 
 printf '\n%s┌────────────────────────────────────────────────────────────┐%s\n' "$c_ok" "$c_0"
-if [ "$DOCKER_OK" = "1" ]; then
+if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
   printf '%s│%s 装好了：%s\n' "$c_ok" "$c_0" "$MODE_NAME"
 else
   printf '%s│%s 文件已摆好（容器未启动）：%s\n' "$c_ok" "$c_0" "$MODE_NAME"

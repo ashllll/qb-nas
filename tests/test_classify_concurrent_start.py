@@ -5,10 +5,9 @@ P1-6: 同步循环优化测试
 修复: 使用 asyncio.gather 并发执行 classification_started
 """
 
-import asyncio
 import pytest
 from magnet_harvester.pipeline import HarvestPipeline
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.bus import MessageBus
 from magnet_harvester.models import MagnetItem, TaskStatus
 
@@ -64,44 +63,42 @@ def make_item(hash_val: str) -> MagnetItem:
 
 
 @pytest.mark.asyncio
-async def test_classify_start_is_concurrent():
-    """验证 5 个 item 的 classification_started 是并发执行的"""
+async def test_classify_start_is_batched():
+    """验证 5 个 item 通过单次 started_many / classified_many 批量提交，无逐条串行开销。"""
     store = InMemoryItemStore()
     bus = MessageBus()
 
-    active = 0
-    max_active = 0
-    lock = asyncio.Lock()
-
     class TrackedTransitions:
-        def __init__(self, store, bus):
-            self._store = store
-            self._bus = bus
+        def __init__(self):
+            self.started_batches: list[list[str]] = []
+            self.classified_batches: list[list[str]] = []
+            self.failed_batches: list[list[str]] = []
 
-        async def started(self, hash_key: str):
-            nonlocal active, max_active
-            async with lock:
-                active += 1
-                max_active = max(max_active, active)
-            await asyncio.sleep(0.05)
-            async with lock:
-                active -= 1
-            return True
+        async def started_many(self, hashes):
+            self.started_batches.append(list(hashes))
+            return [make_item(h) for h in hashes]
 
-        async def classified(self, hash_key: str, result: dict):
-            pass
+        async def classified_many(self, pairs):
+            self.classified_batches.append([h for h, _ in pairs])
+            return [make_item(h) for h, _ in pairs]
+
+        async def failed_many(self, hashes, error_msg: str):
+            self.failed_batches.append(list(hashes))
+            return []
 
     pipeline = HarvestPipeline(
         crawler=FakeCrawler(),
         classifier=FakeClassifier(),
         qbit=FakeQBit(),
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
-    # 替换 transitions
-    pipeline._classification = TrackedTransitions(store, bus)
+    tracked = TrackedTransitions()
+    pipeline._classification = tracked
 
     items = [make_item(f"hash{i}") for i in range(5)]
     await pipeline._stream_classify(items)
 
-    assert max_active > 1, f"classification_started 应并发执行，实际最大并发 {max_active}"
+    assert tracked.started_batches == [[f"hash{i}" for i in range(5)]]
+    assert tracked.classified_batches == [[f"hash{i}" for i in range(5)]]
+    assert tracked.failed_batches == []

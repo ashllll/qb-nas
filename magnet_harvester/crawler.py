@@ -17,10 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass
 from typing import Any, AsyncGenerator, List, Protocol, Set
 
 from magnet_harvester.config import CrawlerConfig, read_secret, settings
@@ -85,39 +85,6 @@ def filter_resolution_items(items: List[dict], allowed: tuple = ()) -> List[dict
     return _filter_resolution_items(items, allowed=allowed)
 
 
-class BrowserCookieProvider(Protocol):
-    def browser_cookies(self) -> list[dict]: ...
-
-
-@dataclass
-class _WalkerPage:
-    url: str
-    success: bool
-    html: str = ""
-    via: str = "http"
-    status: int = 0
-    elapsed_ms: int = 0
-    reason: str | None = None
-    message: str = ""
-    detail_links: int = 0
-    is_root: bool = False
-
-    @classmethod
-    def from_walker_event(cls, item: dict[str, Any]) -> "_WalkerPage":
-        return cls(
-            url=str(item.get("url", "")),
-            success=bool(item.get("success", False)),
-            html=str(item.get("html", "")),
-            via=str(item.get("via", "http")),
-            status=int(item.get("status", 0) or 0),
-            elapsed_ms=int(item.get("elapsed_ms", 0) or 0),
-            reason=item.get("reason"),
-            message=str(item.get("message", "")),
-            detail_links=int(item.get("detail_links", 0) or 0),
-            is_root=bool(item.get("is_root", False)),
-        )
-
-
 class MagnetCrawler:
     """爬虫入口 — HTTP 优先的取页引擎。
 
@@ -131,7 +98,7 @@ class MagnetCrawler:
         self,
         config: CrawlerConfig | None = None,
         target_admission: CrawlTargetAdmission | None = None,
-        site_auth: BrowserCookieProvider | None = None,
+        site_auth: SiteAuth | None = None,
         fetcher: PageFetcher | None = None,
     ):
         self._config = config if config is not None else settings.crawler
@@ -306,28 +273,29 @@ class MagnetCrawler:
                 {"type": "progress", "msg": "正在取页...", "url": root_url, "depth": depth}
             )
             walker = self._build_walker(root_url, depth)
-            async for item in walker.stream():
-                if item.get("kind") != "page":
-                    continue
-                page = _WalkerPage.from_walker_event(item)
-                try:
-                    await self._handle_walker_page(
-                        page=page,
-                        root_url=root_url,
-                        events=events,
-                        seen=seen,
-                    )
-                except Exception as exc:
-                    metrics.note_error(FailureReason.PARSE_ERROR.value)
-                    log.exception("处理页面结果失败: %s", page.url or root_url)
-                    await events.put(
-                        {
-                            "type": "error",
-                            "msg": str(exc),
-                            "url": page.url or root_url,
-                            "reason": FailureReason.PARSE_ERROR.value,
-                        }
-                    )
+            async with contextlib.aclosing(walker.stream()) as stream:
+                async for item in stream:
+                    if item.get("kind") != "page":
+                        continue
+                    try:
+                        await self._handle_walker_page(
+                            page=item,
+                            root_url=root_url,
+                            events=events,
+                            seen=seen,
+                        )
+                    except Exception as exc:
+                        metrics.note_error(FailureReason.PARSE_ERROR.value)
+                        err_url = str(item.get("url") or root_url)
+                        log.exception("处理页面结果失败: %s", err_url)
+                        await events.put(
+                            {
+                                "type": "error",
+                                "msg": str(exc),
+                                "url": err_url,
+                                "reason": FailureReason.PARSE_ERROR.value,
+                            }
+                        )
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -356,43 +324,47 @@ class MagnetCrawler:
 
     async def _handle_walker_page(
         self,
-        page: _WalkerPage,
+        page: dict[str, Any],
         root_url: str,
         events: asyncio.Queue[dict | None],
         seen: Set[str],
     ) -> None:
         metrics = self._current_metrics()
         metrics.pages_crawled += 1
-        page_url = page.url or root_url
-        metrics.browser_used = metrics.browser_used or page.via == "browser"
+        page_url = str(page.get("url") or root_url)
+        via = str(page.get("via") or "http")
+        reason_val = page.get("reason")
+        metrics.browser_used = metrics.browser_used or via == "browser"
         row: dict[str, Any] = {
             "url": page_url,
-            "via": page.via,
-            "status": page.status,
-            "ms": page.elapsed_ms,
+            "via": via,
+            "status": int(page.get("status") or 0),
+            "ms": int(page.get("elapsed_ms") or 0),
             "magnets": 0,
-            "reason": page.reason,
+            "reason": reason_val,
         }
         metrics.pages.append(row)
 
-        if not page.success:
-            reason = page.reason or FailureReason.HTTP_ERROR.value
+        if not bool(page.get("success", False)):
+            reason = reason_val or FailureReason.HTTP_ERROR.value
             metrics.note_error(reason)
             await events.put(
                 {
                     "type": "error",
-                    "msg": page.message or "页面取回失败",
+                    "msg": str(page.get("message") or "页面取回失败"),
                     "url": page_url,
                     "reason": reason,
                 }
             )
             return
 
-        items = await asyncio.to_thread(
-            self._extract_page_items,
-            page.html,
-            source_url=root_url,
-            detail_url=page_url,
+        html = str(page.get("html") or "")
+        items = (
+            await asyncio.to_thread(
+                self._extract_page_items, html, source_url=root_url, detail_url=page_url
+            )
+            if len(html) >= 65536
+            else self._extract_page_items(html, source_url=root_url, detail_url=page_url)
         )
         new_count = 0
         for item in items:
@@ -410,9 +382,9 @@ class MagnetCrawler:
             await events.put({"type": "found", "item": item})
 
         row["magnets"] = new_count
-        is_root_page = page.is_root or page_url == root_url
-        if not items and not (is_root_page and page.detail_links):
-            # 根页本身常常只是列表页，没有磁力不算失败；详情页没有磁力才是。
+        is_root_page = bool(page.get("is_root", False)) or page_url == root_url
+        detail_links = int(page.get("detail_links") or 0)
+        if not items and not (is_root_page and detail_links):
             metrics.note_error(FailureReason.NO_MAGNET.value)
             row["reason"] = FailureReason.NO_MAGNET.value
             await events.put(
@@ -425,8 +397,6 @@ class MagnetCrawler:
             )
 
         if new_count:
-            # progress 只背轻量字段：整轮读数在 done 里给一次，
-            # 否则 50 页就是 50 份越来越长的 metrics 在队列里排队。
             await events.put(
                 {
                     "type": "progress",

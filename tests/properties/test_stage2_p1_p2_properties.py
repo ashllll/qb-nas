@@ -48,7 +48,7 @@ from magnet_harvester.services.trackers import (
     TrackerService,
     parse_trackers,
 )
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore, SQLiteItemStore
+from magnet_harvester.store import InMemoryItemStore, SQLiteItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DownloadTransitions
 from magnet_harvester.utils import auth as auth_mod
 from magnet_harvester.utils.atomic_io import atomic_update_env_file
@@ -200,7 +200,7 @@ def test_p1_4_sqlite_database_pragmas_and_shared_ownership_invariant() -> None:
                         == "wal"
                     )
 
-                store = AsyncItemStore(SQLiteItemStore(db_path, db=shared_db))
+                store = SQLiteItemStore(db_path, db=shared_db)
                 jobs = JobStore(db_path, db=shared_db)
                 client = Aria2BridgeClient(
                     Aria2Config(
@@ -218,52 +218,16 @@ def test_p1_4_sqlite_database_pragmas_and_shared_ownership_invariant() -> None:
                 # 热替换关闭旧客户端绝不得销毁共享引擎！
                 await client.close()
                 assert await store.get(h) is not None
-                first = await jobs.a_record_event(
+                first = await jobs.record_event(
                     event_id="ev-1", kind="magnet", value_hash="vh1", status="accepted", item_id=h
                 )
-                second = await jobs.a_record_event(
+                second = await jobs.record_event(
                     event_id="ev-1", kind="magnet", value_hash="vh2", status="rejected", item_id=""
                 )
                 assert second.status == first.status == "accepted"
                 assert second.value_hash == "vh1"
             finally:
                 await shared_db.dispose()
-
-    asyncio.run(_run())
-
-
-@settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(
-    hashes=st.lists(
-        st.text(alphabet="0123456789abcdef", min_size=40, max_size=40),
-        min_size=1,
-        max_size=12,
-        unique=True,
-    ),
-    prefix_len=st.integers(min_value=1, max_value=12),
-)
-def test_p1_4_sqlite_prefix_range_query_matches_exact_prefix_set_property(
-    hashes: list[str],
-    prefix_len: int,
-) -> None:
-    async def _run() -> None:
-        with tempfile.TemporaryDirectory() as td:
-            db = SQLiteDatabase(Path(td) / "p.db")
-            try:
-                store = AsyncItemStore(SQLiteItemStore(Path(td) / "p.db", db=db))
-                for h in hashes:
-                    await store.add(
-                        MagnetItem(hash=h, name=h[:8], magnet=f"magnet:?xt=urn:btih:{h}")
-                    )
-                prefix = hashes[0][:prefix_len]
-                expected = {h for h in hashes if h.lower().startswith(prefix.lower())}
-                got = set(await store.get_hashes_by_prefix(prefix))
-                assert got == expected
-                # 大小写无关也能命中
-                got_upper = set(await store.get_hashes_by_prefix(prefix.upper()))
-                assert got_upper == expected
-            finally:
-                await db.dispose()
 
     asyncio.run(_run())
 
@@ -279,7 +243,7 @@ def test_p1_5_optimistic_lock_version_increments_and_rejects_stale_cas_property(
     updates: int,
 ) -> None:
     async def _run() -> None:
-        store = AsyncItemStore(InMemoryItemStore())
+        store = InMemoryItemStore()
         h = "b" * 40
         await store.add(MagnetItem(hash=h, name="vtest", magnet=f"magnet:?xt=urn:btih:{h}"))
         for step in range(updates):
@@ -304,7 +268,7 @@ def test_p1_5_recover_interrupted_recovers_classifying_and_preserves_adding_erro
     classifying_n: int,
 ) -> None:
     async def _run() -> None:
-        store = AsyncItemStore(InMemoryItemStore())
+        store = InMemoryItemStore()
         downloads = DownloadTransitions(store=store, bus=NullBus())
         adding_hashes = [f"1{i:039x}" for i in range(adding_n)]
         classifying_hashes = [f"2{i:039x}" for i in range(classifying_n)]
@@ -344,7 +308,7 @@ def test_p1_5_manually_classified_locks_category_and_sets_safe_save_path_propert
     category: str,
 ) -> None:
     async def _run() -> None:
-        store = AsyncItemStore(InMemoryItemStore())
+        store = InMemoryItemStore()
         cls_t = ClassificationTransitions(store=store, bus=NullBus())
         h = "c" * 40
         await store.add(MagnetItem(hash=h, name="demo", magnet=f"magnet:?xt=urn:btih:{h}"))

@@ -1,64 +1,60 @@
+"""验证 SQLiteItemStore 原生异步查询与内存库零线程直连语义。"""
+
 from __future__ import annotations
 
-import asyncio
-import threading
 
 import pytest
 
-from magnet_harvester.store import AsyncItemStore
-
-
-class BlockingStore:
-    blocks_event_loop = True
-
-    def __init__(self):
-        self.started = threading.Event()
-        self.release = threading.Event()
-
-    def get(self, key: str) -> str:
-        self.started.set()
-        self.release.wait(timeout=1)
-        return key
-
-
-class InlineStore:
-    def __init__(self):
-        self.thread_id: int | None = None
-
-    def get(self, key: str) -> str:
-        self.thread_id = threading.get_ident()
-        return key
+from magnet_harvester.models import MagnetItem
+from magnet_harvester.store import InMemoryItemStore, SQLiteItemStore
 
 
 @pytest.mark.asyncio
-async def test_blocking_store_call_does_not_stop_event_loop():
-    backend = BlockingStore()
-    store = AsyncItemStore(backend)
-    task = asyncio.create_task(store.get("item"))
-
-    started_at = asyncio.get_running_loop().time()
-    await asyncio.to_thread(backend.started.wait, 0.2)
-    await asyncio.sleep(0)
-    assert asyncio.get_running_loop().time() - started_at < 0.2
-    backend.release.set()
-
-    assert await task == "item"
-
-
-@pytest.mark.asyncio
-async def test_in_memory_style_store_stays_on_calling_thread():
-    backend = InlineStore()
-    store = AsyncItemStore(backend)
-
-    assert await store.get("item") == "item"
-    assert backend.thread_id == threading.get_ident()
+async def test_sqlite_store_async_operations_work_natively(tmp_path):
+    store = SQLiteItemStore(tmp_path / "async_ops.db")
+    try:
+        item = MagnetItem(
+            hash="A" * 40, name="AsyncMovie.2160p", magnet="magnet:?xt=urn:btih:" + "A" * 40
+        )
+        assert await store.add(item) is True
+        assert await store.count() == 1
+        loaded = await store.get("A" * 40)
+        assert loaded is not None and loaded.name == "AsyncMovie.2160p"
+    finally:
+        await store.close()
 
 
 @pytest.mark.asyncio
-async def test_count_is_part_of_the_typed_async_interface():
-    class CountBackend:
-        count = 3
+async def test_inmemory_store_uses_zero_thread_sqlite_and_survives_queries():
+    store = InMemoryItemStore()
+    try:
+        item = MagnetItem(
+            hash="B" * 40, name="MemoryMovie.4K", magnet="magnet:?xt=urn:btih:" + "B" * 40
+        )
+        assert await store.add(item) is True
+        assert await store.count() == 1
+        assert (await store.search("MemoryMovie"))[0].hash == "B" * 40
+    finally:
+        await store.close()
 
-    store = AsyncItemStore(CountBackend())
 
-    assert await store.count() == 3
+@pytest.mark.asyncio
+async def test_sqlite_store_batch_add_and_update_single_tx(tmp_path):
+    store = SQLiteItemStore(tmp_path / "batch.db")
+    try:
+        items = [
+            MagnetItem(
+                hash=f"{i:040x}".upper(), name=f"Batch.{i}", magnet=f"magnet:?xt=urn:btih:{i:040x}"
+            )
+            for i in range(25)
+        ]
+        added = await store.add_many(items)
+        assert len(added) == 25
+        assert await store.add_many(items) == []
+        updated = await store.update_many([(it.hash, {"category": "电影"}) for it in items])
+        assert len(updated) == 25
+        assert await store.category_exists("电影") is True
+        assert await store.category_exists("不存在") is False
+        assert "电影" in await store.distinct_categories()
+    finally:
+        await store.close()

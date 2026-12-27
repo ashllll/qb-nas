@@ -41,20 +41,29 @@ def validate_no_ctrl(value: str, label: str = "value") -> str:
     return value
 
 
-def render_template(template_text: str, mapping: dict[str, str]) -> str:
-    """单遍安全替换白名单 ``@@KEY@@`` 占位符；替换值不会二次展开。"""
+def render_template(
+    template_text: str, mapping: dict[str, str], *, escape_dollars: bool = False
+) -> str:
+    """单遍安全替换白名单 ``@@KEY@@`` 占位符；替换值不会二次展开。
+
+    ``escape_dollars=True`` 供 Compose YAML 使用：仅转义替换值中的 ``$`` → ``$$``，
+    避免路径或参数含 ``$`` 被 docker compose 插值误解析，同时不触碰模板原有 ``$$``。
+    """
     for key, val in mapping.items():
         validate_no_ctrl(val, key)
 
     def _replace(match: re.Match[str]) -> str:
         name = match.group(1)
-        return mapping[name] if name in mapping else match.group(0)
+        if name not in mapping:
+            return match.group(0)
+        val = mapping[name]
+        return val.replace("$", "$$") if escape_dollars else val
 
     return _PLACEHOLDER_RE.sub(_replace, template_text)
 
 
-_SINGLE_QUOTED_VALUE = re.compile(r"^'((?:\\.|[^'\\])*)'", re.DOTALL)
-_DOUBLE_QUOTED_VALUE = re.compile(r'^"((?:\\.|[^"\\])*)"', re.DOTALL)
+_SINGLE_QUOTED_VALUE = re.compile(r"^'((?:\\.|[^'\\])*)'(?:\s+#.*)?$", re.DOTALL)
+_DOUBLE_QUOTED_VALUE = re.compile(r'^"((?:\\.|[^"\\])*)"(?:\s+#.*)?$', re.DOTALL)
 _SINGLE_QUOTE_ESCAPES = re.compile(r"\\([\\'])")
 _DOUBLE_QUOTE_ESCAPES = re.compile(r"\\([\\'\"abfnrtv])")
 
@@ -109,12 +118,15 @@ def format_dotenv_value(value: str) -> str:
 
 def _cli(argv: list[str]) -> int:
     if len(argv) < 2:
-        print("usage: lib_env.py <render|get|get-first-nonempty|format|validate>", file=sys.stderr)
+        print(
+            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|format|validate>",
+            file=sys.stderr,
+        )
         return 2
     cmd = argv[1]
-    if cmd == "render":
+    if cmd in {"render", "render-compose"}:
         if len(argv) < 4:
-            print("usage: lib_env.py render <template> <output> [KEY=VAL ...]", file=sys.stderr)
+            print(f"usage: lib_env.py {cmd} <template> <output> [KEY=VAL ...]", file=sys.stderr)
             return 2
         tpl_path = Path(argv[2])
         out_path = Path(argv[3])
@@ -125,7 +137,11 @@ def _cli(argv: list[str]) -> int:
                 return 2
             k, v = pair.split("=", 1)
             mapping[k] = v
-        rendered = render_template(tpl_path.read_text(encoding="utf-8"), mapping)
+        rendered = render_template(
+            tpl_path.read_text(encoding="utf-8"),
+            mapping,
+            escape_dollars=(cmd == "render-compose"),
+        )
         out_path.write_text(rendered, encoding="utf-8")
         return 0
 
