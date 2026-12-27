@@ -12,7 +12,7 @@ from magnet_harvester.bus import MessageBus
 from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from magnet_harvester.services.user_actions import UserActionExecutor
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 
 
 class FakePipeline:
@@ -107,7 +107,7 @@ class FakeTaskManager:
 
 
 def _action_dependencies(store, bus):
-    async_store = AsyncItemStore(store)
+    async_store = store
     return (
         async_store,
         DiscoveryTransitions(store=async_store, bus=bus),
@@ -296,7 +296,7 @@ def test_download_all_unsubmittable_returns_skipped_without_spawning():
 
 
 def test_download_normalizes_hash_aliases_and_deduplicates_before_precheck():
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     bus = MessageBus()
     pipeline = RecordingDownloadPipeline()
     task_manager = FakeTaskManager()

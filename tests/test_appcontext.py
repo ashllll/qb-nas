@@ -13,7 +13,7 @@ from fastapi import FastAPI, Depends
 
 from tests.fixtures import asgi_client
 
-from magnet_harvester.store import AsyncItemStore, FakeStore
+from magnet_harvester.store import FakeStore
 from magnet_harvester.bus import NullBus
 from magnet_harvester.models import MagnetItem
 from magnet_harvester.context.app_context import AppContext, CoreServices, QBitRuntime, get_context
@@ -27,7 +27,7 @@ def _make_test_context() -> AppContext:
     from magnet_harvester.config import Aria2Config, CrawlerConfig
     from magnet_harvester.pipeline import HarvestPipeline
 
-    store = AsyncItemStore(FakeStore())
+    store = FakeStore()
     bus = NullBus()
     cfg = CrawlerConfig(headless=True, timeout=5)
     crawler = MagnetCrawler(config=cfg)

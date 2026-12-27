@@ -12,7 +12,7 @@ import pytest
 
 from magnet_harvester.models import MagnetItem
 from magnet_harvester.services.item_queries import ItemQueryExecutor
-from magnet_harvester.store import AsyncItemStore, FakeStore
+from magnet_harvester.store import FakeStore
 from magnet_harvester.bus import NullBus
 from magnet_harvester.services.user_actions import UserActionExecutor
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
@@ -65,7 +65,7 @@ class FakeTaskManager:
 
 def _make_executor(store=None, pipeline=None, tasks=None, stats=None):
     store = store or FakeStore()
-    async_store = AsyncItemStore(store)
+    async_store = store
     pipeline = pipeline or FakePipeline()
     tasks = tasks or FakeTaskManager()
     bus = NullBus()
@@ -82,10 +82,10 @@ def _make_executor(store=None, pipeline=None, tasks=None, stats=None):
 @pytest.mark.asyncio
 async def test_page_items_returns_api_payload_shape():
     store = FakeStore()
-    store.add(MagnetItem(hash="A", name="Alpha", magnet="m:?xt=urn:btih:A", category="电影"))
-    store.add(MagnetItem(hash="B", name="Beta", magnet="m:?xt=urn:btih:B", category="电视剧"))
+    await store.add(MagnetItem(hash="A", name="Alpha", magnet="m:?xt=urn:btih:A", category="电影"))
+    await store.add(MagnetItem(hash="B", name="Beta", magnet="m:?xt=urn:btih:B", category="电视剧"))
 
-    queries = ItemQueryExecutor(store=AsyncItemStore(store))
+    queries = ItemQueryExecutor(store=store)
     result = await queries.page_items(limit=1, offset=1)
 
     assert result["total"] == 2
@@ -98,9 +98,9 @@ async def test_page_items_returns_api_payload_shape():
 @pytest.mark.asyncio
 async def test_page_items_normalizes_internal_pagination_boundaries():
     store = FakeStore()
-    store.add(MagnetItem(hash="A", name="Alpha", magnet="m:?xt=urn:btih:A", category="电影"))
+    await store.add(MagnetItem(hash="A", name="Alpha", magnet="m:?xt=urn:btih:A", category="电影"))
 
-    queries = ItemQueryExecutor(store=AsyncItemStore(store))
+    queries = ItemQueryExecutor(store=store)
     result = await queries.page_items(limit=-1, offset=-1)
 
     assert result["total"] == 1
@@ -112,10 +112,10 @@ async def test_page_items_normalizes_internal_pagination_boundaries():
 @pytest.mark.asyncio
 async def test_search_items():
     store = FakeStore()
-    store.add(MagnetItem(hash="A", name="Alpha Movie", magnet="m:?xt=urn:btih:A"))
-    store.add(MagnetItem(hash="B", name="Beta Show", magnet="m:?xt=urn:btih:B"))
+    await store.add(MagnetItem(hash="A", name="Alpha Movie", magnet="m:?xt=urn:btih:A"))
+    await store.add(MagnetItem(hash="B", name="Beta Show", magnet="m:?xt=urn:btih:B"))
 
-    queries = ItemQueryExecutor(store=AsyncItemStore(store))
+    queries = ItemQueryExecutor(store=store)
     result = await queries.search_items(query="alpha")
 
     assert result["count"] == 1
@@ -156,8 +156,8 @@ async def test_add_to_queue():
     tasks = FakeTaskManager()
     store = FakeStore()
     # 预检只受理 store 中 pending/error 状态的条目
-    store.add(MagnetItem(hash="A", name="a", magnet="m:?xt=urn:btih:A"))
-    store.add(MagnetItem(hash="B", name="b", magnet="m:?xt=urn:btih:B"))
+    await store.add(MagnetItem(hash="A", name="a", magnet="m:?xt=urn:btih:A"))
+    await store.add(MagnetItem(hash="B", name="b", magnet="m:?xt=urn:btih:B"))
     actions = _make_executor(store=store, pipeline=pipeline, tasks=tasks)
     result = await actions.download(["A", "B"], task_name="download_batch")
     await asyncio.sleep(0)
@@ -176,7 +176,7 @@ async def test_ingest_schedules_download_through_managed_action_path():
     store = FakeStore()
     # 真实链路中 pipeline.ingest 会把条目写入 store（classified → pending）；
     # 这里预置等价状态，验证 download 经预检后被调度
-    store.add(MagnetItem(hash="CLIP", name="Clipboard", magnet="magnet:?xt=urn:btih:CLIP"))
+    await store.add(MagnetItem(hash="CLIP", name="Clipboard", magnet="magnet:?xt=urn:btih:CLIP"))
     actions = _make_executor(store=store, pipeline=pipeline, tasks=tasks)
     item = MagnetItem(hash="CLIP", name="Clipboard", magnet="magnet:?xt=urn:btih:CLIP")
 
@@ -189,30 +189,33 @@ async def test_ingest_schedules_download_through_managed_action_path():
     assert tasks.calls == ["clipboard_download"]
 
 
-def test_manually_reclassify():
+@pytest.mark.asyncio
+async def test_manually_reclassify():
     store = FakeStore()
-    store.add(
+    await store.add(
         MagnetItem(
             hash="ABCDEF123456", name="Test", magnet="m:?xt=urn:btih:ABCDEF123456", category="电影"
         )
     )
 
-    actions = _make_executor(store=store)
-    result = asyncio.run(actions.manually_reclassify("ABCDEF12", "电视剧"))
+    transitions = ClassificationTransitions(store=store, bus=NullBus())
+    ok = await transitions.manually_classified("ABCDEF123456", "电视剧")
 
-    assert result["status"] == "ok"
-    assert store.get("ABCDEF123456").category == "电视剧"
+    assert ok is True
+    saved = await store.get("ABCDEF123456")
+    assert saved is not None and saved.category == "电视剧"
 
 
-def test_clear_all():
+@pytest.mark.asyncio
+async def test_clear_all():
     store = FakeStore()
-    store.add(MagnetItem(hash="A", name="a", magnet="m:?xt=urn:btih:A"))
+    await store.add(MagnetItem(hash="A", name="a", magnet="m:?xt=urn:btih:A"))
 
     actions = _make_executor(store=store)
-    result = asyncio.run(actions.clear_items())
+    result = await actions.clear_items()
 
     assert result["status"] == "cleared"
-    assert store.count == 0
+    assert await store.count() == 0
 
 
 if __name__ == "__main__":

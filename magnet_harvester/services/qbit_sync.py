@@ -5,48 +5,29 @@ QBitSyncLoop — background polling service for download-center (aria2 bridge) s
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import random
 from dataclasses import dataclass
-from typing import Protocol
-
-from tenacity import AsyncRetrying, retry_if_exception_type, wait_exponential_jitter
+from typing import TYPE_CHECKING
 
 from magnet_harvester.bus import MessageBus
-from magnet_harvester.context.app_context import BackgroundTaskSpawner
 from magnet_harvester.store import ItemStore
 from magnet_harvester.transitions import DownloadTransitions
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 
+if TYPE_CHECKING:
+    from magnet_harvester.aria2_client import Aria2BridgeClient
+
 log = logging.getLogger(__name__)
 
-# 每轮取多少条做对账。分页 + 游标让 50k 活跃条目也不会每轮从头重扫，
-# 单轮 60s 超时只跳过本页剩余，下一轮从断点继续。
 _SYNC_PAGE_SIZE = 2000
-
-
-class QBitSyncClient(Protocol):
-    async def poll_torrent_snapshot(self) -> dict: ...
-    async def poll_torrent_snapshot_with_removed(self) -> tuple[dict, set[str]]: ...
-    def take_recently_removed(self) -> set[str]: ...
-
-
-class _SyncRoundFailed(Exception):
-    """内部信号：通知 tenacity 当前轮次同步失败并触发退避重试。"""
-
-
-class _SyncWakeReset(Exception):
-    """内部信号：热替换客户端或停止信号唤醒，跳出当前退避上下文。"""
 
 
 @dataclass
 class SyncBackoffPolicy:
-    """Tracks qB sync retry delay after consecutive poll failures.
-
-    使用数学上界钳制（并与 tenacity.wait_exponential_jitter 语义对齐），
-    杜绝连续失败 1024+ 次时 2**failures 转 float 引发 OverflowError。
-    """
+    """指数退避 + 抖动策略（使用 math.ldexp 数学钳制，杜绝连续失败 1024+ 次溢出）。"""
 
     base_delay: float
     max_delay: float
@@ -63,10 +44,7 @@ class SyncBackoffPolicy:
         if base >= cap:
             return cap
         max_exp = math.ceil(math.log2(cap / base))
-        if self.failures >= max_exp:
-            delay = cap
-        else:
-            delay = min(cap, math.ldexp(base, self.failures))
+        delay = cap if self.failures >= max_exp else min(cap, math.ldexp(base, self.failures))
         if self.jitter > 0.0:
             delay = min(cap, delay + random.uniform(0.0, self.jitter))
         return delay
@@ -89,13 +67,13 @@ class QBitSyncLoop:
 
     def __init__(
         self,
-        qbit_client: QBitSyncClient,
+        qbit_client: Aria2BridgeClient,
         store: ItemStore,
         bus: MessageBus,
         poll_interval: float = 2.0,
         max_failure_backoff: float = 30.0,
         jitter: float = 0.0,
-        task_manager: BackgroundTaskSpawner | None = None,
+        task_manager: BGTaskManager | None = None,
         downloads: DownloadTransitions | None = None,
     ):
         self._qbit = qbit_client
@@ -113,9 +91,8 @@ class QBitSyncLoop:
         self._lock = asyncio.Lock()
         self._downloads = downloads or DownloadTransitions(store=store, bus=bus)
         self._sync_cursor: str | None = None
-        # qB 的「本轮删除」只在这一轮返回；分页时被删的尾部条目可能不在当前页，
-        # 攒到它被翻到再消费，整轮走完（游标回 None）才清空。
         self._removed_pending: set[str] = set()
+        self._last_active_hashes: set[str] | None = None
 
     async def start(self):
         async with self._lock:
@@ -144,17 +121,17 @@ class QBitSyncLoop:
             except asyncio.CancelledError:
                 pass
 
-    async def replace_qbit_client(self, new_qbit: QBitSyncClient) -> None:
-        """Align future sync polls with a newly committed qB adapter and reset cross-endpoint state."""
+    async def replace_qbit_client(self, new_qbit: Aria2BridgeClient) -> None:
+        """热替换客户端后重置跨端点游标与退避计数并立刻唤醒下一轮。"""
         async with self._lock:
             self._qbit = new_qbit
             self._sync_cursor = None
             self._removed_pending.clear()
+            self._last_active_hashes = None
             self._backoff.record_success()
             self._wake_event.set()
 
     async def _wait_interruptible(self, delay: float) -> bool:
-        """等待 delay 秒；返回 True 表示被 stop 或 wake 事件提前打断。"""
         if self._stop_event.is_set() or self._wake_event.is_set():
             return True
         stop_wait = asyncio.create_task(self._stop_event.wait())
@@ -176,18 +153,13 @@ class QBitSyncLoop:
             await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
             raise
 
-    async def _tenacity_sleep(self, delay: float) -> None:
-        interrupted = await self._wait_interruptible(delay)
-        if interrupted:
-            raise _SyncWakeReset()
-
     async def _run(self):
         while not self._stop_event.is_set():
             if self._wake_event.is_set():
                 self._wake_event.clear()
             else:
                 try:
-                    interrupted = await self._wait_interruptible(self._backoff.base_delay)
+                    interrupted = await self._wait_interruptible(self._backoff.next_delay())
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -198,60 +170,38 @@ class QBitSyncLoop:
                 if interrupted and self._wake_event.is_set():
                     self._wake_event.clear()
 
-            retrying = AsyncRetrying(
-                wait=wait_exponential_jitter(
-                    multiplier=max(0.001, self._backoff.base_delay * 2.0),
-                    max=max(self._backoff.base_delay, self._backoff.max_delay),
-                    exp_base=2,
-                    jitter=self._backoff.jitter,
-                ),
-                retry=retry_if_exception_type(_SyncRoundFailed),
-                sleep=self._tenacity_sleep,
-                reraise=True,
-            )
+            async with self._lock:
+                qbit = self._qbit
+            store = self._store
+            if qbit is None:
+                log.warning("下载中心同步跳过：下载器客户端为 None（可能尚未配置）")
+                continue
+            if store is None:
+                log.error("下载中心同步跳过：store 为 None，数据持久化不可用")
+                continue
+
             try:
-                async for attempt in retrying:
-                    with attempt:
-                        if self._stop_event.is_set():
-                            break
-                        if self._wake_event.is_set():
-                            self._wake_event.clear()
-                            raise _SyncWakeReset()
-
-                        async with self._lock:
-                            qbit = self._qbit
-                        store = self._store
-                        if qbit is None:
-                            log.warning("下载中心同步跳过：下载器客户端为 None（可能尚未配置）")
-                            break
-                        if store is None:
-                            log.error("下载中心同步跳过：store 为 None，数据持久化不可用")
-                            break
-
-                        # 一轮里的任何异常都只影响这一轮：由 tenacity 驱动退避重试，
-                        # 绝不会因 2**failures 溢出或未捕获异常杀死后台同步循环。
-                        try:
-                            await self._sync_round(qbit, store)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            self._backoff.record_failure()
-                            log.exception("qB 状态同步轮次失败，按指数退避继续")
-                            raise _SyncRoundFailed() from exc
-                        else:
-                            self._backoff.record_success()
-            except _SyncWakeReset:
-                if self._stop_event.is_set():
-                    break
-                self._wake_event.clear()
+                await self._sync_round(qbit, store)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("qB 状态同步外层保护捕获意外异常，继续循环")
+                self._backoff.record_failure()
+                log.exception("qB 状态同步轮次失败，按指数退避继续")
+            else:
+                self._backoff.record_success()
 
-    async def _sync_round(self, qbit: QBitSyncClient, store: ItemStore) -> None:
-        snapshot, removed_hashes = await qbit.poll_torrent_snapshot_with_removed()
+    async def _sync_round(self, qbit: Aria2BridgeClient, store: ItemStore) -> None:
+        poll_fn = qbit.poll_torrent_snapshot_with_removed
+        try:
+            accepts_filter = "active_hashes" in inspect.signature(poll_fn).parameters
+        except (TypeError, ValueError):
+            accepts_filter = False
+        if accepts_filter:
+            snapshot, removed_hashes = await poll_fn(active_hashes=self._last_active_hashes)
+        else:
+            snapshot, removed_hashes = await poll_fn()
         self._removed_pending.update(str(hash_key).lower() for hash_key in removed_hashes)
+
         tracked_items = await store.list_for_sync(
             after_hash=self._sync_cursor,
             limit=_SYNC_PAGE_SIZE,
@@ -259,7 +209,12 @@ class QBitSyncLoop:
         if not tracked_items:
             self._sync_cursor = None
             self._removed_pending.clear()
+            self._last_active_hashes = set()
             return
+        if self._sync_cursor is None and len(tracked_items) < _SYNC_PAGE_SIZE:
+            self._last_active_hashes = {item.hash.lower() for item in tracked_items}
+        else:
+            self._last_active_hashes = None
 
         progress = _ReconcileProgress()
         try:
@@ -275,7 +230,6 @@ class QBitSyncLoop:
                 remaining,
             )
         finally:
-            # 页未满才算走完；页满/超时都从最后一条继续，避免尾部永远轮不到。
             page_exhausted = progress.processed >= len(tracked_items)
             self._sync_cursor = (
                 progress.last_hash
@@ -293,14 +247,15 @@ class QBitSyncLoop:
         removed_hashes: set[str],
         progress: _ReconcileProgress | None = None,
     ):
-        """逐条 reconcile tracked items，每次 reconcile 前后检查 stop 信号。"""
+        """批量对账 tracked items，先在内存跳过无变化项，每次写后检查 stop 信号。"""
         for item in tracked_items:
             if self._stop_event.is_set():
                 break
 
             hash_key = item.hash
-            torrent = snapshot.get(hash_key.lower())
-            is_removed = hash_key.lower() in removed_hashes
+            lower_h = hash_key.lower()
+            torrent = snapshot.get(lower_h)
+            is_removed = lower_h in removed_hashes
 
             handled = False
             try:
@@ -312,13 +267,9 @@ class QBitSyncLoop:
                 )
                 handled = True
             except Exception as e:
-                log.error(
-                    "reconcile_download_snapshot 失败 for %s: %s",
-                    hash_key,
-                    e,
-                )
-            if handled:
-                removed_hashes.discard(hash_key.lower())
+                log.error("reconcile_download_snapshot 失败 for %s: %s", hash_key, e)
+            if handled and is_removed:
+                removed_hashes.discard(lower_h)
 
             if progress is not None:
                 progress.processed += 1

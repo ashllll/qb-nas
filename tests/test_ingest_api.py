@@ -21,7 +21,7 @@ from magnet_harvester.jobs import CrawlJob, JobStatus, JobStore
 from magnet_harvester.models import TaskStatus
 from magnet_harvester.pipeline import HarvestPipeline
 from magnet_harvester.services.ingest import IngestService
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from tests.fixtures import asgi_client
 from tests.test_ingest_service import RecordingDownloader
@@ -65,7 +65,7 @@ class FakeStoreCount:
 
 
 def make_app(tmp_path, *, crawler=None, api_key=API_KEY):
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     bus = MessageBus()
     jobs = JobStore(tmp_path / "center.db")
     classifier = LocalClassifier()
@@ -249,9 +249,13 @@ def test_page_crawl_maps_executor_failure_to_503(tmp_path):
 
 
 def test_retry_reports_executor_failure_as_503(tmp_path):
+    import asyncio
+
     app, ctx = make_app(tmp_path)
-    ctx.app_services.ingest._jobs.create(
-        CrawlJob(job_id="job-done", url=ROOT_URL, status=JobStatus.done)
+    asyncio.run(
+        ctx.app_services.ingest._jobs.create(
+            CrawlJob(job_id="job-done", url=ROOT_URL, status=JobStatus.done)
+        )
     )
 
     with asgi_client(app) as client:

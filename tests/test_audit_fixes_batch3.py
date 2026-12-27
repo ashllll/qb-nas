@@ -28,7 +28,7 @@ from magnet_harvester.services.site_auth import build_browser_cookies
 from magnet_harvester.services.trackers import TrackerService
 from magnet_harvester.services.user_actions import UserActionExecutor
 from magnet_harvester.site_walker import MagnetPageWalker
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import (
     ClassificationTransitions,
     DiscoveryTransitions,
@@ -148,16 +148,18 @@ def test_prepare_redirect_request_strips_host_and_http2_pseudo_headers():
 def test_get_task_falls_back_to_ingest_job_and_items_rejects_synthetic_uncategorized(tmp_path):
     """BE-8 & BE-16: /api/tasks/{job_id} 查得到 Ingest 任务；/api/items?category=未分类 返回 422。"""
     raw_store = InMemoryItemStore()
-    raw_store.add(
-        MagnetItem(
-            hash="a" * 40,
-            name="NoCat 2160p",
-            magnet=f"magnet:?xt=urn:btih:{'a' * 40}",
-            category=None,
-            status=TaskStatus.pending,
+    asyncio.run(
+        raw_store.add(
+            MagnetItem(
+                hash="a" * 40,
+                name="NoCat 2160p",
+                magnet=f"magnet:?xt=urn:btih:{'a' * 40}",
+                category=None,
+                status=TaskStatus.pending,
+            )
         )
     )
-    store = AsyncItemStore(raw_store)
+    store = raw_store
     jobs = JobStore(tmp_path / "jobs.db")
     job = CrawlJob(
         job_id="job-fallback-1",
@@ -167,11 +169,11 @@ def test_get_task_falls_back_to_ingest_job_and_items_rejects_synthetic_uncategor
         status=JobStatus.done,
         source="ui",
     )
-    jobs.create(job)
+    asyncio.run(jobs.create(job))
 
     class StubIngest:
         async def get_job(self, job_id: str):
-            found = jobs.get(job_id)
+            found = await jobs.get(job_id)
             return found.as_dict() if found else None
 
     class EmptyBG:
@@ -205,7 +207,7 @@ def test_get_task_falls_back_to_ingest_job_and_items_rejects_synthetic_uncategor
 
         resp_uncat = client.get("/api/items", params={"category": "未分类"})
         assert resp_uncat.status_code == 422
-    jobs._db.dispose_sync()
+    asyncio.run(jobs.dispose())
 
 
 # ── BE-9: trackers singleflight cancel race ────────────────
@@ -253,7 +255,7 @@ async def test_tracker_singleflight_clears_slot_before_cancelling_inflight():
 
 async def test_ingest_preserves_added_counter_on_download_error_and_sanitizes_detail_url(tmp_path):
     """BE-12: 自动下载失败时仍计 added 与 first_item_ms；非 http(s) detail_url 被清洗为 None。"""
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     jobs = JobStore(tmp_path / "ingest.db")
     bus = NullBus()
     h = "b" * 40
@@ -299,11 +301,11 @@ async def test_ingest_preserves_added_counter_on_download_error_and_sanitizes_de
         status=JobStatus.queued,
         source="mac",
     )
-    jobs.create(job)
+    await jobs.create(job)
 
     await svc._run_job_inner("job-dl-fail")
 
-    saved_job = jobs.get("job-dl-fail")
+    saved_job = await jobs.get("job-dl-fail")
     assert saved_job is not None
     assert saved_job.status == JobStatus.error
     assert saved_job.found == 1
@@ -321,7 +323,7 @@ async def test_ingest_preserves_added_counter_on_download_error_and_sanitizes_de
 
 async def test_pipeline_stream_classify_rolls_back_omitted_items_and_normalizes_reclassify():
     """BE-13 & BE-15: 分类器漏回条目时从 classifying 回滚；reclassify 归一化大小写/base32 hash。"""
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     bus = NullBus()
     h1 = "C" * 40
     h2 = "D" * 40

@@ -1,4 +1,4 @@
-"""Local fallback classification rules — 本地规则引擎"""
+"""Local fallback classification rules — 本地规则引擎（单次 lower + 纯 CJK 规则跳过优化）"""
 
 from __future__ import annotations
 
@@ -7,9 +7,6 @@ from typing import List, Tuple
 
 from magnet_harvester.classifier.limits import clip_name
 
-# ═══════════════════════════════════════════════════
-# 分类规则（按优先级排列，先匹配先返回）
-# ═══════════════════════════════════════════════════
 LOCAL_RULES: List[Tuple[str, str]] = [
     # ── 综艺（在 E\d+ 之前，防止 Running.Man.E650 被误判为电视剧）──
     (r"综艺|真人秀|选秀|variety\s*show|reality\s*show|脱口秀|奇葩说|吐槽大会", "综艺"),
@@ -24,14 +21,13 @@ LOCAL_RULES: List[Tuple[str, str]] = [
     ),
     # ── 教程/学习 ──
     (r"\b(tutorial|course|udemy|lynda|pluralsight|coursera|教学|教程|培训)\b", "其他"),
-    # ── 动漫（在所有电视剧规则之前，含剧集+动漫源组合匹配）──
+    # ── 动漫（在所有电视剧规则之前）──
     (r"动漫|动画|anime\b|ova\b|oad\b|bangumi|番剧|国漫|日漫|剧场版|里番", "动漫"),
     (r"字幕组|[简繁日]体?字幕|[简繁]日双语", "动漫"),
     (
         r"\b(lolihouse|sakurato|hysub|littlebaka|reinforce|vcb-studio|mabors|ane|subsplease|dmhy|moozzi2|kamigami|jsum)\b",
         "动漫",
     ),
-    # 剧集格式 + 动漫源 → 动漫（防止被电视剧规则抢先匹配）
     (
         r"\.s\d{2,3}.*\.(?:cr|crunchyroll|b-global|baha|sentai|hidive|funimation|varyg|asw|scy|ember|kaleido|doki|horriblesubs|erai-raws)\b",
         "动漫",
@@ -61,7 +57,7 @@ LOCAL_RULES: List[Tuple[str, str]] = [
     (r"\bflac\b|\bmp3\b|\baac\b|\bwav\b|\bdff\b|\bdsd\b|\bape\b|\balac\b|\bogg\b|\bwma\b", "音乐"),
     (r"专辑|单曲|ost\b|soundtrack|album\b|hires|hi-?res|黑胶|无损|母带", "音乐"),
     (r"\.flac|\.mp3|\.aac|\.wav|\.dff|\.dsf|\.ape|\.alac|\.ogg", "音乐"),
-    # ── 电影：显式电影关键词或带发布源标记的电影格式 ──
+    # ── 电影 ──
     (r"电影|movie\b|filme?\b|片源|枪版|tc版|ts版|cam\b|hd-?tc", "电影"),
     (r"\b(19|20)\d{2}\b.*\b(blu-?ray|bdrip|web-?dl|webrip|hdrip|remux|dvdrip)\b", "电影"),
     # ── 图像/壁纸 ──
@@ -74,13 +70,29 @@ COMPILED_LOCAL_RULES: list[tuple[re.Pattern, str]] = [
 ]
 
 
+def _requires_non_ascii(pattern: str) -> bool:
+    """若规则每个顶层分支都包含非 ASCII 字符，纯 ASCII 标题无需扫描该正则。"""
+    branches = pattern.split("|")
+    return all(not b.isascii() for b in branches)
+
+
+# 预编译大小写敏感版本（针对已 lower() 的字符串，避免 Unicode IGNORECASE 开销）
+_FAST_LOCAL_RULES: list[tuple[re.Pattern, str, bool]] = [
+    (re.compile(pattern.lower()), category, _requires_non_ascii(pattern))
+    for pattern, category in LOCAL_RULES
+]
+
+
 def classify_local(name: str) -> str:
-    """使用本地规则分类，按优先级匹配（先类型校验并 clip_name 防超长输入正则退化）。"""
+    """使用本地规则分类，按优先级匹配。"""
     if not isinstance(name, str):
         return "其他"
-    safe_name = clip_name(name)
-    for pattern, cat in COMPILED_LOCAL_RULES:
-        if pattern.search(safe_name):
+    lowered = clip_name(name).lower()
+    is_ascii = lowered.isascii()
+    for pattern, cat, non_ascii_only in _FAST_LOCAL_RULES:
+        if is_ascii and non_ascii_only:
+            continue
+        if pattern.search(lowered):
             return cat
     return "其他"
 

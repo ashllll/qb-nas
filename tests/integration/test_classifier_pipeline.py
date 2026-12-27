@@ -6,7 +6,7 @@ import asyncio
 
 from magnet_harvester.classifier.local_classifier import LocalClassifier
 from magnet_harvester.models import MagnetItem
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.bus import NullBus
 from magnet_harvester.transitions import (
     ClassificationTransitions,
@@ -25,7 +25,7 @@ def test_real_classifier_categorizes_items():
     classifier = LocalClassifier()
     qbit = FakeQbit()
     bg_manager = BGTaskManager()
-    async_store = AsyncItemStore(store)
+    async_store = store
     crawler = FakeCrawler(
         items=[
             MagnetItem(
@@ -61,18 +61,18 @@ def test_real_classifier_categorizes_items():
     asyncio.set_event_loop(loop)
     try:
         loop.run_until_complete(pipeline.execute("https://example.com/", depth=1))
+        item1 = loop.run_until_complete(store.get("HASH001"))
+        item2 = loop.run_until_complete(store.get("HASH002"))
+        item3 = loop.run_until_complete(store.get("HASH003"))
     finally:
         loop.close()
 
-    item1 = store.get("HASH001")
     assert item1 is not None
     assert item1.category == "电影"
 
-    item2 = store.get("HASH002")
     assert item2 is not None
     assert item2.category == "电视剧"
 
-    item3 = store.get("HASH003")
     assert item3 is not None
     assert item3.category == "动漫"
 

@@ -1,8 +1,5 @@
 """
-MessageBus — 类型化事件总线（基于 Python 3.11 asyncio.TaskGroup 结构化并发）。
-
-接口: emit(event) — 异步 fan-out 到所有订阅者，超时或调用方取消自动级联取消零孤儿。
-适配器: NullBus — 测试用静默总线。
+MessageBus — 类型化事件总线（单订阅者零开销直调，多订阅者 Python 3.11 TaskGroup 结构化并发）。
 """
 
 from __future__ import annotations
@@ -29,6 +26,7 @@ class EventType(str, Enum):
     DOWNLOAD_RESULT = "download_result"
     ERROR = "error"
     STORE_CHANGED = "store_changed"
+    ITEMS_BATCH_CHANGED = "items_batch_changed"
     ITEMS_CLEARED = "items_cleared"
     ITEM_REMOVED = "item_removed"
     INGEST_RECEIVED = "ingest_received"
@@ -51,7 +49,7 @@ Subscriber = Callable[[Event], Coroutine[object, object, None]]
 
 
 class _EventDelivery:
-    """内部事件投递策略：Python 3.11 TaskGroup 结构化并发 + 每事件独立限流 + 超时取消。"""
+    """内部事件投递策略：单订阅者零 TaskGroup 直调，多订阅者有界结构化并发 + 超时取消。"""
 
     def __init__(self, timeout: float = 5.0, max_concurrent: int = 32):
         self._timeout = timeout
@@ -63,25 +61,27 @@ class _EventDelivery:
         event: Event,
         label: str = "event",
     ) -> None:
-        callback_list = list(callbacks)
+        callback_list = callbacks if isinstance(callbacks, list) else list(callbacks)
         if not callback_list:
             return
-
-        # 每事件独立并发限流，消除全局信号量被单一慢事件占满导致的跨事件级联超时
-        semaphore = asyncio.Semaphore(self._max_concurrent)
-
-        async def _throttled(cb: Subscriber) -> None:
-            async with semaphore:
-                await self._safe_call(cb, event)
-
         try:
             async with asyncio.timeout(self._timeout):
+                if len(callback_list) == 1:
+                    await self._safe_call(callback_list[0], event)
+                    await asyncio.sleep(0)
+                    return
+                semaphore = asyncio.Semaphore(self._max_concurrent)
+
+                async def _throttled(cb: Subscriber) -> None:
+                    async with semaphore:
+                        await self._safe_call(cb, event)
+
                 async with asyncio.TaskGroup() as tg:
                     for cb in callback_list:
                         tg.create_task(_throttled(cb), name=f"bus:{label}")
         except TimeoutError:
             log.warning(
-                "MessageBus: 订阅者处理超时（%.1fs），已由 TaskGroup 全部取消并回收",
+                "MessageBus: 订阅者处理超时（%.1fs），已取消并回收",
                 self._timeout,
             )
 
@@ -114,8 +114,15 @@ class MessageBus:
             ]
 
     async def emit(self, event: Event):
-        subscribers = list(self._global_subscribers)
-        subscribers.extend(self._subscribers.get(event.type, []))
+        specific = self._subscribers.get(event.type)
+        if not self._global_subscribers and not specific:
+            return
+        if not specific:
+            subscribers = list(self._global_subscribers)
+        elif not self._global_subscribers:
+            subscribers = list(specific)
+        else:
+            subscribers = [*self._global_subscribers, *specific]
         await self._delivery.deliver(subscribers, event, label=event.type.value)
 
 

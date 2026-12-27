@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from magnet_harvester.models import bucket_counts_from_by_status
 from magnet_harvester.store import ItemStore
 from magnet_harvester.utils.serializers import item_payload, item_summary
 
@@ -26,44 +25,24 @@ class ItemQueryExecutor:
         cursor: str | None = None,
     ) -> dict:
         limit = max(0, min(limit, 500))
-        offset = max(0, min(offset, 10000))  # 硬上限，防止大 offset 导致内存 DoS
-        query_page = getattr(self._store, "query_items_page", None)
-        if callable(query_page):
-            total, items, next_cursor, counts = await query_page(
-                category=category,
-                status=status,
-                status_bucket=status_bucket,
-                q=q,
-                limit=limit,
-                offset=offset,
-                order=order,
-                cursor=cursor,
-            )
-            return {
-                "total": total,
-                "limit": limit,
-                "offset": 0 if cursor is not None else offset,
-                "order": order,
-                "next_cursor": next_cursor,
-                "counts": counts,
-                "items": [item_payload(item) for item in items],
-            }
-
-        total, items = await self._store.count_and_page(
+        offset = max(0, min(offset, 10000))
+        total, items, next_cursor, counts = await self._store.query_items_page(
             category=category,
             status=status,
+            status_bucket=status_bucket,
+            q=q,
             limit=limit,
             offset=offset,
             order=order,
+            cursor=cursor,
         )
-        stats = await self._store.stats()
         return {
             "total": total,
             "limit": limit,
-            "offset": offset,
+            "offset": 0 if cursor is not None else offset,
             "order": order,
-            "next_cursor": None,
-            "counts": bucket_counts_from_by_status(stats.by_status),
+            "next_cursor": next_cursor,
+            "counts": counts,
             "items": [item_payload(item) for item in items],
         }
 

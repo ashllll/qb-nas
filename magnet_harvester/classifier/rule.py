@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from magnet_harvester.classifier.fallback import COMPILED_LOCAL_RULES
+from magnet_harvester.classifier.fallback import classify_local
 from magnet_harvester.classifier.keyword_recognizer import KeywordCategoryRecognizer
 from magnet_harvester.classifier.studio_recognizer import recognize as studio_recognize
 
@@ -87,33 +87,21 @@ class StudioRule:
 
 
 class FallbackRule:
-    """Always returns a result — last rule in the chain.
-
-    直接复用预编译的 COMPILED_LOCAL_RULES 常量，不再重复编译或假重载静态规则。
-    """
+    """Always returns a result — last rule in the chain (复用了单次 lower + CJK 跳过快路径)。"""
 
     reloadable = False
 
     def __init__(self, reason: str = "local_rule"):
         self._reason = reason
-        self._compiled_rules = COMPILED_LOCAL_RULES
 
     def reload(self) -> bool:
         return False
 
     def apply(self, name: str) -> ClassificationResult:
-        for pattern, category in self._compiled_rules:
-            if pattern.search(name):
-                return ClassificationResult(
-                    category=category,
-                    confidence="low",
-                    reason=self._reason,
-                    save_path=category,
-                )
-        # No rule matched — fallback to "其他"
+        category = classify_local(name)
         return ClassificationResult(
-            category="其他",
+            category=category,
             confidence="low",
             reason=self._reason,
-            save_path="其他",
+            save_path=category,
         )

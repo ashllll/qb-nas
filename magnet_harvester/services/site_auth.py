@@ -1,16 +1,15 @@
 """
 SiteAuth — 站点 Cookie 注入与自动登录支持。
 
-使用 Pydantic TypeAdapter(dict[str, str]) 校验 JSON 结构，使用标准库
-http.cookies.SimpleCookie 解析 Cookie，畸形项记告警跳过不打挂启动，
-并补齐安全的浏览器默认标志（secure / httpOnly / sameSite）。
+使用 Pydantic TypeAdapter(dict[str, str]) 校验 JSON 结构，直接按 ``;`` 拆段解析
+Cookie 请求头格式（避免 ``SimpleCookie.load`` 遇 ``version``/``path``/``[``/``"``
+时静默截断后续 Cookie），并补齐安全的浏览器默认标志（secure / httpOnly / sameSite）。
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from http.cookies import CookieError, SimpleCookie
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -71,41 +70,33 @@ def build_browser_cookies(site_cookies: dict[str, str]) -> list[dict]:
 
 
 def _parse_cookie_string(raw: str, domain: str) -> list[dict]:
-    """基于标准库 SimpleCookie 解析 Cookie 串，并为每个 Cookie 补齐安全标志。"""
-    jar = SimpleCookie()
-    try:
-        jar.load(raw)
-    except CookieError:
-        # 兼容部分站点含非标准字符的 Cookie 值：逐段容错解析
-        jar = SimpleCookie()
-        for segment in raw.split(";"):
-            segment = segment.strip()
-            if "=" not in segment:
-                continue
-            try:
-                jar.load(segment)
-            except CookieError:
-                name, _, value = segment.partition("=")
-                name = name.strip()
-                value = value.strip()
-                if name and not any(ch.isspace() for ch in name):
-                    jar[name] = value
-
+    """按 Cookie 请求头分号语义拆段解析，避免 SimpleCookie 保留字/特殊字符截断后续 Cookie。"""
     is_local = domain.lstrip(".").lower() in {"localhost", "127.0.0.1", "::1"}
-    result: list[dict] = []
-    for name, morsel in jar.items():
-        clean_name = name.strip()
-        if not clean_name:
+    parsed_map: dict[str, str] = {}
+    for segment in raw.split(";"):
+        segment = segment.strip()
+        if "=" not in segment:
             continue
-        result.append(
-            {
-                "name": clean_name,
-                "value": morsel.value,
-                "domain": domain,
-                "path": "/",
-                "secure": not is_local,
-                "httpOnly": True,
-                "sameSite": "Lax",
-            }
-        )
-    return result
+        name, _, value = segment.partition("=")
+        clean_name = name.strip()
+        clean_value = value.strip()
+        if not clean_name or any(
+            ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean_name
+        ):
+            continue
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_value):
+            continue
+        parsed_map[clean_name] = clean_value
+
+    return [
+        {
+            "name": clean_name,
+            "value": clean_value,
+            "domain": domain,
+            "path": "/",
+            "secure": not is_local,
+            "httpOnly": True,
+            "sameSite": "Lax",
+        }
+        for clean_name, clean_value in parsed_map.items()
+    ]

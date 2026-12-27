@@ -15,7 +15,7 @@ from magnet_harvester.jobs import JobStore
 from magnet_harvester.models import IngestKind, IngestRequest, MagnetItem, TaskStatus
 from magnet_harvester.pipeline import HarvestPipeline
 from magnet_harvester.services.stats import SystemStats
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import (
     ClassificationTransitions,
     DiscoveryTransitions,
@@ -48,7 +48,7 @@ class RecordingTaskManager(BGTaskManager):
 
 
 def build_auto(tmp_path, *, crawler=None, classifier=None, downloader=None, store=None, bus=None):
-    store = store or AsyncItemStore(InMemoryItemStore())
+    store = store or InMemoryItemStore()
     bus = bus or MessageBus()
     crawler = crawler or RecordingCrawler([])
     classifier = classifier or LocalClassifier()
@@ -135,7 +135,7 @@ async def test_mac_url_submits_each_discovery_before_crawl_finishes(tmp_path):
         result = await service.ingest_url(ROOT_URL, source="mac", auto_start=False)
         assert service.start_job(result["job_id"])
         await manager.drain()
-        job = jobs.get(result["job_id"])
+        job = await jobs.get(result["job_id"])
         assert job.status == "done"
         assert job.added == 2
         assert (await store.get(HEX)).status == TaskStatus.queued
@@ -168,14 +168,14 @@ async def test_initial_classification_failure_never_submits_or_finishes_job(tmp_
     try:
         result = await service.ingest_url(ROOT_URL, source="mac")
         await manager.drain()
-        assert jobs.get(result["job_id"]).status == "error"
+        assert (await jobs.get(result["job_id"])).status == "error"
         item = await store.get(HEX)
         assert item.status == TaskStatus.pending
         assert item.error_msg
         assert downloader.calls == []
         assert (await service.retry_job(result["job_id"]))["ok"]
         await manager.drain()
-        assert jobs.get(result["job_id"]).status == "done"
+        assert (await jobs.get(result["job_id"])).status == "done"
         assert (await store.get(HEX)).status == TaskStatus.queued
         assert len(downloader.calls) == 1
     finally:
@@ -193,7 +193,7 @@ async def test_resumed_job_uses_persisted_source_for_existing_pending_item(
     service, store, jobs, downloader, manager = build_auto(tmp_path, crawler=crawler)
     await service.ingest_magnet_text(MAGNET, source="ui")
     result = await service.ingest_url(ROOT_URL, source=source, auto_start=False)
-    jobs.update(result["job_id"], status=status)
+    await jobs.update(result["job_id"], status=status)
     await service.shutdown()
     await manager.shutdown()
 
@@ -203,8 +203,8 @@ async def test_resumed_job_uses_persisted_source_for_existing_pending_item(
     try:
         assert await restarted.resume_pending() == 1
         await new_manager.drain()
-        assert reopened.get(result["job_id"]).source == source
-        assert reopened.get(result["job_id"]).status == "done"
+        assert (await reopened.get(result["job_id"])).source == source
+        assert (await reopened.get(result["job_id"])).status == "done"
         expected = TaskStatus.queued if source == "mac" else TaskStatus.pending
         assert (await store.get(HEX)).status == expected
         assert len(downloader.calls) == (1 if source == "mac" else 0)
@@ -236,7 +236,7 @@ async def test_mac_duplicate_preserves_active_or_successful_download(tmp_path, s
         assert result["status"] == "duplicate"
         job = await service.ingest_url(ROOT_URL, source="mac")
         await manager.drain()
-        assert jobs.get(job["job_id"]).status == "done"
+        assert (await jobs.get(job["job_id"])).status == "done"
         assert (await store.get(HEX)).model_dump() == original.model_dump()
         assert downloader.calls == []
     finally:
@@ -252,7 +252,7 @@ async def test_failed_mac_submission_can_retry_same_event_without_duplicate_down
     try:
         with pytest.raises(RuntimeError, match="桥接不可用"):
             await service.handle_event(request)
-        assert jobs.get_event(request.event_id) is None
+        assert await jobs.get_event(request.event_id) is None
         assert (await store.get(HEX)).status == TaskStatus.error
         downloader.success = True
         assert (await service.handle_event(request))["ok"]
@@ -293,8 +293,8 @@ async def test_active_url_reuse_preserves_each_sources_download_semantics(tmp_pa
         web = await service.ingest_url(ROOT_URL, source="ui", auto_start=False)
         mac = await service.ingest_url(ROOT_URL, source="mac", auto_start=False)
         assert mac["job_id"] != web["job_id"]
-        assert jobs.get(web["job_id"]).source == "ui"
-        assert jobs.get(mac["job_id"]).source == "mac"
+        assert (await jobs.get(web["job_id"])).source == "ui"
+        assert (await jobs.get(mac["job_id"])).source == "mac"
         for source, original in [("ui", web), ("mac", mac)]:
             repeated = await service.ingest_url(ROOT_URL, source=source, auto_start=False)
             assert repeated["job_id"] == original["job_id"]
@@ -315,13 +315,13 @@ async def test_bridge_failure_marks_crawl_error_and_retry_uses_existing_item(tmp
     try:
         result = await service.ingest_url(ROOT_URL, source="mac")
         await manager.drain()
-        assert jobs.get(result["job_id"]).status == "error"
-        assert "桥接不可用" in jobs.get(result["job_id"]).reason
+        assert (await jobs.get(result["job_id"])).status == "error"
+        assert "桥接不可用" in (await jobs.get(result["job_id"])).reason
         assert (await store.get(HEX)).status == TaskStatus.error
         downloader.success = True
         assert (await service.retry_job(result["job_id"]))["ok"]
         await manager.drain()
-        assert jobs.get(result["job_id"]).status == "done"
+        assert (await jobs.get(result["job_id"])).status == "done"
         assert (await store.get(HEX)).status == TaskStatus.queued
         assert len(downloader.calls) == 2
     finally:
@@ -371,7 +371,7 @@ async def test_cancellation_never_finishes_job_or_strands_item(tmp_path, phase):
         result = await service.ingest_url(ROOT_URL, source="mac")
         await asyncio.wait_for(entered.wait(), timeout=2)
         await service.shutdown()
-        assert jobs.get(result["job_id"]).status == "queued"
+        assert (await jobs.get(result["job_id"])).status == "queued"
         assert (await store.get(HEX)).status in {TaskStatus.pending, TaskStatus.error}
         assert downloader.calls == []
     finally:
@@ -394,8 +394,8 @@ async def test_submission_classification_failure_marks_crawl_error_without_downl
     try:
         result = await service.ingest_url(ROOT_URL, source="mac")
         await manager.drain()
-        assert jobs.get(result["job_id"]).status == "error"
-        assert "提交前分类失败" in jobs.get(result["job_id"]).reason
+        assert (await jobs.get(result["job_id"])).status == "error"
+        assert "提交前分类失败" in (await jobs.get(result["job_id"])).reason
         assert (await store.get(HEX)).status == TaskStatus.pending
         assert downloader.calls == []
     finally:

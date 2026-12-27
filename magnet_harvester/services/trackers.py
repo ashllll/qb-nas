@@ -16,6 +16,7 @@ import json
 import logging
 import time
 import unicodedata
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -90,6 +91,12 @@ def parse_trackers(text: str) -> list[str]:
     return result
 
 
+@dataclass
+class _InflightRefresh:
+    task: asyncio.Task[tuple[list[str], str | None]]
+    waiters: int = 0
+
+
 class TrackerService:
     def __init__(self, cache_path: Path | None, *, enabled: bool = True) -> None:
         self.cache_path = cache_path
@@ -104,8 +111,7 @@ class TrackerService:
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._task_manager: BGTaskManager | None = None
-        self._inflight_refresh: asyncio.Task[tuple[list[str], str | None]] | None = None
-        self._inflight_waiters = 0
+        self._inflight_refresh: _InflightRefresh | None = None
 
     def _schedule_next(self, delta_seconds: float) -> None:
         delay = max(0.0, float(delta_seconds))
@@ -253,31 +259,32 @@ class TrackerService:
         return trackers, error
 
     async def _fetch_sources_singleflight(self) -> tuple[list[str], str | None]:
-        """无锁合并并发拉取；若全部等待方均取消则先解绑槽位再取消在途网络任务。"""
-        task = self._inflight_refresh
-        if task is None or task.done():
+        """无锁合并并发拉取；每槽独立计数，全部等待方均取消时先解绑槽位再取消在途网络任务。"""
+        slot = self._inflight_refresh
+        if slot is None or slot.task.done():
             task = BGTaskManager.spawn(
                 self._fetch_sources(),
                 task_manager=self._task_manager,
                 name="tracker-fetch-singleflight",
             )
-            self._inflight_refresh = task
-        self._inflight_waiters += 1
+            slot = _InflightRefresh(task=task)
+            self._inflight_refresh = slot
+        slot.waiters += 1
         try:
-            return await asyncio.shield(task)
+            return await asyncio.shield(slot.task)
         except asyncio.CancelledError:
-            if self._inflight_waiters <= 1 and not task.done():
-                if self._inflight_refresh is task:
+            if slot.waiters <= 1 and not slot.task.done():
+                if self._inflight_refresh is slot:
                     self._inflight_refresh = None
-                task.cancel()
+                slot.task.cancel()
                 try:
-                    await task
+                    await slot.task
                 except asyncio.CancelledError:
                     pass
             raise
         finally:
-            self._inflight_waiters -= 1
-            if self._inflight_refresh is task and (task.done() or self._inflight_waiters <= 0):
+            slot.waiters -= 1
+            if self._inflight_refresh is slot and (slot.task.done() or slot.waiters <= 0):
                 self._inflight_refresh = None
 
     async def refresh(self, *, auto: bool = False) -> dict:

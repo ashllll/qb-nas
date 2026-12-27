@@ -16,7 +16,7 @@ from magnet_harvester.transitions import (
     DownloadTransitions,
 )
 from magnet_harvester.models import MagnetItem, TaskStatus
-from magnet_harvester.store import AsyncItemStore, FakeStore
+from magnet_harvester.store import FakeStore
 from tests.fixtures import make_item
 
 
@@ -50,10 +50,10 @@ async def test_emit_item_changed_always_emits():
     """classification_started always broadcasts STORE_CHANGED."""
     store = FakeStore()
     bus = MessageBus()
-    classification, downloads = _lifecycle_modules(AsyncItemStore(store), bus)
+    classification, downloads = _lifecycle_modules(store, bus)
 
     item = make_item("ABC123", "Test.Movie.2160p", TaskStatus.pending)
-    store.add(item)
+    await store.add(item)
 
     events = []
     bus.subscribe(EventType.STORE_CHANGED, lambda e: events.append(e))
@@ -65,15 +65,15 @@ async def test_emit_item_changed_always_emits():
 
 async def test_discovery_clear_removes_items_and_emits_collection_event():
     backend = FakeStore()
-    store = AsyncItemStore(backend)
+    store = backend
     bus = RecordingBus()
     discovery = DiscoveryTransitions(store=store, bus=bus)
-    backend.add(make_item("CLEAR", status=TaskStatus.pending))
+    await backend.add(make_item("CLEAR", status=TaskStatus.pending))
 
     count = await discovery.cleared()
 
     assert count == 1
-    assert backend.count == 0
+    assert await backend.count() == 0
     assert [event.type for event in bus.events] == [EventType.ITEMS_CLEARED]
 
 
@@ -85,10 +85,10 @@ async def test_terminal_status_always_emits_download_result():
     for terminal_status in (TaskStatus.success, TaskStatus.error):
         store = FakeStore()
         bus = MessageBus()
-        classification, downloads = _lifecycle_modules(AsyncItemStore(store), bus)
+        classification, downloads = _lifecycle_modules(store, bus)
 
         item = make_item("TERM", "terminal", terminal_status)
-        store.add(item)
+        await store.add(item)
 
         events = []
         bus.subscribe(EventType.DOWNLOAD_RESULT, lambda e: events.append(e))
@@ -105,10 +105,10 @@ async def test_new_phase_emits_download_result():
     for prev in (TaskStatus.pending, TaskStatus.adding, TaskStatus.classifying, None):
         store = FakeStore()
         bus = MessageBus()
-        classification, downloads = _lifecycle_modules(AsyncItemStore(store), bus)
+        classification, downloads = _lifecycle_modules(store, bus)
 
         item = make_item("NEW", "new phase", TaskStatus.queued)
-        store.add(item)
+        await store.add(item)
 
         events = []
         bus.subscribe(EventType.DOWNLOAD_RESULT, lambda e: events.append(e))
@@ -124,10 +124,10 @@ async def test_routine_oscillation_suppressed():
     """queued→downloading and back should NOT emit DOWNLOAD_RESULT (noise suppression)."""
     store = FakeStore()
     bus = MessageBus()
-    classification, downloads = _lifecycle_modules(AsyncItemStore(store), bus)
+    classification, downloads = _lifecycle_modules(store, bus)
 
     item = make_item("OSC", "oscillating", TaskStatus.downloading)
-    store.add(item)
+    await store.add(item)
 
     events = []
     bus.subscribe(EventType.DOWNLOAD_RESULT, lambda e: events.append(e))
@@ -141,7 +141,7 @@ async def test_routine_oscillation_suppressed():
         magnet="magnet:?xt=urn:btih:OSC2",
         status=TaskStatus.queued,
     )
-    store.add(item2)
+    await store.add(item2)
     events.clear()
     await downloads.state_changed(item2, previous_status=TaskStatus.downloading)
     assert len(events) == 0, "downloading→queued should be suppressed"
@@ -151,19 +151,19 @@ async def test_stale_completion_callbacks_do_not_overwrite_newer_state():
     """过期的分类/提交回调不能覆盖已推进的条目状态。"""
     store = FakeStore()
     bus = RecordingBus()
-    classification, downloads = _lifecycle_modules(AsyncItemStore(store), bus)
+    classification, downloads = _lifecycle_modules(store, bus)
 
     submitted = make_item("SUBMITTED", status=TaskStatus.error)
-    store.add(submitted)
+    await store.add(submitted)
     await downloads.submitted("SUBMITTED")
-    assert store.get("SUBMITTED").status == TaskStatus.error
+    assert (await store.get("SUBMITTED")).status == TaskStatus.error
     assert bus.events == []
 
     classified = make_item("CLASSIFIED", status=TaskStatus.pending)
-    store.add(classified)
+    await store.add(classified)
     await classification.classified("CLASSIFIED", {"category": "电影", "save_path": "/movies"})
     await classification.failed("CLASSIFIED", "stale callback")
-    current = store.get("CLASSIFIED")
+    current = await store.get("CLASSIFIED")
     assert current.status == TaskStatus.pending
     assert current.category is None
     assert current.error_msg is None
@@ -174,31 +174,31 @@ async def test_completion_callbacks_accept_their_expected_source_state():
     """adding/classifying 的正常完成路径保持不变。"""
     store = FakeStore()
     bus = RecordingBus()
-    classification, downloads = _lifecycle_modules(AsyncItemStore(store), bus)
+    classification, downloads = _lifecycle_modules(store, bus)
 
     submitted = make_item("ADDING", status=TaskStatus.adding)
-    store.add(submitted)
+    await store.add(submitted)
     await downloads.submitted("ADDING")
-    assert store.get("ADDING").status == TaskStatus.queued
+    assert (await store.get("ADDING")).status == TaskStatus.queued
 
     classifying = make_item("CLASSIFYING", status=TaskStatus.classifying)
-    store.add(classifying)
+    await store.add(classifying)
     await classification.classified("CLASSIFYING", {"category": "电影", "save_path": "/movies"})
-    current = store.get("CLASSIFYING")
+    current = await store.get("CLASSIFYING")
     assert current.status == TaskStatus.pending
     assert current.category == "电影"
 
 
 async def test_download_failure_keeps_lifecycle_consistent_when_one_event_fails():
     backend = FakeStore()
-    store = AsyncItemStore(backend)
+    store = backend
     bus = FailOnceBus()
     downloads = DownloadTransitions(store=store, bus=bus)
-    backend.add(make_item("FAIL-EVENT", status=TaskStatus.adding))
+    await backend.add(make_item("FAIL-EVENT", status=TaskStatus.adding))
 
     await downloads.failed("FAIL-EVENT", "qB unavailable")
 
-    current = backend.get("FAIL-EVENT")
+    current = await backend.get("FAIL-EVENT")
     assert current.status == TaskStatus.error
     assert current.error_msg == "qB unavailable"
     assert [event.type for event in bus.events] == [
@@ -221,7 +221,7 @@ async def test_items_cleared_event_has_no_type_key_in_data():
 
     store = FakeStore()
     bus = RecordingBus()
-    discovery = DiscoveryTransitions(store=AsyncItemStore(store), bus=bus)
+    discovery = DiscoveryTransitions(store=store, bus=bus)
 
     await discovery.cleared()
 

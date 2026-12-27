@@ -15,7 +15,7 @@ from starlette.websockets import WebSocketState
 from magnet_harvester.api.websocket import WSBroadcaster
 from magnet_harvester.bus import Event, EventType
 from magnet_harvester.models import MagnetItem
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 
 
 async def _drain(broadcaster: WSBroadcaster) -> None:
@@ -123,24 +123,26 @@ async def test_broadcast_skips_disconnected_clients():
     broadcaster.shutdown()
 
 
-def _seed(backend, prefix: str, count: int = 501) -> None:
-    for index in range(count):
-        backend.add(
+async def _seed(backend, prefix: str, count: int = 501) -> None:
+    await backend.add_many(
+        [
             MagnetItem(
                 hash=f"{prefix}-{index:04d}",
                 name=f"Item {prefix} {index:04d}",
                 magnet=f"magnet:?xt=urn:btih:{prefix}-{index:04d}",
             )
-        )
+            for index in range(count)
+        ]
+    )
 
 
 @pytest.mark.asyncio
 async def test_initial_snapshot_delivers_every_item_beyond_first_page():
     backend = InMemoryItemStore()
-    _seed(backend, "INIT")
+    await _seed(backend, "INIT")
     bus = MagicMock()
     bus.subscribe = MagicMock()
-    broadcaster = WSBroadcaster(bus, store=AsyncItemStore(backend), init_max_items=None)
+    broadcaster = WSBroadcaster(bus, store=backend, init_max_items=None)
     ws = MagicMock()
     ws.send_text = AsyncMock()
 
@@ -156,10 +158,10 @@ async def test_initial_snapshot_delivers_every_item_beyond_first_page():
 @pytest.mark.asyncio
 async def test_connection_closes_when_initial_snapshot_is_incomplete():
     backend = InMemoryItemStore()
-    _seed(backend, "PARTIAL")
+    await _seed(backend, "PARTIAL")
     bus = MagicMock()
     bus.subscribe = MagicMock()
-    broadcaster = WSBroadcaster(bus, store=AsyncItemStore(backend))
+    broadcaster = WSBroadcaster(bus, store=backend)
     ws = MagicMock()
     ws.accept = AsyncMock()
     ws.send_text = AsyncMock(side_effect=[None, RuntimeError("connection lost")])
@@ -176,8 +178,8 @@ async def test_connection_closes_when_initial_snapshot_is_incomplete():
 @pytest.mark.asyncio
 async def test_live_events_are_replayed_after_snapshot_pages():
     backend = InMemoryItemStore()
-    _seed(backend, "ORDER")
-    store = AsyncItemStore(backend)
+    await _seed(backend, "ORDER")
+    store = backend
     second_page_ready = asyncio.Event()
     release_second_page = asyncio.Event()
     release_read = asyncio.Event()
@@ -185,9 +187,9 @@ async def test_live_events_are_replayed_after_snapshot_pages():
     class PausingStore:
         calls = 0
 
-        async def count_and_page(self, **kwargs):
+        async def page_after_hash(self, **kwargs):
             self.calls += 1
-            result = await store.count_and_page(**kwargs)
+            result = await store.page_after_hash(**kwargs)
             if self.calls == 2:
                 second_page_ready.set()
                 await release_second_page.wait()
@@ -207,7 +209,7 @@ async def test_live_events_are_replayed_after_snapshot_pages():
 
     connection = asyncio.create_task(broadcaster.handle_connection(ws))
     await second_page_ready.wait()
-    backend.update("ORDER-0500", status="error", error_msg="new state")
+    await backend.update("ORDER-0500", status="error", error_msg="new state")
     await broadcaster._on_event(
         Event(
             EventType.STORE_CHANGED,

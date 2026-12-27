@@ -16,7 +16,7 @@ import pytest
 from magnet_harvester.bus import MessageBus
 from magnet_harvester.models import SYNC_ACTIVE_STATUSES, MagnetItem, TaskStatus
 from magnet_harvester.services.qbit_sync import QBitSyncLoop
-from magnet_harvester.store import AsyncItemStore, SQLiteItemStore
+from magnet_harvester.store import SQLiteItemStore
 from magnet_harvester.transitions import DownloadTransitions
 
 LEGACY_ERROR_MSG = "qB 种子状态无法识别: stoppedDL"
@@ -37,12 +37,13 @@ def _hash(index: int) -> str:
     return f"{index:040X}"
 
 
-def _seed_error_items(store: SQLiteItemStore, count: int) -> list[str]:
+async def _seed_error_items(store: SQLiteItemStore, count: int) -> list[str]:
     hashes = []
+    items = []
     for index in range(count):
         hash_key = _hash(index)
         hashes.append(hash_key)
-        store.add(
+        items.append(
             MagnetItem(
                 hash=hash_key,
                 name=f"item-{index}",
@@ -52,6 +53,7 @@ def _seed_error_items(store: SQLiteItemStore, count: int) -> list[str]:
                 error_msg=LEGACY_ERROR_MSG,
             )
         )
+    await store.add_many(items)
     return hashes
 
 
@@ -63,8 +65,8 @@ def test_paused_is_tracked_by_sync():
 @pytest.mark.asyncio
 async def test_legacy_error_items_recover_to_paused(tmp_path):
     backend = SQLiteItemStore(tmp_path / "items.db")
-    store = AsyncItemStore(backend)
-    hashes = _seed_error_items(backend, 58)
+    store = backend
+    hashes = await _seed_error_items(backend, 58)
     snapshot = {hash_key.lower(): {"state": "stoppedDL", "progress": 0.0} for hash_key in hashes}
 
     bus = MessageBus()
@@ -91,9 +93,9 @@ async def test_legacy_error_items_recover_to_paused(tmp_path):
 @pytest.mark.asyncio
 async def test_paused_item_follows_qb_when_download_resumes(tmp_path):
     backend = SQLiteItemStore(tmp_path / "items.db")
-    store = AsyncItemStore(backend)
+    store = backend
     hash_key = _hash(1)
-    backend.add(
+    await backend.add(
         MagnetItem(
             hash=hash_key,
             name="paused-item",

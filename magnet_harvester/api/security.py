@@ -71,16 +71,6 @@ class OriginGuardMiddleware:
         await self.app(scope, receive, send)
 
 
-class SecurityGuardMiddleware:
-    """兼容旧单中间件入口：同时执行 Host 校验与 Origin 校验。"""
-
-    def __init__(self, app: ASGIApp) -> None:
-        self._stack = HostGuardMiddleware(OriginGuardMiddleware(app))
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._stack(scope, receive, send)
-
-
 # 严格 CSP：全部脚本、样式、事件委托均已外置为静态资产，无任何内联脚本或样式。
 _SECURITY_HEADERS = {
     "content-security-policy": (
