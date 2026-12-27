@@ -89,7 +89,7 @@ public enum MenuBuilder {
         [.separator,
          .toggle(s.paused ? "继续监视" : "暂停监视", .togglePause, on: s.paused),
          .item("现在重试", .retryNow, enabled: !s.online || s.queueCount > 0 || s.keyRejected),
-         .item("打开 NAS 页面", .openNAS, enabled: URL(string: normalized(s.baseURL)) != nil),
+         .item("打开 NAS 页面", .openNAS, enabled: Settings.normalizedBaseURL(from: s.baseURL) != nil),
          .item("设置…", .openSettings)]
     }
 
@@ -114,22 +114,16 @@ public enum MenuBuilder {
     // MARK: - 小工具
 
     public static func prettyAddress(_ raw: String) -> String {
-        guard let url = URL(string: normalized(raw)) else { return raw }
-        let host = url.host ?? raw
-        let port = url.port.map { ":\($0)" } ?? ""
-        return host + port
-    }
-
-    private static func normalized(_ raw: String) -> String {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.lowercased().hasPrefix("http") { return text }
-        return "http://" + text
+        if let url = Settings.normalizedBaseURL(from: raw), let host = url.host, !host.isEmpty {
+            let port = url.port.map { ":\($0)" } ?? ""
+            return host + port
+        }
+        return Redact.urlSummary(raw)
     }
 
     public static func timeText(_ epoch: Double) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: Date(timeIntervalSince1970: epoch))
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: Date(timeIntervalSince1970: epoch))
+        return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
     }
 
     public static func truncate(_ text: String, _ limit: Int) -> String {

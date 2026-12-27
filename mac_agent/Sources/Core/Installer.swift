@@ -46,9 +46,6 @@ public enum Installer {
             attributes: [.posixPermissions: 0o700]
         )
 
-        // 升级覆盖前先摘除旧服务注册，避免签名变更触发 BTM Launch Constraint 冲突
-        LaunchAgent.unregister()
-
         let staging = paths.appsDir.appendingPathComponent(".NAS 剪贴板代理.staging-\(UUID().uuidString).app")
         defer { try? fm.removeItem(at: staging) }
         do {
@@ -56,6 +53,9 @@ public enum Installer {
         } catch {
             throw InstallError.copyFailed(error.localizedDescription)
         }
+
+        // 拷贝成功后、覆盖前再摘除旧服务注册，避免拷贝失败把原有登录项拆掉
+        LaunchAgent.unregister()
 
         do {
             if fm.fileExists(atPath: target.path) {

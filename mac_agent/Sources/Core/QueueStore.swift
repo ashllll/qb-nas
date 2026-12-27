@@ -35,8 +35,8 @@ public struct QueueEntry: Codable, Equatable, Sendable {
 public struct ResultRecord: Codable, Equatable, Sendable {
     public let at: Double
     public let kind: String
-    public let status: String        // accepted / duplicate / rejected / done / error
-    public let detail: String        // 短摘要：哈希前缀、域名、条目数、原因
+    public let status: String
+    public let detail: String
 
     public init(at: Double, kind: String, status: String, detail: String) {
         self.at = at
@@ -95,11 +95,10 @@ private struct LegacyTrackedJob: Codable {
     let attempts: Int?
 }
 
-/// 基于 GRDB.swift（SQLite WAL + FULLFSYNC）的持久化队列存储（P1-20）：
-/// - supportDir 创建时即设 POSIX 0o700，根治文件权限 TOCTOU；
+/// 基于 GRDB.swift（SQLite WAL + FULLFSYNC）的增量事务持久化队列存储（P1-20）：
+/// - 每次状态变更只更新受影响的 1–2 行，根治 1,500 行全表清空重写写放大；
 /// - 归一化 40 位小写 infohash 唯一索引，杜绝 Base32 / 大小写磁力重复入队；
-/// - 队列硬上限 1000 条（超限裁剪最旧条目）+ 结果/历史有界；
-/// - 首次启动自动执行老用户 state.json 一次性单事务无损迁移（成功后改名 .migrated，损坏改名 .corrupt.<ts> 绝不静默清零）。
+/// - 首次启动执行老用户 state.json 一次性单事务无损迁移（.migrated / .corrupt.<ts>）。
 public final class QueueStore: @unchecked Sendable {
     public static let maxEntries = 1000
 
@@ -113,39 +112,20 @@ public final class QueueStore: @unchecked Sendable {
     private var history: [String: Double] = [:]
     private var _results: [ResultRecord] = []
     private var _jobs: [TrackedJob] = []
+    private var nextSeq: Int = 1
     private var _persistenceFailed = false
+    private var needsFullSync = false
     private var _migrationWarning: String?
-
-    /// 同一个东西在这么短时间内重复复制，不再重复上报。
     private var _dedupeWindow: TimeInterval = 300
     private let maxHistory = 500
     private let maxResults = 20
 
-    public var entries: [QueueEntry] {
-        lock.lock(); defer { lock.unlock() }
-        return _entries
-    }
-
-    public var results: [ResultRecord] {
-        lock.lock(); defer { lock.unlock() }
-        return _results
-    }
-
-    public var jobs: [TrackedJob] {
-        lock.lock(); defer { lock.unlock() }
-        return _jobs
-    }
-
-    public var persistenceFailed: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return _persistenceFailed
-    }
-
-    public var migrationWarning: String? {
-        lock.lock(); defer { lock.unlock() }
-        return _migrationWarning
-    }
-
+    public var entries: [QueueEntry] { lock.lock(); defer { lock.unlock() }; return _entries }
+    public var results: [ResultRecord] { lock.lock(); defer { lock.unlock() }; return _results }
+    public var jobs: [TrackedJob] { lock.lock(); defer { lock.unlock() }; return _jobs }
+    public var queueCount: Int { lock.lock(); defer { lock.unlock() }; return _entries.count }
+    public var persistenceFailed: Bool { lock.lock(); defer { lock.unlock() }; return _persistenceFailed }
+    public var migrationWarning: String? { lock.lock(); defer { lock.unlock() }; return _migrationWarning }
     public var dedupeWindow: TimeInterval {
         get { lock.lock(); defer { lock.unlock() }; return _dedupeWindow }
         set { lock.lock(); defer { lock.unlock() }; _dedupeWindow = newValue }
@@ -155,24 +135,11 @@ public final class QueueStore: @unchecked Sendable {
         self.dir = dir
         self.dbURL = dir.appendingPathComponent("agent.sqlite3")
         self.legacyJSONURL = dir.appendingPathComponent("state.json")
-        try? FileManager.default.createDirectory(
-            at: dir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o700],
-            ofItemAtPath: dir.path
-        )
+        Settings.ensurePrivateDirectory(dir)
         lock.lock()
         defer { lock.unlock() }
         openDatabaseAndMigrate()
         reloadFromDB()
-    }
-
-    public var queueCount: Int {
-        lock.lock(); defer { lock.unlock() }
-        return _entries.count
     }
 
     // MARK: - 数据库初始化与老用户 state.json 无损迁移
@@ -227,10 +194,7 @@ public final class QueueStore: @unchecked Sendable {
                     """)
             }
             try migrator.migrate(queue)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: dbURL.path
-            )
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dbURL.path)
             self.dbQueue = queue
             self._persistenceFailed = false
             migrateLegacyStateJSONIfNeeded(queue)
@@ -245,11 +209,12 @@ public final class QueueStore: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: legacyJSONURL.path) else { return }
         do {
             let isEmpty: Bool = try queue.read { db in
-                let e = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM queue_entries") ?? 0
-                let h = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM dedupe_history") ?? 0
-                let r = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM result_records") ?? 0
-                let j = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tracked_jobs") ?? 0
-                return e == 0 && h == 0 && r == 0 && j == 0
+                let total =
+                    (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM queue_entries") ?? 0)
+                    + (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM dedupe_history") ?? 0)
+                    + (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM result_records") ?? 0)
+                    + (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tracked_jobs") ?? 0)
+                return total == 0
             }
             guard isEmpty else { return }
 
@@ -258,7 +223,6 @@ public final class QueueStore: @unchecked Sendable {
             do {
                 legacy = try JSONDecoder().decode(LegacyPersistedState.self, from: data)
             } catch {
-                // 损坏文件绝不静默清零：改名保留取证副本并记录告警
                 let ts = Int(Date().timeIntervalSince1970)
                 let corruptURL = dir.appendingPathComponent("state.json.corrupt.\(ts)")
                 try? FileManager.default.moveItem(at: legacyJSONURL, to: corruptURL)
@@ -276,24 +240,12 @@ public final class QueueStore: @unchecked Sendable {
                         if seenHashes.contains(ih) { continue }
                         seenHashes.insert(ih)
                     }
-                    try db.execute(
-                        sql: """
-                            INSERT OR IGNORE INTO queue_entries
-                                (id, kind, value, infohash, captured_at, attempts, next_attempt_at, last_error, created_seq)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                        arguments: [
-                            item.id,
-                            item.kind.rawValue,
-                            item.value,
-                            ih,
-                            item.capturedAt,
-                            item.attempts,
-                            item.nextAttemptAt,
-                            item.lastError,
-                            seq,
-                        ]
+                    let entry = QueueEntry(
+                        id: item.id, kind: item.kind, value: item.value, infohash: ih,
+                        capturedAt: item.capturedAt, attempts: item.attempts,
+                        nextAttemptAt: item.nextAttemptAt, lastError: item.lastError
                     )
+                    try Self.insertEntry(db, entry: entry, seq: seq, ignore: true)
                     seq += 1
                 }
                 for (k, v) in legacy.history.sorted(by: { $0.value > $1.value }).prefix(maxHistory) {
@@ -303,34 +255,14 @@ public final class QueueStore: @unchecked Sendable {
                     )
                 }
                 for rec in legacy.results.suffix(maxResults) {
-                    try db.execute(
-                        sql: "INSERT INTO result_records (at, kind, status, detail) VALUES (?, ?, ?, ?)",
-                        arguments: [rec.at, rec.kind, rec.status, rec.detail]
-                    )
+                    try Self.insertResult(db, rec)
                 }
                 for job in (legacy.jobs ?? []) {
                     let tracked = TrackedJob(
-                        id: job.id,
-                        server: job.server,
-                        createdAt: nowEpoch,
-                        nextCheckAt: job.nextCheckAt ?? 0,
-                        attempts: job.attempts ?? 0
+                        id: job.id, server: job.server, createdAt: nowEpoch,
+                        nextCheckAt: job.nextCheckAt ?? 0, attempts: job.attempts ?? 0
                     )
-                    try db.execute(
-                        sql: """
-                            INSERT OR REPLACE INTO tracked_jobs
-                                (job_key, id, server, created_at, next_check_at, attempts)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            """,
-                        arguments: [
-                            tracked.key,
-                            tracked.id,
-                            tracked.server,
-                            tracked.createdAt,
-                            tracked.nextCheckAt,
-                            tracked.attempts,
-                        ]
-                    )
+                    try Self.upsertJob(db, tracked)
                 }
             }
             let migratedURL = dir.appendingPathComponent("state.json.migrated")
@@ -345,59 +277,32 @@ public final class QueueStore: @unchecked Sendable {
         guard let queue = dbQueue else { return }
         do {
             try queue.read { db in
-                let entryRows = try Row.fetchAll(
-                    db,
-                    sql: "SELECT * FROM queue_entries ORDER BY created_seq ASC"
-                )
+                let entryRows = try Row.fetchAll(db, sql: "SELECT * FROM queue_entries ORDER BY created_seq ASC")
                 self._entries = entryRows.compactMap { row in
-                    guard let kindRaw: String = row["kind"],
-                          let kind = ClipKind(rawValue: kindRaw) else { return nil }
+                    guard let kindRaw: String = row["kind"], let kind = ClipKind(rawValue: kindRaw) else { return nil }
                     return QueueEntry(
-                        id: row["id"],
-                        kind: kind,
-                        value: row["value"],
-                        infohash: row["infohash"],
-                        capturedAt: row["captured_at"],
-                        attempts: row["attempts"],
-                        nextAttemptAt: row["next_attempt_at"],
-                        lastError: row["last_error"]
+                        id: row["id"], kind: kind, value: row["value"], infohash: row["infohash"],
+                        capturedAt: row["captured_at"], attempts: row["attempts"],
+                        nextAttemptAt: row["next_attempt_at"], lastError: row["last_error"]
                     )
                 }
+                let maxSeq = try Int.fetchOne(db, sql: "SELECT COALESCE(MAX(created_seq), 0) FROM queue_entries") ?? 0
+                self.nextSeq = maxSeq + 1
 
                 let histRows = try Row.fetchAll(db, sql: "SELECT dedupe_key, accepted_at FROM dedupe_history")
-                var loadedHistory: [String: Double] = [:]
-                for row in histRows {
-                    let k: String = row["dedupe_key"]
-                    let v: Double = row["accepted_at"]
-                    loadedHistory[k] = v
-                }
-                self.history = loadedHistory
+                self.history = Dictionary(uniqueKeysWithValues: histRows.map {
+                    ($0["dedupe_key"] as String, $0["accepted_at"] as Double)
+                })
 
-                let resultRows = try Row.fetchAll(
-                    db,
-                    sql: "SELECT at, kind, status, detail FROM result_records ORDER BY seq ASC"
-                )
-                self._results = resultRows.map { row in
-                    ResultRecord(
-                        at: row["at"],
-                        kind: row["kind"],
-                        status: row["status"],
-                        detail: row["detail"]
-                    )
+                let resultRows = try Row.fetchAll(db, sql: "SELECT at, kind, status, detail FROM result_records ORDER BY seq ASC")
+                self._results = resultRows.map {
+                    ResultRecord(at: $0["at"], kind: $0["kind"], status: $0["status"], detail: $0["detail"])
                 }
 
-                let jobRows = try Row.fetchAll(
-                    db,
-                    sql: "SELECT id, server, created_at, next_check_at, attempts FROM tracked_jobs"
-                )
-                self._jobs = jobRows.map { row in
-                    TrackedJob(
-                        id: row["id"],
-                        server: row["server"],
-                        createdAt: row["created_at"],
-                        nextCheckAt: row["next_check_at"],
-                        attempts: row["attempts"]
-                    )
+                let jobRows = try Row.fetchAll(db, sql: "SELECT id, server, created_at, next_check_at, attempts FROM tracked_jobs")
+                self._jobs = jobRows.map {
+                    TrackedJob(id: $0["id"], server: $0["server"], createdAt: $0["created_at"],
+                               nextCheckAt: $0["next_check_at"], attempts: $0["attempts"])
                 }
             }
             _persistenceFailed = false
@@ -406,9 +311,113 @@ public final class QueueStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - 增量 SQL 辅助
+
+    private static func insertEntry(_ db: Database, entry: QueueEntry, seq: Int, ignore: Bool = false) throws {
+        let verb = ignore ? "INSERT OR IGNORE" : "INSERT"
+        try db.execute(
+            sql: """
+                \(verb) INTO queue_entries
+                    (id, kind, value, infohash, captured_at, attempts, next_attempt_at, last_error, created_seq)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            arguments: [
+                entry.id, entry.kind.rawValue, entry.value, entry.infohash,
+                entry.capturedAt, entry.attempts, entry.nextAttemptAt, entry.lastError, seq,
+            ]
+        )
+    }
+
+    private static func insertResult(_ db: Database, _ rec: ResultRecord) throws {
+        try db.execute(
+            sql: "INSERT INTO result_records (at, kind, status, detail) VALUES (?, ?, ?, ?)",
+            arguments: [rec.at, rec.kind, rec.status, rec.detail]
+        )
+    }
+
+    private static func trimResults(_ db: Database, maxResults: Int) throws {
+        try db.execute(
+            sql: """
+                DELETE FROM result_records WHERE seq NOT IN (
+                    SELECT seq FROM result_records ORDER BY seq DESC LIMIT ?
+                )
+                """,
+            arguments: [maxResults]
+        )
+    }
+
+    private static func upsertJob(_ db: Database, _ job: TrackedJob) throws {
+        try db.execute(
+            sql: """
+                INSERT OR REPLACE INTO tracked_jobs
+                    (job_key, id, server, created_at, next_check_at, attempts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+            arguments: [job.key, job.id, job.server, job.createdAt, job.nextCheckAt, job.attempts]
+        )
+    }
+
+    @discardableResult
+    private func fullRewriteLocked() -> Bool {
+        guard let queue = dbQueue else {
+            _persistenceFailed = true
+            needsFullSync = true
+            return false
+        }
+        let snapshotEntries = Array(_entries.suffix(Self.maxEntries))
+        let snapshotHistory = history
+        let snapshotResults = Array(_results.suffix(maxResults))
+        let snapshotJobs = _jobs
+        do {
+            try queue.write { db in
+                try db.execute(sql: "DELETE FROM queue_entries")
+                for (idx, entry) in snapshotEntries.enumerated() {
+                    try Self.insertEntry(db, entry: entry, seq: idx + 1, ignore: true)
+                }
+                try db.execute(sql: "DELETE FROM dedupe_history")
+                for (k, v) in snapshotHistory {
+                    try db.execute(sql: "INSERT INTO dedupe_history (dedupe_key, accepted_at) VALUES (?, ?)", arguments: [k, v])
+                }
+                try db.execute(sql: "DELETE FROM result_records")
+                for rec in snapshotResults { try Self.insertResult(db, rec) }
+                try db.execute(sql: "DELETE FROM tracked_jobs")
+                for job in snapshotJobs { try Self.upsertJob(db, job) }
+            }
+            nextSeq = max(nextSeq, snapshotEntries.count + 1)
+            _persistenceFailed = false
+            needsFullSync = false
+            return true
+        } catch {
+            _persistenceFailed = true
+            needsFullSync = true
+            return false
+        }
+    }
+
+    @discardableResult
+    private func writeTx(markDirtyOnFailure: Bool = true, _ body: (Database) throws -> Void) -> Bool {
+        guard let queue = dbQueue else {
+            _persistenceFailed = true
+            if markDirtyOnFailure { needsFullSync = true }
+            return false
+        }
+        if needsFullSync {
+            return fullRewriteLocked()
+        }
+        do {
+            try queue.write(body)
+            _persistenceFailed = false
+            return true
+        } catch {
+            _persistenceFailed = true
+            if markDirtyOnFailure { needsFullSync = true }
+            return false
+        }
+    }
+
     public static func extractNormalizedInfohash(kind: ClipKind, value: String) -> String? {
         guard kind == .magnet else { return nil }
-        return Classifier.classify(value)?.infohash
+        return Classifier.infohash(fromMagnet: value)
     }
 
     // MARK: - 去重
@@ -424,9 +433,7 @@ public final class QueueStore: @unchecked Sendable {
         for key in dedupeKeys(for: item) {
             if let last = history[key], now - last < _dedupeWindow { return false }
         }
-        // 使用归一化 40 位小写 infohash 精准去重（修复 Base32 与十六进制重复入队）
-        if let infohash = item.infohash,
-           _entries.contains(where: { $0.infohash == infohash }) {
+        if let infohash = item.infohash, _entries.contains(where: { $0.infohash == infohash }) {
             return false
         }
         return true
@@ -434,14 +441,32 @@ public final class QueueStore: @unchecked Sendable {
 
     public func noteAccepted(_ item: ClipItem, now: Double) {
         lock.lock(); defer { lock.unlock() }
-        for key in dedupeKeys(for: item) { history[key] = now }
-        trimHistory(now: now)
+        let keys = dedupeKeys(for: item)
+        for key in keys { history[key] = now }
+        let trimmed = trimHistory()
+        writeTx { db in
+            for key in keys {
+                try db.execute(
+                    sql: "INSERT OR REPLACE INTO dedupe_history (dedupe_key, accepted_at) VALUES (?, ?)",
+                    arguments: [key, now]
+                )
+            }
+            if trimmed {
+                try db.execute(
+                    sql: """
+                        DELETE FROM dedupe_history WHERE dedupe_key NOT IN (
+                            SELECT dedupe_key FROM dedupe_history ORDER BY accepted_at DESC, dedupe_key ASC LIMIT ?
+                        )
+                        """,
+                    arguments: [maxHistory]
+                )
+            }
+        }
     }
 
     @discardableResult
     public func enqueue(_ item: ClipItem, now: Double, nextAttemptAt: Double) -> QueueEntry {
         lock.lock(); defer { lock.unlock() }
-        // 若同 infohash 已在队中，直接返回已有记录，保证唯一索引不变量
         if let ih = item.infohash, let existing = _entries.first(where: { $0.infohash == ih }) {
             return existing
         }
@@ -455,16 +480,44 @@ public final class QueueStore: @unchecked Sendable {
             nextAttemptAt: nextAttemptAt,
             lastError: nil
         )
+        let seq = nextSeq
+        nextSeq += 1
         _entries.append(entry)
+        var evictedIDs: [String] = []
         if _entries.count > Self.maxEntries {
-            _entries.removeFirst(_entries.count - Self.maxEntries)
+            let overflow = _entries.count - Self.maxEntries
+            evictedIDs = _entries.prefix(overflow).map { $0.id }
+            _entries.removeFirst(overflow)
         }
-        noteAccepted(item, now: now)
-        save()
+        let keys = dedupeKeys(for: item)
+        for key in keys { history[key] = now }
+        let trimmedHistory = trimHistory()
+        writeTx { db in
+            try Self.insertEntry(db, entry: entry, seq: seq)
+            for id in evictedIDs {
+                try db.execute(sql: "DELETE FROM queue_entries WHERE id = ?", arguments: [id])
+            }
+            for key in keys {
+                try db.execute(
+                    sql: "INSERT OR REPLACE INTO dedupe_history (dedupe_key, accepted_at) VALUES (?, ?)",
+                    arguments: [key, now]
+                )
+            }
+            if trimmedHistory {
+                try db.execute(
+                    sql: """
+                        DELETE FROM dedupe_history WHERE dedupe_key NOT IN (
+                            SELECT dedupe_key FROM dedupe_history ORDER BY accepted_at DESC, dedupe_key ASC LIMIT ?
+                        )
+                        """,
+                    arguments: [maxHistory]
+                )
+            }
+        }
         return entry
     }
 
-    // MARK: - 发送
+    // MARK: - 发送与任务追踪
 
     public func nextReady(now: Double) -> QueueEntry? {
         lock.lock(); defer { lock.unlock() }
@@ -475,10 +528,19 @@ public final class QueueStore: @unchecked Sendable {
     public func markSent(_ id: String, result: ResultRecord, tracking job: TrackedJob? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let previous = (_entries, _results, _jobs)
-        if let job, !_jobs.contains(where: { $0.key == job.key }) { _jobs.append(job) }
+        var addedJob: TrackedJob?
+        if let job, !_jobs.contains(where: { $0.key == job.key }) {
+            _jobs.append(job)
+            addedJob = job
+        }
         _entries.removeAll { $0.id == id }
-        append(result)
-        guard save() else {
+        let needsTrim = appendResult(result)
+        guard writeTx(markDirtyOnFailure: false, { db in
+            try db.execute(sql: "DELETE FROM queue_entries WHERE id = ?", arguments: [id])
+            if let addedJob { try Self.upsertJob(db, addedJob) }
+            try Self.insertResult(db, result)
+            if needsTrim { try Self.trimResults(db, maxResults: maxResults) }
+        }) else {
             (_entries, _results, _jobs) = previous
             return false
         }
@@ -495,7 +557,13 @@ public final class QueueStore: @unchecked Sendable {
         guard let index = _jobs.firstIndex(where: { $0.key == key }) else { return }
         _jobs[index].nextCheckAt = until
         _jobs[index].attempts = failed ? _jobs[index].attempts + 1 : 0
-        save()
+        let attempts = _jobs[index].attempts
+        writeTx { db in
+            try db.execute(
+                sql: "UPDATE tracked_jobs SET next_check_at = ?, attempts = ? WHERE job_key = ?",
+                arguments: [until, attempts, key]
+            )
+        }
     }
 
     @discardableResult
@@ -503,15 +571,18 @@ public final class QueueStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let previous = (_jobs, _results)
         _jobs.removeAll { $0.key == key }
-        append(result)
-        guard save() else {
+        let needsTrim = appendResult(result)
+        guard writeTx(markDirtyOnFailure: false, { db in
+            try db.execute(sql: "DELETE FROM tracked_jobs WHERE job_key = ?", arguments: [key])
+            try Self.insertResult(db, result)
+            if needsTrim { try Self.trimResults(db, maxResults: maxResults) }
+        }) else {
             (_jobs, _results) = previous
             return false
         }
         return true
     }
 
-    /// 清理超过 maxAge 的过期网页任务（含切换 NAS 地址后遗留的旧服务器任务）。
     @discardableResult
     public func pruneExpiredJobs(now: Double, maxAge: TimeInterval) -> Int {
         lock.lock(); defer { lock.unlock() }
@@ -520,10 +591,20 @@ public final class QueueStore: @unchecked Sendable {
         let previous = (_jobs, _results)
         let expiredKeys = Set(expired.map { $0.key })
         _jobs.removeAll { expiredKeys.contains($0.key) }
+        var inserted: [ResultRecord] = []
+        var needsTrim = false
         for _ in expired {
-            append(ResultRecord(at: now, kind: "url", status: "error", detail: "网页任务超过 24 小时未完成，已停止轮询"))
+            let rec = ResultRecord(at: now, kind: "url", status: "error", detail: "网页任务超过 24 小时未完成，已停止轮询")
+            inserted.append(rec)
+            if appendResult(rec) { needsTrim = true }
         }
-        guard save() else {
+        guard writeTx(markDirtyOnFailure: false, { db in
+            for key in expiredKeys {
+                try db.execute(sql: "DELETE FROM tracked_jobs WHERE job_key = ?", arguments: [key])
+            }
+            for rec in inserted { try Self.insertResult(db, rec) }
+            if needsTrim { try Self.trimResults(db, maxResults: maxResults) }
+        }) else {
             (_jobs, _results) = previous
             return 0
         }
@@ -536,120 +617,64 @@ public final class QueueStore: @unchecked Sendable {
         _entries[idx].attempts += 1
         _entries[idx].lastError = error
         _entries[idx].nextAttemptAt = now + retryIn
-        save()
+        let updated = _entries[idx]
+        writeTx { db in
+            try db.execute(
+                sql: "UPDATE queue_entries SET attempts = ?, last_error = ?, next_attempt_at = ? WHERE id = ?",
+                arguments: [updated.attempts, updated.lastError, updated.nextAttemptAt, id]
+            )
+        }
     }
 
-    /// 让一整个队列立刻可以重试（用户点“现在重试”）。
     public func kickAll(now: Double) {
         lock.lock(); defer { lock.unlock() }
         for idx in _entries.indices { _entries[idx].nextAttemptAt = now }
         for idx in _jobs.indices { _jobs[idx].nextCheckAt = now }
-        save()
+        writeTx { db in
+            try db.execute(sql: "UPDATE queue_entries SET next_attempt_at = ?", arguments: [now])
+            try db.execute(sql: "UPDATE tracked_jobs SET next_check_at = ?", arguments: [now])
+        }
     }
 
     public func record(_ result: ResultRecord) {
         lock.lock(); defer { lock.unlock() }
-        append(result)
-        save()
+        let needsTrim = appendResult(result)
+        writeTx { db in
+            try Self.insertResult(db, result)
+            if needsTrim { try Self.trimResults(db, maxResults: maxResults) }
+        }
     }
 
-    private func append(_ result: ResultRecord) {
+    private func appendResult(_ result: ResultRecord) -> Bool {
         _results.append(result)
-        if _results.count > maxResults { _results.removeFirst(_results.count - maxResults) }
+        if _results.count > maxResults {
+            _results.removeFirst(_results.count - maxResults)
+            return true
+        }
+        return false
     }
 
-    private func trimHistory(now: Double) {
-        _ = now
-        if history.count <= maxHistory { return }
-        let sorted = history.sorted { $0.value > $1.value }
+    @discardableResult
+    private func trimHistory() -> Bool {
+        guard history.count > maxHistory else { return false }
+        let sorted = history.sorted {
+            $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key
+        }
         history = Dictionary(uniqueKeysWithValues: sorted.prefix(maxHistory).map { ($0.key, $0.value) })
+        return true
     }
 
-    // MARK: - 事务化 ACID 落盘
+    // MARK: - 显式全量落盘兜底（所有写方法已实时增量落盘；仅持久化曾失败时全量重写）
 
     @discardableResult
     public func save() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let queue = dbQueue else {
+        guard dbQueue != nil else {
             _persistenceFailed = true
+            needsFullSync = true
             return false
         }
-        let snapshotEntries = Array(_entries.suffix(Self.maxEntries))
-        let snapshotHistory = history
-        let snapshotResults = Array(_results.suffix(maxResults))
-        let snapshotJobs = _jobs
-        do {
-            try queue.write { db in
-                try db.execute(sql: "DELETE FROM queue_entries")
-                var seq = 1
-                for entry in snapshotEntries {
-                    try db.execute(
-                        sql: """
-                            INSERT OR REPLACE INTO queue_entries
-                                (id, kind, value, infohash, captured_at, attempts, next_attempt_at, last_error, created_seq)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                        arguments: [
-                            entry.id,
-                            entry.kind.rawValue,
-                            entry.value,
-                            entry.infohash,
-                            entry.capturedAt,
-                            entry.attempts,
-                            entry.nextAttemptAt,
-                            entry.lastError,
-                            seq,
-                        ]
-                    )
-                    seq += 1
-                }
-
-                try db.execute(sql: "DELETE FROM dedupe_history")
-                for (k, v) in snapshotHistory {
-                    try db.execute(
-                        sql: "INSERT INTO dedupe_history (dedupe_key, accepted_at) VALUES (?, ?)",
-                        arguments: [k, v]
-                    )
-                }
-
-                try db.execute(sql: "DELETE FROM result_records")
-                for rec in snapshotResults {
-                    try db.execute(
-                        sql: "INSERT INTO result_records (at, kind, status, detail) VALUES (?, ?, ?, ?)",
-                        arguments: [rec.at, rec.kind, rec.status, rec.detail]
-                    )
-                }
-
-                try db.execute(sql: "DELETE FROM tracked_jobs")
-                for job in snapshotJobs {
-                    try db.execute(
-                        sql: """
-                            INSERT INTO tracked_jobs
-                                (job_key, id, server, created_at, next_check_at, attempts)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            """,
-                        arguments: [
-                            job.key,
-                            job.id,
-                            job.server,
-                            job.createdAt,
-                            job.nextCheckAt,
-                            job.attempts,
-                        ]
-                    )
-                }
-            }
-            _persistenceFailed = false
-            return true
-        } catch {
-            _persistenceFailed = true
-            return false
-        }
-    }
-
-    // 仅测试用：确认历史里有什么。
-    public func hasHistory(_ item: ClipItem) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return dedupeKeys(for: item).contains { history[$0] != nil }
+        if !_persistenceFailed && !needsFullSync { return true }
+        return fullRewriteLocked()
     }
 }

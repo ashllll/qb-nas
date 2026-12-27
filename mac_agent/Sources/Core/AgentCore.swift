@@ -53,6 +53,7 @@ public actor AgentCore {
     private var cachedKey: String?
     private var keyCacheValidUntil: Double = 0
     private var running = false
+    private var lifecycleToken: UInt64 = 0
     private var failureNotified = false
     private var keyMissingNotified = false
     private var keyRejectedNotified = false
@@ -103,10 +104,13 @@ public actor AgentCore {
     public func start() async {
         guard !running else { return }
         running = true
+        lifecycleToken &+= 1
+        let token = lifecycleToken
         // 启动时在主线程读取初始剪贴板计数，避免把旧内容再收一遍。
         if let pb = pasteboard {
             lastChangeCount = await MainActor.run { pb.changeCount }
         }
+        guard running, lifecycleToken == token else { return }
         state.queueCount = store.queueCount
         state.trackedJobCount = store.jobs.count
         if let warning = store.migrationWarning {
@@ -119,21 +123,33 @@ public actor AgentCore {
         }
         nextHealthAt = 0
         await publish(force: true)
+        guard running, lifecycleToken == token else { return }
 
+        loopTask?.cancel()
         loopTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(200))
             while !Task.isCancelled {
                 guard let self else { break }
+                guard await self.isActive(token: token) else { break }
                 await self.tick()
                 try? await Task.sleep(for: .seconds(1))
             }
         }
     }
 
+    private func isActive(token: UInt64) -> Bool {
+        running && lifecycleToken == token
+    }
+
     public func stop() async {
         running = false
-        loopTask?.cancel()
+        lifecycleToken &+= 1
+        let stopToken = lifecycleToken
+        let loop = loopTask
         loopTask = nil
+        loop?.cancel()
+        await loop?.value
+        guard lifecycleToken == stopToken else { return }
         let tasks = Array(inFlightTasks.values)
         for task in tasks {
             task.cancel()
@@ -142,6 +158,7 @@ public actor AgentCore {
         for task in tasks {
             _ = await task.value
         }
+        guard lifecycleToken == stopToken else { return }
         inFlightSend = false
         inFlightHealth = false
         inFlightJob = false
@@ -204,6 +221,7 @@ public actor AgentCore {
         } else if let pb = pasteboard {
             lastChangeCount = await MainActor.run { pb.changeCount }
         }
+        guard running else { return }
         maybeProbeHealth(t)
         maybeSend(t)
         maybeCheckJob(t)
@@ -234,6 +252,7 @@ public actor AgentCore {
             guard current > 0 else { return (current, nil) }
             return (current, pb.string())
         }
+        guard running else { return }
         let count = readResult.0
         guard count != lastChangeCount else { return }
         lastChangeCount = count
@@ -371,7 +390,7 @@ public actor AgentCore {
                                   kind: entry.kind.rawValue,
                                   status: response.status,
                                   detail: detail(for: entry, response: response))
-        let tracking = response.jobID.map { TrackedJob(id: $0, server: server.absoluteString) }
+        let tracking = response.jobID.map { TrackedJob(id: $0, server: server.absoluteString, createdAt: now) }
         guard store.markSent(entry.id, result: result, tracking: tracking) else {
             state.lastError = "本地记录未保存，将自动重试"
             nextSendAt = now + 30
@@ -434,7 +453,12 @@ public actor AgentCore {
         case .http(let code, _) where code == 400 || code == 404 || code == 422:
             let result = ResultRecord(at: now, kind: entry.kind.rawValue, status: "rejected",
                                       detail: "NAS 拒收：\(error.shortDescription)")
-            store.markSent(entry.id, result: result)
+            guard store.markSent(entry.id, result: result) else {
+                state.lastError = "本地记录未保存，将自动重试"
+                nextSendAt = now + 30
+                await publish(force: true)
+                return
+            }
             state.queueCount = store.queueCount
             state.results = store.results.suffix(6).reversed()
             state.lastError = "NAS 拒收这条链接"
@@ -554,6 +578,7 @@ public actor AgentCore {
     }
 
     private func publish(force: Bool = false) async {
+        guard running else { return }
         let snapshot = state
         if !force, let lastPublished, lastPublished == snapshot { return }
         lastPublished = snapshot
@@ -572,13 +597,7 @@ public extension QueueEntry {
     var shortLabel: String {
         switch kind {
         case .magnet:
-            if let range = value.range(of: "xt=urn:btih:", options: .caseInsensitive) {
-                let tail = value[range.upperBound...]
-                let end = tail.firstIndex(where: { $0 == "&" || $0 == "#" }) ?? tail.endIndex
-                let raw = String(tail[tail.startIndex..<end])
-                if let normalized = Classifier.normalizeInfohash(raw) { return Redact.hashPrefix(normalized) }
-            }
-            return "磁力"
+            return (infohash ?? Classifier.infohash(fromMagnet: value)).map(Redact.hashPrefix) ?? "磁力"
         case .url:
             return Redact.host(value)
         }

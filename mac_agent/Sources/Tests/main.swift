@@ -337,25 +337,28 @@ final class TestPasteboard: PasteboardSource {
 }
 
 final class TestNAS: URLProtocol, @unchecked Sendable {
-    static let lock = NSLock()
-    nonisolated(unsafe) static var responses: [String: (Int, [String: Any])] = [:]
-    nonisolated(unsafe) static var recordedHeaders: [String: [String: String]] = [:]
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var responses: [String: (Int, [String: Any])] = [:]
+        var recordedHeaders: [String: [String: String]] = [:]
+    }
+    private static let state = State()
     static func respond(_ path: String, _ body: [String: Any], code: Int = 200) {
-        lock.lock(); defer { lock.unlock() }
-        responses[path] = (code, body)
+        state.lock.lock(); defer { state.lock.unlock() }
+        state.responses[path] = (code, body)
     }
     static func header(for path: String, name: String) -> String? {
-        lock.lock(); defer { lock.unlock() }
-        return recordedHeaders[path]?[name]
+        state.lock.lock(); defer { state.lock.unlock() }
+        return state.recordedHeaders[path]?[name]
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let path = request.url!.path
-        Self.lock.lock()
-        Self.recordedHeaders[path] = request.allHTTPHeaderFields ?? [:]
-        let result = Self.responses[path] ?? (404, [:])
-        Self.lock.unlock()
+        Self.state.lock.lock()
+        Self.state.recordedHeaders[path] = request.allHTTPHeaderFields ?? [:]
+        let result = Self.state.responses[path] ?? (404, [:])
+        Self.state.lock.unlock()
         let data = try! JSONSerialization.data(withJSONObject: result.1)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: result.0,
                                                             httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
@@ -535,6 +538,17 @@ uninstallDefaults.set(true, forKey: "didPromptKey")
 Installer.clearUserDefaults(uninstallDefaults)
 check(uninstallDefaults.string(forKey: "baseURL") == nil && !uninstallDefaults.bool(forKey: "paused") && !uninstallDefaults.bool(forKey: "didPromptKey"),
       "clearUserDefaults 清理 UserDefaults 偏好键")
+
+print("== 边界安全与解码回归（私有 IPv4 前缀域名 / httpbin / 24h 时间 / 空 job_id）")
+check(!Settings.isLocalOrPrivateHost("192.168.1.1.nip.io"), "192.168.1.1.nip.io 不是私有 IPv4")
+check(!Settings.isLocalOrPrivateHost("10.0.0.1.attacker.com"), "10.0.0.1.attacker.com 不是私有 IPv4")
+check(Settings.normalizedBaseURL(from: "192.168.1.1.nip.io")?.scheme == "https", "带私有 IP 前缀的公网域名默认补 https")
+check(MenuBuilder.prettyAddress("httpbin.org") == "httpbin.org", "http 开头公网域名正确解析主机名")
+check(!MenuBuilder.prettyAddress("http://user:secret@192.168.1.5:8899").contains("secret"), "含凭据的旧地址不会在菜单栏泄露密码")
+let afternoon = Calendar.current.date(from: DateComponents(year: 2026, month: 6, day: 1, hour: 15, minute: 5))!.timeIntervalSince1970
+check(MenuBuilder.timeText(afternoon) == "15:05", "timeText 始终使用 24 小时制 HH:mm")
+let emptyJobResp = try! JSONDecoder().decode(IngestResponse.self, from: Data(#"{"ok":true,"status":"accepted","job_id":""}"#.utf8))
+check(emptyJobResp.jobID == nil, "空字符串 job_id 归一化为 nil，不产生无效 TrackedJob")
 
 print("")
 print(failures == 0 ? "通过 \(checks) 项" : "失败 \(failures)/\(checks) 项")

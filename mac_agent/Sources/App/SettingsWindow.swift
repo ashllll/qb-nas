@@ -25,8 +25,8 @@ final class SettingsModel: ObservableObject {
     let supportPath: String
     let version: String
     private let settings: AgentSettings
-    var onSaved: (() -> Void)?
-    var onToggleLogin: ((Bool) async -> LoginItemOutcome)?
+    var onSaved: (@MainActor () -> Void)?
+    var onToggleLogin: (@MainActor @Sendable (Bool) async -> LoginItemOutcome)?
 
     init(settings: AgentSettings, launchAtLogin: Bool, installed: Bool) {
         self.settings = settings

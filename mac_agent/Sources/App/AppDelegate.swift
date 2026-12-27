@@ -126,7 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 isTerminating = true
                 exit(0)
             }
-            guard instanceLock.acquire(retryFor: 1.0) else {
+            guard await instanceLock.acquireAsync(retryFor: 1.0) else {
                 isTerminating = true
                 exit(0)
             }
@@ -145,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return .failed
         } catch {
             log.warn("注册登录项失败：\(error.localizedDescription)")
-            guard instanceLock.acquire(retryFor: 1.0) else {
+            guard await instanceLock.acquireAsync(retryFor: 1.0) else {
                 isTerminating = true
                 exit(0)
             }
@@ -160,6 +160,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private var terminationReplied = false
+
+    private func finishTerminationReply() {
+        guard !terminationReplied else { return }
+        terminationReplied = true
+        instanceLock.release()
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isTerminating || isUninstalling {
             return .terminateNow
@@ -170,14 +179,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         isTerminating = true
         Task { @MainActor [weak self] in
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await activeCore.stop() }
-                group.addTask { try? await Task.sleep(for: .seconds(2)) }
-                await group.next()
-                group.cancelAll()
-            }
-            self?.instanceLock.release()
-            NSApp.reply(toApplicationShouldTerminate: true)
+            await activeCore.stop()
+            self?.finishTerminationReply()
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            self?.finishTerminationReply()
         }
         return .terminateLater
     }
@@ -337,7 +344,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: - 登录项
+    // MARK: - 登录项与窗口复用辅助
+
+    private func registerManagedLoginItem(showAlert: Bool = false) -> LoginItemOutcome {
+        do {
+            let status = try LaunchAgent.register()
+            log.info("登录项注册结果：\(status.rawValue)")
+            if status == .enabled { return .enabled }
+            if status == .requiresApproval {
+                LaunchAgent.openLoginItemsSettings()
+                return .requiresApproval
+            }
+            return .failed
+        } catch {
+            if showAlert {
+                showSimpleAlert(title: "没能启用登录项", message: "错误：\(error.localizedDescription)")
+            }
+            return .failed
+        }
+    }
+
+    private func makeWindow<V: View>(
+        title: String,
+        rootView: V,
+        resizable: Bool = false,
+        size: NSSize? = nil
+    ) -> NSWindow {
+        let hosting = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = title
+        window.styleMask = resizable ? [.titled, .closable, .resizable] : [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        if let size { window.setContentSize(size) }
+        window.center()
+        return window
+    }
 
     private func toggleLoginItem() {
         guard Installer.isInstalled else {
@@ -348,13 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             LaunchAgent.unregister()
             log.info("登录项已移除")
         } else if LaunchAgent.isManagedByLaunchd() {
-            do {
-                let status = try LaunchAgent.register()
-                log.info("登录项注册结果：\(status.rawValue)")
-                if status == .requiresApproval { LaunchAgent.openLoginItemsSettings() }
-            } catch {
-                showSimpleAlert(title: "没能启用登录项", message: "错误：\(error.localizedDescription)")
-            }
+            _ = registerManagedLoginItem(showAlert: true)
         } else {
             Task { @MainActor [weak self] in
                 await self?.registerLoginItemAndHandOffIfEnabled(restartCoreIfKept: true)
@@ -387,34 +422,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             model.onToggleLogin = { [weak self] want in
                 guard let self else { return .failed }
-                if want {
-                    guard Installer.isInstalled else { self.showInstallPrompt(); return .failed }
-                    if LaunchAgent.isManagedByLaunchd() {
-                        do {
-                            let status = try LaunchAgent.register()
-                            if status == .enabled { return .enabled }
-                            if status == .requiresApproval {
-                                LaunchAgent.openLoginItemsSettings()
-                                return .requiresApproval
-                            }
-                            return .failed
-                        } catch {
-                            return .failed
-                        }
-                    }
-                    return await self.registerLoginItemAndHandOffIfEnabled(restartCoreIfKept: true)
-                } else {
+                if !want {
                     LaunchAgent.unregister()
                     return .disabled
                 }
+                guard Installer.isInstalled else { self.showInstallPrompt(); return .failed }
+                if LaunchAgent.isManagedByLaunchd() {
+                    return self.registerManagedLoginItem()
+                }
+                return await self.registerLoginItemAndHandOffIfEnabled(restartCoreIfKept: true)
             }
-            let hosting = NSHostingController(rootView: SettingsView(model: model, notifications: notifications))
-            let window = NSWindow(contentViewController: hosting)
-            window.title = "QBNAS 剪贴板代理 · 设置"
-            window.styleMask = [.titled, .closable]
-            window.isReleasedWhenClosed = false
-            window.center()
-            settingsWindow = window
+            settingsWindow = makeWindow(
+                title: "QBNAS 剪贴板代理 · 设置",
+                rootView: SettingsView(model: model, notifications: notifications)
+            )
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
@@ -427,14 +448,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                        settings: settings,
                                        log: log)
             selfCheckModel = model
-            let hosting = NSHostingController(rootView: SelfCheckView(model: model))
-            let window = NSWindow(contentViewController: hosting)
-            window.title = "自检与日志"
-            window.styleMask = [.titled, .closable, .resizable]
-            window.isReleasedWhenClosed = false
-            window.setContentSize(NSSize(width: 560, height: 460))
-            window.center()
-            selfCheckWindow = window
+            selfCheckWindow = makeWindow(
+                title: "自检与日志",
+                rootView: SelfCheckView(model: model),
+                resizable: true,
+                size: NSSize(width: 560, height: 460)
+            )
         }
         selfCheckModel?.reload()
         NSApp.activate(ignoringOtherApps: true)
@@ -472,7 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             guard let self else { return }
                             if let errorDesc {
                                 self.log.warn("启动已安装副本失败：\(errorDesc)")
-                                guard self.instanceLock.acquire(retryFor: 1.0) else {
+                                guard await self.instanceLock.acquireAsync(retryFor: 1.0) else {
                                     self.isTerminating = true
                                     NSApp.terminate(nil)
                                     return
@@ -497,14 +516,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.installWindow = nil
         })
         if installWindow == nil {
-            let hosting = NSHostingController(rootView: InstallView(model: model))
-            let window = NSWindow(contentViewController: hosting)
-            window.title = "安装 QBNAS 剪贴板代理"
-            window.styleMask = [.titled, .closable]
-            window.isReleasedWhenClosed = false
-            window.center()
-            installWindow = window
-            window.delegate = nil
+            installWindow = makeWindow(
+                title: "安装 QBNAS 剪贴板代理",
+                rootView: InstallView(model: model)
+            )
         }
         NSApp.activate(ignoringOtherApps: true)
         installWindow?.makeKeyAndOrderFront(nil)

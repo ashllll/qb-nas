@@ -13,6 +13,7 @@ app.setActivationPolicy(.accessory)
 let outDir = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "build")
 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
+@MainActor
 func capture<V: View>(_ view: V, size: NSSize, name: String, scale: CGFloat = 2) {
     let hosting = NSHostingController(rootView: view)
     let window = NSWindow(contentViewController: hosting)
@@ -33,6 +34,7 @@ func capture<V: View>(_ view: V, size: NSSize, name: String, scale: CGFloat = 2)
     window.orderOut(nil)
 }
 
+@MainActor
 func menuBarStrip() {
     let size = NSSize(width: 260, height: 30)
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,

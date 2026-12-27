@@ -71,10 +71,6 @@ public enum Keychain {
         return .found(value)
     }
 
-    public static func read() -> String? {
-        readResult().value
-    }
-
     /// 先 SecItemUpdate，遇 errSecItemNotFound 再 SecItemAdd，消除读后写 TOCTOU 竞态。
     public static func write(_ value: String) throws {
         let data = Data(value.utf8)
@@ -108,10 +104,5 @@ public enum Keychain {
     public static func delete() -> OSStatus {
         let status = SecItemDelete(baseQuery() as CFDictionary)
         return status == errSecItemNotFound ? errSecSuccess : status
-    }
-
-    public static func hasKey() -> Bool {
-        if case .found = readResult() { return true }
-        return false
     }
 }

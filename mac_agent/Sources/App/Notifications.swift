@@ -14,8 +14,8 @@ final class AgentNotifications: NSObject, ObservableObject, UNUserNotificationCe
     @Published private(set) var testing = false
     @Published private(set) var authorization: UNAuthorizationStatus?
 
-    var onOpenDestination: ((String) -> Void)?
-    var onError: ((String) -> Void)?
+    var onOpenDestination: (@MainActor (String) -> Void)?
+    var onError: (@MainActor (String) -> Void)?
     private let center = UNUserNotificationCenter.current()
 
     override init() {

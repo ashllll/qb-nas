@@ -14,13 +14,7 @@ public final class InstanceLock: @unchecked Sendable {
     /// 尝试获取排他锁；支持短退避重试（供 launchd 受管实例等待移交方放锁退出）。
     @discardableResult
     public func acquire(retryFor timeout: TimeInterval = 0) -> Bool {
-        let dir = lockURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(
-            at: dir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        Settings.ensurePrivateDirectory(lockURL.deletingLastPathComponent())
 
         let deadline = Date().addingTimeInterval(max(0, timeout))
         while true {
@@ -30,11 +24,24 @@ public final class InstanceLock: @unchecked Sendable {
         }
     }
 
+    /// 异步尝试获取排他锁（供 @MainActor 异步流程使用，不阻塞主线程）。
+    @discardableResult
+    public func acquireAsync(retryFor timeout: TimeInterval = 0) async -> Bool {
+        Settings.ensurePrivateDirectory(lockURL.deletingLastPathComponent())
+
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        while true {
+            if tryAcquireOnce() { return true }
+            if timeout <= 0 || Date() >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     private func tryAcquireOnce() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         if fd >= 0 { return true }
-        let descriptor = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { return false }
         if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
             fd = descriptor
