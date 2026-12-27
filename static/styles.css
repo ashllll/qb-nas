@@ -2,19 +2,19 @@
    Magnet Harvester — Polarity Design System v2.0.0
    See static/design.md for the full design specification.
    ============================================================
-   Token glossary (new → old alias kept for JS compat):
-     --space-0       deepest bg (was --bg)
-     --space-1       main bg    (was --glass)
-     --space-2       elevated   (was --glass-strong)
-     --space-3       hover      (was --glass-muted)
+   Token glossary:
+     --space-0       deepest bg
+     --space-1       main bg
+     --space-2       elevated
+     --space-3       hover
      --space-4       border emp
-     --pole-north    primary    (was --blue)
+     --pole-north    primary
      --pole-south    focus ring (secondary)
-     --border-normal boundary   (was --line)
-     --border-strong boundary   (was --line-strong)
-     --text-primary  body text  (was --text)
-     --text-secondary muted     (was --muted)
-     --text-tertiary faint      (was --faint)
+     --border-normal boundary
+     --border-strong boundary
+     --text-primary  body text
+     --text-secondary muted
+     --text-tertiary faint
      --success       green
      --warning       amber
      --danger        red
@@ -96,24 +96,6 @@
   --dur-fast: 120ms;
   --dur-normal: 200ms;
   --dur-slow: 400ms;
-
-  /* Legacy aliases — keep JS and old class refs working */
-  --bg: var(--space-0);
-  --glass: var(--space-1);
-  --glass-strong: var(--space-2);
-  --glass-muted: var(--space-3);
-  --sidebar: var(--space-2);
-  --line: var(--border-normal);
-  --line-strong: var(--border-strong);
-  --text: var(--text-primary);
-  --muted: var(--text-secondary);
-  --faint: var(--text-tertiary);
-  --blue: var(--pole-north);
-  --blue-strong: var(--pole-north-hover);
-  --green: var(--success);
-  --amber: var(--warning);
-  --red: var(--danger);
-  --purple: #bc8cff;
 }
 /* ---- Token layer: light mode override ---- */
 @media (prefers-color-scheme: light) {
@@ -139,17 +121,6 @@
     --success-muted: rgba(45, 164, 78, 0.08);
     --warning-muted: rgba(210, 153, 34, 0.08);
     --danger-muted: rgba(248, 81, 73, 0.07);
-
-    /* Category bg (light — slightly more opaque for readability) */
-    --cat-电影-bg: rgba(88, 166, 255, 0.1);
-    --cat-电视剧-bg: rgba(188, 140, 255, 0.1);
-    --cat-动漫-bg: rgba(255, 150, 125, 0.1);
-    --cat-音乐-bg: rgba(63, 185, 80, 0.1);
-    --cat-游戏-bg: rgba(247, 120, 186, 0.1);
-    --cat-软件-bg: rgba(210, 153, 34, 0.1);
-    --cat-综艺-bg: rgba(121, 192, 255, 0.1);
-    --cat-纪录片-bg: rgba(20, 201, 201, 0.1);
-    --cat-其他-bg: rgba(141, 155, 174, 0.1);
     --cat-pending-bg: rgba(75, 90, 110, 0.08);
   }
 }
@@ -165,10 +136,10 @@ body {
 }
 body {
   margin: 0;
-  color: var(--text);
+  color: var(--text-primary);
   font-family: var(--font);
   font-size: 13px;
-  background: var(--bg);
+  background: var(--space-0);
   overflow: hidden;
 }
 button,
@@ -350,6 +321,9 @@ button.status-chip:hover {
   min-height: 0;
   overflow-y: auto;
 }
+.inspector-scroll {
+  flex: 1;
+}
 .section {
   padding: 16px;
   border-bottom: 1px solid var(--border-subtle);
@@ -491,10 +465,35 @@ button.status-chip:hover {
   gap: 8px;
 }
 .stat {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
   padding: 10px;
   border: 1px solid var(--border-normal);
   border-radius: 6px;
   background: var(--space-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast) ease,
+    background var(--dur-fast) ease;
+}
+.stat:hover {
+  border-color: var(--border-strong);
+  background: var(--space-2);
+}
+.stat:focus-visible {
+  outline: 2px solid var(--pole-south);
+  outline-offset: 2px;
+}
+.stat[aria-pressed="true"] {
+  border-color: var(--pole-north);
+  background: var(--north-muted);
+}
+.stat-wide {
+  grid-column: 1 / -1;
 }
 .stat-value {
   font-family: var(--mono);
@@ -642,9 +641,6 @@ button.status-chip:hover {
   padding: 4px 12px;
   border-top: 1px solid var(--border-subtle);
   background: var(--space-2);
-}
-.pagination[hidden] {
-  display: none;
 }
 .page-info {
   margin-right: auto;
@@ -828,6 +824,8 @@ tbody tr.selected {
   line-height: 1.5;
 }
 .inspector {
+  display: flex;
+  flex-direction: column;
   background: var(--space-2);
   border-left: 1px solid var(--border-normal);
   overflow: hidden;
@@ -849,14 +847,17 @@ tbody tr.selected {
 .connection-result {
   min-height: 34px;
   display: flex;
-  align-items: center;
-  margin-top: 10px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 10px 0 0;
   padding: 7px 9px;
   color: var(--text-secondary);
   border: 1px solid var(--border-normal);
   border-radius: 6px;
   background: var(--space-1);
   font-size: 11px;
+  line-height: 1.5;
 }
 .connection-result.success {
   color: var(--success);
@@ -1070,9 +1071,6 @@ svg {
   color: var(--text-primary);
   font-size: 11px;
   box-shadow: inset 2px 0 0 0 var(--border-strong);
-}
-.batch-bar[hidden] {
-  display: none;
 }
 .batch-bar[data-status="queued"] {
   box-shadow: inset 2px 0 0 0 var(--text-secondary);
@@ -1348,9 +1346,6 @@ svg {
   border-radius: 8px;
   box-shadow: var(--shadow);
 }
-.mac-popover[hidden] {
-  display: none;
-}
 .mac-popover-head {
   display: flex;
   align-items: baseline;
@@ -1575,42 +1570,13 @@ svg {
 }
 
 /* ============================================================
-   失败说得清 / 暂停不是失败 —— 状态筛选、暂停配色、通知收敛、危险操作
+   状态筛选、暂停配色、通知收敛、危险操作
    ============================================================ */
-
-/* ---- 统计卡 = 状态筛选（暂停=琥珀：成功路径上的等待，不是失败） ---- */
-.stat {
-  display: block;
-  width: 100%;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition:
-    border-color var(--dur-fast) ease,
-    background var(--dur-fast) ease;
-}
-.stat:hover {
-  border-color: var(--border-strong);
-  background: var(--space-2);
-}
-.stat:focus-visible {
-  outline: 2px solid var(--pole-south);
-  outline-offset: 2px;
-}
-.stat[aria-pressed="true"] {
-  border-color: var(--pole-north);
-  background: var(--north-muted);
-}
-.stat-wide {
-  grid-column: 1 / -1;
-}
 .badge-paused {
   color: var(--warning);
   background: var(--warning-muted);
 }
 
-/* ---- 状态筛选生效时的可视提示：表格变短不是"丢了" ---- */
 .status-filter-chip {
   display: inline-flex;
   align-items: center;
@@ -1626,15 +1592,11 @@ svg {
   cursor: pointer;
   user-select: none;
 }
-.status-filter-chip[hidden] {
-  display: none;
-}
 .status-filter-chip:focus-visible {
   outline: 2px solid var(--pole-south);
   outline-offset: 2px;
 }
 
-/* ---- 通知：一条动作一条；重复折叠成 ×N，带"下一步" ---- */
 .toast-body {
   display: grid;
   gap: 3px;
@@ -1649,9 +1611,6 @@ svg {
   font-family: var(--mono);
   font-size: 10px;
 }
-.toast-count[hidden] {
-  display: none;
-}
 .toast-hint {
   color: var(--text-secondary);
   font-size: 11px;
@@ -1659,14 +1618,8 @@ svg {
   overflow-wrap: anywhere;
 }
 
-/* ---- 连接设置：原因 + 下一步分两行，错误不再只剩 4 秒 ---- */
-.connection-result {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  line-height: 1.5;
-}
 .connection-hint {
+  margin: 0;
   color: var(--text-tertiary);
   font-size: 10px;
   line-height: 1.5;
@@ -1692,7 +1645,6 @@ svg {
 .auth-state.muted {
   color: var(--text-tertiary);
 }
-/* ---- 危险操作弹窗：作用域、分类计数、必勾确认、失败留在原地 ---- */
 .dialog-breakdown {
   margin: 8px 0 0;
   color: var(--text-secondary);
@@ -1721,9 +1673,6 @@ svg {
   color: var(--danger);
   font-size: 11px;
   line-height: 1.5;
-}
-.dialog-error[hidden] {
-  display: none;
 }
 
 #trackerStatus {

@@ -737,3 +737,165 @@ async def test_frontend_watch_ws_no_livelock_and_seen_at_prune_preserves_server_
         "visTsPreserved": True,
         "prunedToLimit": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_frontend_o1_row_toggle_live_patch_and_batch_event(static_server_url):
+    """验证性能优化不变量：勾选行与 WS 单行更新 O(1) 就地修补 DOM（不重建 <tr>），支持 items_batch_changed。"""
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.add_init_script(
+            """
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) { super(); this.url = url; this.readyState = 1; }
+              send() {}
+              close() { this.readyState = 3; }
+            };
+            """
+        )
+        await page.route(
+            "**/api/**",
+            lambda route: route.fulfill(status=200, content_type="application/json", body="{}"),
+        )
+        await page.goto(static_server_url, wait_until="domcontentloaded")
+        result = await page.evaluate(
+            """
+            () => {
+              handleMsg({
+                type: 'init',
+                items: [
+                  { hash: 'H1', name: 'Movie 1', category: '电影', status: 'queued', updated_at: '2026-12-26T00:00:00Z' },
+                  { hash: 'H2', name: 'Movie 2', category: '电影', status: 'pending', updated_at: '2026-12-26T00:00:01Z' },
+                ],
+              });
+              const rowBefore = document.getElementById('row-H1');
+              toggleRow('H1', true);
+              const sameNodeAfterToggle = document.getElementById('row-H1') === rowBefore;
+              const selectedClass = rowBefore.classList.contains('selected');
+
+              handleMsg({
+                type: 'download_result',
+                hash: 'H1',
+                status: 'downloading',
+                progress: 64,
+                updated_at: '2026-12-26T00:00:05Z',
+              });
+              const sameNodeAfterPatch = document.getElementById('row-H1') === rowBefore;
+              const patchedText = rowBefore.querySelector('.result-text').textContent;
+
+              handleMsg({
+                type: 'items_batch_changed',
+                items: [
+                  { hash: 'H3', name: 'Batch Item 3', category: '动漫', status: 'pending', updated_at: '2026-12-26T00:00:06Z' },
+                ],
+              });
+              renderTable();
+              return {
+                sameNodeAfterToggle,
+                selectedClass,
+                sameNodeAfterPatch,
+                patchedText,
+                batchAdded: Boolean(document.getElementById('row-H3')),
+                totalCount: document.getElementById('totalCount').textContent,
+              };
+            }
+            """
+        )
+        await browser.close()
+
+    assert result == {
+        "sameNodeAfterToggle": True,
+        "selectedClass": True,
+        "sameNodeAfterPatch": True,
+        "patchedText": "下载中 64%",
+        "batchAdded": True,
+        "totalCount": "3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_frontend_round2_setpage_layout_and_sync_fixes(static_server_url):
+    """回归验证第二轮前端审计修复：setPage 保新、.inspector/.stat 布局、el() 空节点与 aria-*、JOB_STATUS.failed。"""
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page(viewport={"width": 1280, "height": 800})
+        await page.add_init_script(
+            """
+            window.WebSocket = class extends EventTarget {
+              static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+              constructor(url) { super(); this.url = url; this.readyState = 1; }
+              send() {}
+              close() { this.readyState = 3; }
+            };
+            """
+        )
+        await page.route(
+            "**/api/**",
+            lambda route: route.fulfill(status=200, content_type="application/json", body="{}"),
+        )
+        await page.goto(static_server_url, wait_until="domcontentloaded")
+        result = await page.evaluate(
+            """
+            () => {
+              // 1) setPage 保留在途 WS 写入的较新版本条目（不被较旧 REST 快照吞掉）
+              const st = new MagnetItemState();
+              st.upsert({
+                hash: "H1",
+                name: "Newer",
+                status: "downloading",
+                updated_at: "2026-12-26T00:00:10Z",
+              });
+              st.setPage([
+                { hash: "H1", name: "Older", status: "queued", updated_at: "2026-12-26T00:00:05Z" },
+                { hash: "H2", name: "Fresh", status: "pending", updated_at: "2026-12-26T00:00:05Z" },
+              ]);
+              const keptNewer = st.items.get("H1")?.status === "downloading" && st.items.has("H2");
+
+              // 2) .inspector 与 .stat 布局均为垂直 flex 列，且 .sidebar-scroll 不与 .activity 平分高度
+              const inspectorStyle = getComputedStyle(document.querySelector(".inspector"));
+              const inspectorScrollStyle = getComputedStyle(
+                document.querySelector(".inspector-scroll")
+              );
+              const sidebarScrollStyle = getComputedStyle(
+                document.querySelector(".sidebar-scroll")
+              );
+              const statStyle = getComputedStyle(document.querySelector(".stat"));
+              const valRect = document.querySelector(".stat .stat-value").getBoundingClientRect();
+              const lblRect = document.querySelector(".stat .stat-label").getBoundingClientRect();
+
+              // 3) el() 过滤空字符串子节点并保留布尔 aria-* 属性
+              const built = el("button", { "aria-pressed": false }, "", "ok");
+
+              // 4) JOB_STATUS 支持 failed 状态
+              const failedOk = jobLabel("failed") === "失败" && jobTone("failed") === "failed";
+
+              return {
+                keptNewer,
+                inspectorFlexCol:
+                  inspectorStyle.display === "flex" && inspectorStyle.flexDirection === "column",
+                inspectorScrollGrows: inspectorScrollStyle.flexGrow === "1",
+                sidebarScrollNoSplit: sidebarScrollStyle.flexGrow === "0",
+                statFlexCol: statStyle.display === "flex" && statStyle.flexDirection === "column",
+                statStacked: lblRect.top > valRect.top,
+                elAriaFalse: built.getAttribute("aria-pressed") === "false",
+                elNoEmptyText: built.childNodes.length === 1 && built.textContent === "ok",
+                failedOk,
+              };
+            }
+            """
+        )
+        await browser.close()
+
+    assert result == {
+        "keptNewer": True,
+        "inspectorFlexCol": True,
+        "inspectorScrollGrows": True,
+        "sidebarScrollNoSplit": True,
+        "statFlexCol": True,
+        "statStacked": True,
+        "elAriaFalse": True,
+        "elNoEmptyText": True,
+        "failedOk": True,
+    }
