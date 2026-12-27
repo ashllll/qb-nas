@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
-import threading
+import asyncio
+
+import pytest
 
 from magnet_harvester.jobs import CrawlJob, JobStore
 from magnet_harvester.models import MagnetItem, TaskStatus
@@ -25,60 +27,50 @@ def _hash(worker: int, index: int) -> str:
     return f"{worker:02X}{index:038X}"
 
 
-def test_concurrent_writes_across_item_and_job_stores(tmp_path):
+@pytest.mark.asyncio
+async def test_concurrent_writes_across_item_and_job_stores(tmp_path):
     db_path = tmp_path / DB_NAME
     items = SQLiteItemStore(db_path)
     jobs = JobStore(db_path)
-    errors: list[BaseException] = []
 
-    def item_writer(worker: int) -> None:
-        try:
-            for index in range(ITEMS_PER_WORKER):
-                hash_key = _hash(worker, index)
-                assert items.add(
-                    MagnetItem(
-                        hash=hash_key,
-                        name=f"item-{worker}-{index}",
-                        magnet=f"magnet:?xt=urn:btih:{hash_key}",
-                    )
+    async def item_writer(worker: int) -> None:
+        for index in range(ITEMS_PER_WORKER):
+            hash_key = _hash(worker, index)
+            assert await items.add(
+                MagnetItem(
+                    hash=hash_key,
+                    name=f"item-{worker}-{index}",
+                    magnet=f"magnet:?xt=urn:btih:{hash_key}",
                 )
-                # 边写边更新（模拟分类/下载状态转换）
-                assert items.update(hash_key, category="电影", status=TaskStatus.classifying)
-                assert items.update_if_status(
-                    hash_key, {TaskStatus.classifying}, status=TaskStatus.pending
-                )
-        except BaseException as exc:  # pragma: no cover - 失败时把异常带回主线程
-            errors.append(exc)
+            )
+            assert await items.update(hash_key, category="电影", status=TaskStatus.classifying)
+            assert await items.update_if_status(
+                hash_key, {TaskStatus.classifying}, status=TaskStatus.pending
+            )
 
-    def job_writer(worker: int) -> None:
-        try:
-            for index in range(ITEMS_PER_WORKER):
-                job_id = f"job-{worker}-{index}"
-                jobs.create(CrawlJob(job_id=job_id, url=f"https://example.com/{job_id}"))
-                jobs.update(job_id, status="running", found=index)
-                jobs.record_event(
-                    event_id=job_id,
-                    kind="url",
-                    value_hash=job_id,
-                    status="accepted",
-                    job_id=job_id,
-                )
-        except BaseException as exc:  # pragma: no cover
-            errors.append(exc)
+    async def job_writer(worker: int) -> None:
+        for index in range(ITEMS_PER_WORKER):
+            job_id = f"job-{worker}-{index}"
+            await jobs.create(CrawlJob(job_id=job_id, url=f"https://example.com/{job_id}"))
+            await jobs.update(job_id, status="running", found=index)
+            await jobs.record_event(
+                event_id=job_id,
+                kind="url",
+                value_hash=job_id,
+                status="accepted",
+                job_id=job_id,
+            )
 
-    threads = [
-        threading.Thread(target=item_writer, args=(worker,)) for worker in range(WORKERS)
-    ] + [threading.Thread(target=job_writer, args=(worker,)) for worker in range(WORKERS)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    await asyncio.gather(
+        *(item_writer(worker) for worker in range(WORKERS)),
+        *(job_writer(worker) for worker in range(WORKERS)),
+    )
 
-    assert errors == [], f"并发写入不应失败：{errors[:3]}"
-    assert items.count == WORKERS * ITEMS_PER_WORKER
-    assert jobs.counts()["total"] == WORKERS * ITEMS_PER_WORKER
+    assert await items.count() == WORKERS * ITEMS_PER_WORKER
+    assert (await jobs.counts())["total"] == WORKERS * ITEMS_PER_WORKER
 
-    # 每一行都完整：没有半截事务留下的 category/status 不一致
-    rows = items.list(limit=WORKERS * ITEMS_PER_WORKER + 1)
+    rows = await items.list(limit=WORKERS * ITEMS_PER_WORKER + 1)
     assert len(rows) == WORKERS * ITEMS_PER_WORKER
     assert all(item.category == "电影" and item.status == TaskStatus.pending for item in rows)
+    await items.dispose()
+    await jobs.dispose()

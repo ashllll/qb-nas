@@ -61,8 +61,18 @@ class ErrorRecord:
 
 
 def _category_from_logger_name(name: str) -> ErrorCategory:
-    low = (name or "").lower()
-    if any(k in low for k in ("crawl", "page_fetch", "site_walker", "dynamic_page", "magnet")):
+    low = (name or "").lower().removeprefix("magnet_harvester.")
+    if any(
+        k in low
+        for k in (
+            "crawl",
+            "page_fetch",
+            "site_walker",
+            "dynamic_page",
+            "magnet_parser",
+            "magnet_sources",
+        )
+    ):
         return ErrorCategory.CRAWLER
     if "classifier" in low:
         return ErrorCategory.CLASSIFIER

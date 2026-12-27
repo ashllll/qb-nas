@@ -9,11 +9,11 @@ def _job(job_id: str = "job-1", url: str = "https://example.com/list", **kwargs)
     return CrawlJob(job_id=job_id, batch_id="batch-1", url=url, depth=2, **kwargs)
 
 
-def test_job_roundtrip_keeps_counters_and_errors(tmp_path):
+async def test_job_roundtrip_keeps_counters_and_errors(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.create(_job())
+    await store.create(_job())
 
-    updated = store.update(
+    updated = await store.update(
         "job-1",
         status=JobStatus.running,
         found=3,
@@ -29,13 +29,14 @@ def test_job_roundtrip_keeps_counters_and_errors(tmp_path):
     assert updated.added == 2
     assert updated.browser_used is True
     assert updated.errors[0]["reason"] == "blocked"
-    fetched = store.get("job-1")
+    fetched = await store.get("job-1")
     assert fetched is not None and fetched.pages == 2
     assert "已收到 2 条" in fetched.summary
 
-    done = store.update("job-1", status=JobStatus.done)
+    done = await store.update("job-1", status=JobStatus.done)
     assert done is not None
     assert done.summary == "从 1 个网址收到 2 条（1 条库里已有）"
+    await store.dispose()
 
 
 def test_reason_label_is_empty_for_successful_job_with_page_errors():
@@ -66,84 +67,93 @@ def test_summary_explains_empty_result_and_failure():
     assert "已收到 4 条" in running.summary
 
 
-def test_list_returns_newest_first(tmp_path):
+async def test_list_returns_newest_first(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.create(_job("job-1"))
-    store.create(_job("job-2"))
+    await store.create(_job("job-1"))
+    await store.create(_job("job-2"))
 
-    jobs = store.list(limit=10)
+    jobs = await store.list(limit=10)
 
     assert [job.job_id for job in jobs][0] == "job-2"
+    await store.dispose()
 
 
-def test_claim_resumable_requeues_interrupted_jobs(tmp_path):
+async def test_claim_resumable_requeues_interrupted_jobs(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.create(_job("job-running", status=JobStatus.running, attempts=0))
-    store.create(_job("job-queued", status=JobStatus.queued, attempts=0))
-    store.create(_job("job-done", status=JobStatus.done, attempts=1))
+    await store.create(_job("job-running", status=JobStatus.running, attempts=0))
+    await store.create(_job("job-queued", status=JobStatus.queued, attempts=0))
+    await store.create(_job("job-done", status=JobStatus.done, attempts=1))
 
-    resumed = store.claim_resumable(max_attempts=2)
+    resumed = await store.claim_resumable(max_attempts=2)
 
     assert sorted(resumed) == ["job-queued", "job-running"]
-    running = store.get("job-running")
+    running = await store.get("job-running")
     assert running is not None and running.status == JobStatus.queued
     assert running.attempts == 1
     assert running.message == "服务重启后继续"
-    # 排队任务从没开始跑，重排不算一次尝试
-    queued = store.get("job-queued")
+    queued = await store.get("job-queued")
     assert queued is not None and queued.attempts == 0
+    await store.dispose()
 
 
-def test_claim_resumable_never_gives_up_a_queued_job(tmp_path):
+async def test_claim_resumable_never_gives_up_a_queued_job(tmp_path):
     """排队任务连着遇到几次重启也还是排队：它一次都没跑，不该被判「多次未完成」。"""
     store = JobStore(tmp_path / "jobs.db")
-    store.create(_job("job-queued", status=JobStatus.queued, attempts=0))
+    await store.create(_job("job-queued", status=JobStatus.queued, attempts=0))
 
     for _ in range(3):
-        assert store.claim_resumable(max_attempts=2) == ["job-queued"]
+        assert await store.claim_resumable(max_attempts=2) == ["job-queued"]
 
-    queued = store.get("job-queued")
+    queued = await store.get("job-queued")
     assert queued is not None
     assert queued.status == JobStatus.queued
     assert queued.attempts == 0
+    await store.dispose()
 
 
-def test_create_also_triggers_prune(tmp_path, monkeypatch):
+async def test_create_also_triggers_prune(tmp_path, monkeypatch):
     """页面建的任务不经过 record_event，清理必须由 create 自己触发。"""
     store = JobStore(tmp_path / "jobs.db")
     monkeypatch.setattr(store, "_PRUNE_EVERY", 1)
     pruned = []
-    monkeypatch.setattr(store, "prune", lambda: pruned.append(True))
 
-    store.create(_job())
+    async def fake_prune():
+        pruned.append(True)
+
+    monkeypatch.setattr(store, "prune", fake_prune)
+
+    await store.create(_job())
 
     assert pruned == [True]
+    await store.dispose()
 
 
-def test_claim_resumable_gives_up_after_max_attempts(tmp_path):
+async def test_claim_resumable_gives_up_after_max_attempts(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.create(_job("job-fire", status=JobStatus.running, attempts=2))
+    await store.create(_job("job-fire", status=JobStatus.running, attempts=2))
 
-    resumed = store.claim_resumable(max_attempts=2)
+    resumed = await store.claim_resumable(max_attempts=2)
 
     assert resumed == []
-    fired = store.get("job-fire")
+    fired = await store.get("job-fire")
     assert fired is not None and fired.status == JobStatus.error
     assert "重启多次" in fired.reason
+    await store.dispose()
 
 
-def test_find_active_by_url_reuses_running_job(tmp_path):
+async def test_find_active_by_url_reuses_running_job(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.create(_job("job-1", url="https://example.com/list", status=JobStatus.running))
-    store.create(_job("job-2", url="https://example.com/other", status=JobStatus.done))
+    await store.create(_job("job-1", url="https://example.com/list", status=JobStatus.running))
+    await store.create(_job("job-2", url="https://example.com/other", status=JobStatus.done))
 
-    assert store.find_active_by_url("https://example.com/list").job_id == "job-1"
-    assert store.find_active_by_url("https://example.com/other") is None
+    assert (await store.find_active_by_url("https://example.com/list")).job_id == "job-1"
+    assert await store.find_active_by_url("https://example.com/other") is None
+    await store.dispose()
 
 
-def test_find_active_by_url_treats_slash_and_host_case_as_same(tmp_path):
+async def test_find_active_by_url_treats_slash_and_host_case_as_same(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.create(
+    await store.create(
         _job("job-1", url="https://EXAMPLE.com:443/list/#comments", status=JobStatus.running)
     )
 
@@ -151,19 +161,23 @@ def test_find_active_by_url_treats_slash_and_host_case_as_same(tmp_path):
         "https://example.com/list",
         "https://example.com/list/",
     ):
-        assert store.find_active_by_url(variant) is not None, variant
+        assert await store.find_active_by_url(variant) is not None, variant
+    await store.dispose()
 
 
-def test_find_active_by_url_keeps_query_strings_apart(tmp_path):
+async def test_find_active_by_url_keeps_query_strings_apart(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.create(_job("job-1", url="https://example.com/list?page=1", status=JobStatus.running))
+    await store.create(
+        _job("job-1", url="https://example.com/list?page=1", status=JobStatus.running)
+    )
 
-    assert store.find_active_by_url("https://example.com/list?page=2") is None
+    assert await store.find_active_by_url("https://example.com/list?page=2") is None
+    await store.dispose()
 
 
-def test_ingest_events_are_idempotent_records(tmp_path):
+async def test_ingest_events_are_idempotent_records(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.record_event(
+    await store.record_event(
         event_id="evt-1",
         kind="magnet",
         value_hash="abc",
@@ -171,41 +185,39 @@ def test_ingest_events_are_idempotent_records(tmp_path):
         item_id="HASH1",
     )
 
-    record = store.get_event("evt-1")
+    record = await store.get_event("evt-1")
 
     assert record is not None
     assert record.as_response()["status"] == "accepted"
     assert record.as_response()["item_id"] == "HASH1"
-    assert store.get_event("evt-missing") is None
-    assert store.last_event_at() is not None
-    assert [r.event_id for r in store.recent_events(5)] == ["evt-1"]
+    assert await store.get_event("evt-missing") is None
+    assert await store.last_event_at() is not None
+    assert [r.event_id for r in await store.recent_events(5)] == ["evt-1"]
+    await store.dispose()
 
 
-def test_counts_by_status(tmp_path):
+async def test_counts_by_status(tmp_path):
     store = JobStore(tmp_path / "jobs.db")
-    store.create(_job("a", status=JobStatus.done))
-    store.create(_job("b", status=JobStatus.error))
-    store.create(_job("c", status=JobStatus.running))
+    await store.create(_job("a", status=JobStatus.done))
+    await store.create(_job("b", status=JobStatus.error))
+    await store.create(_job("c", status=JobStatus.running))
 
-    counts = store.counts()
+    counts = await store.counts()
 
     assert counts == {"total": 3, "queued": 0, "running": 1, "done": 1, "error": 1}
+    await store.dispose()
 
 
-def test_prune_keeps_recent_rows_only(tmp_path):
-    """历史任务按上限清理。
-
-    排队/进行中的任务现在豁免「最新 N 条」清理（否则跑到一半的任务会被删掉、
-    同一网址还会重复建任务，见 test_job_prune_keeps_active.py），所以这里用
-    已结束的任务来验上限本身。
-    """
+async def test_prune_keeps_recent_rows_only(tmp_path):
+    """历史任务按上限清理。"""
     store = JobStore(tmp_path / "jobs.db")
     store.MAX_JOBS = 2
     for index in range(4):
-        store.create(_job(f"job-{index}", status=JobStatus.done))
+        await store.create(_job(f"job-{index}", status=JobStatus.done))
 
-    store.prune()
+    await store.prune()
 
-    remaining = {job.job_id for job in store.list(limit=10)}
+    remaining = {job.job_id for job in await store.list(limit=10)}
     assert len(remaining) == 2
     assert "job-3" in remaining
+    await store.dispose()

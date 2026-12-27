@@ -14,6 +14,7 @@ import ipaddress
 import re
 import secrets
 from dataclasses import dataclass
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, status
@@ -122,14 +123,18 @@ def hostname_of(host_header: str | None) -> str:
     return parsed[0] if parsed is not None else ""
 
 
-def _configured_trusted_hosts() -> set[str]:
-    raw = str(getattr(settings, "TRUSTED_HOSTS", "") or "")
+@lru_cache(maxsize=16)
+def _parse_trusted_hosts(raw: str) -> frozenset[str]:
     out: set[str] = set()
     for item in raw.split(","):
         host = hostname_of(item.strip())
         if host:
             out.add(host.rstrip("."))
-    return out
+    return frozenset(out)
+
+
+def _configured_trusted_hosts() -> frozenset[str]:
+    return _parse_trusted_hosts(str(getattr(settings, "TRUSTED_HOSTS", "") or ""))
 
 
 def _is_local_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -214,9 +219,13 @@ def _authority(value: str, *, default_scheme: str | None = None) -> tuple[str, s
     return scheme, host.rstrip("."), int(effective_port)
 
 
-def _configured_origins() -> set[str]:
-    raw = str(getattr(settings, "CORS_ALLOWED_ORIGINS", "") or "")
-    return {item.strip().rstrip("/").lower() for item in raw.split(",") if item.strip()}
+@lru_cache(maxsize=16)
+def _parse_configured_origins(raw: str) -> frozenset[str]:
+    return frozenset(item.strip().rstrip("/").lower() for item in raw.split(",") if item.strip())
+
+
+def _configured_origins() -> frozenset[str]:
+    return _parse_configured_origins(str(getattr(settings, "CORS_ALLOWED_ORIGINS", "") or ""))
 
 
 def origin_allowed(headers, scheme: str = "http") -> bool:
@@ -262,9 +271,6 @@ def expected_api_key(request: Request) -> str:
     return read_secret(value).strip()
 
 
-_expected_key = expected_api_key
-
-
 def _safe_compare(supplied: str, expected: str) -> bool:
     """UTF-8 字节常量时间比较；绝不因非 ASCII 字符抛 TypeError（且按 HTTP 头规范拒收非 ASCII 密钥）。"""
     if not supplied.isascii() or not expected.isascii():
@@ -278,7 +284,7 @@ def resolve_auth(request: Request) -> AuthContext:
     host_ok = host_allowed(request.headers.get("host"))
     origin_ok = origin_allowed(request.headers, request.url.scheme)
 
-    expected = _expected_key(request)
+    expected = expected_api_key(request)
     supplied = (request.headers.get("x-api-key") or "").strip()
 
     if not expected:
@@ -346,6 +352,11 @@ def _rate_limit_key(connection: object) -> str:
     return f"auth_fail:{host}"
 
 
+def is_auth_rate_limited(connection: object) -> bool:
+    """无消耗检查来源 IP 是否已处于认证失败限流窗口内（防止爆破期命中正确密钥绕过 429）。"""
+    return not bool(_auth_fail_limiter.test(_AUTH_FAIL_LIMIT, _rate_limit_key(connection)))
+
+
 def check_auth_fail_rate_limit(connection: object) -> bool:
     """记录一次失败的认证尝试；返回 False 表示已触发每分钟上限（防暴力爆破）。"""
     return bool(_auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(connection)))
@@ -365,6 +376,15 @@ async def require_api_key(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=host_block_payload())
     if not auth.origin_ok:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=cross_origin_payload())
+    if auth.required and not auth.trusted and is_auth_rate_limited(request):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "detail": "认证失败次数过多，请稍后重试",
+                "code": "auth_rate_limited",
+                "hint": "请检查客户端 X-API-Key 配置，1 分钟后自动解除限流。",
+            },
+        )
     if auth.write:
         return
 

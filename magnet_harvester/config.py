@@ -16,7 +16,7 @@ from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from pydantic_settings.sources import DotEnvSettingsSource
 
-from magnet_harvester.utils.atomic_io import atomic_update_env_file, atomic_write_text
+from magnet_harvester.utils.atomic_io import atomic_update_env_file
 
 log = logging.getLogger(__name__)
 
@@ -519,10 +519,6 @@ class Settings(BaseSettings):
             raise ValueError("AUTH_MODE 只能是 trusted 或 strict")
         return normalized
 
-    def auth_mode_normalized(self) -> str:
-        """AUTH_MODE 已由 field_validator 归一，这里只做读取。"""
-        return self.AUTH_MODE
-
     def validate_security_posture(self) -> None:
         """启动自检：先报配置事实源，再拒绝无鉴权的对外写接口。
 
@@ -541,7 +537,7 @@ class Settings(BaseSettings):
                 loopback = False
 
         api_key_plain = read_secret(self.API_KEY).strip()
-        if self.auth_mode_normalized() == "trusted":
+        if self.AUTH_MODE == "trusted":
             if not loopback and not api_key_plain:
                 log.warning(
                     "AUTH_MODE=trusted：写接口在局域网内直接放行（无 API_KEY）。"
@@ -601,16 +597,6 @@ class Settings(BaseSettings):
     def _write_env_values(cls, path: Path, updates: dict[str, str]) -> None:
         try:
             atomic_update_env_file(path, updates, mode=0o600)
-        except OSError as exc:
-            raise ConfigPersistError(
-                cls._persist_hint(path, exc.strerror or "写入失败", exc)
-            ) from exc
-
-    @classmethod
-    def _atomic_write(cls, path: Path, text: str) -> None:
-        """同目录临时文件 → fsync → 原子 rename，POSIX 权限固定 600。"""
-        try:
-            atomic_write_text(path, text, mode=0o600)
         except OSError as exc:
             raise ConfigPersistError(
                 cls._persist_hint(path, exc.strerror or "写入失败", exc)

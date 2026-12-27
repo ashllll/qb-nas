@@ -188,26 +188,23 @@ class ItemFilter(BaseModel):
         return text or None
 
 
-class DownloadRequest(BaseModel):
+class _BatchSelectorRequest(BaseModel):
     hashes: Optional[List[str]] = Field(default=None, min_length=1, max_length=MAX_BATCH_DOWNLOAD)
     filter: Optional[ItemFilter] = None
 
     @model_validator(mode="after")
-    def _require_exactly_one_selector(self) -> DownloadRequest:
+    def _require_exactly_one_selector(self) -> _BatchSelectorRequest:
         if (self.hashes is None) == (self.filter is None):
             raise ValueError("hashes 与 filter 必须二选一且不能同时提供")
         return self
 
 
-class ReclassifyRequest(BaseModel):
+class DownloadRequest(_BatchSelectorRequest):
+    pass
+
+
+class ReclassifyRequest(_BatchSelectorRequest):
     hashes: Optional[List[str]] = Field(default=None, min_length=1, max_length=MAX_BATCH_RECLASSIFY)
-    filter: Optional[ItemFilter] = None
-
-    @model_validator(mode="after")
-    def _require_exactly_one_selector(self) -> ReclassifyRequest:
-        if (self.hashes is None) == (self.filter is None):
-            raise ValueError("hashes 与 filter 必须二选一且不能同时提供")
-        return self
 
 
 # ── WebSocket 事件契约模型（P2-8） ──────────────────────
