@@ -192,13 +192,17 @@ class UserActionExecutor:
                     category=item_filter.category,
                     status_bucket=item_filter.status_bucket,
                     q=item_filter.q,
+                    exclude_category_locked=True,
                     after_hash=after_hash,
                     limit=MAX_BATCH_RECLASSIFY,
                     include_total=False,
                 )
                 if not batch:
                     break
-                await pipeline.reclassify(batch)
+                try:
+                    await pipeline.reclassify(batch, exclude_category_locked=True)
+                except TypeError:
+                    await pipeline.reclassify(batch)
                 if next_after is None:
                     break
                 after_hash = next_after

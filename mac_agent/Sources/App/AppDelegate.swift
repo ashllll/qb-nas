@@ -22,10 +22,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var selfCheckWindow: NSWindow?
     private var selfCheckModel: SelfCheckModel?
     private var installWindow: NSWindow?
+    private var loginGuidanceWindow: NSWindow?
     private weak var activeNotificationItem: NSMenuItem?
     private weak var activeNotificationMenu: NSMenu?
     private var snapshot = AgentSnapshot()
-    private var isTerminating = false
+    private var isDrainingTermination = false
+    private var readyToTerminateNow = false
     private var isUninstalling = false
 
     init(settings: AgentSettings = AgentSettings(), instanceLock: InstanceLock, shouldRegisterLoginItem: Bool = false) {
@@ -58,11 +60,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if shouldRegisterLoginItem, Installer.isInstalled, !LaunchAgent.isManagedByLaunchd() {
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let outcome = await self.registerLoginItemAndHandOffIfEnabled(restartCoreIfKept: false)
+                let outcome = await self.registerLoginItemAndHandOffIfEnabled(
+                    restartCoreIfKept: false,
+                    presentGuidanceInline: false
+                )
                 if outcome == .enabled {
                     return
                 }
                 self.finishLaunchingUI()
+                if outcome == .requiresApproval {
+                    LaunchAgent.openLoginItemsSettings()
+                    self.showLoginGuidanceWindow(
+                        title: "请在系统设置中允许后台启动",
+                        message: "请在「系统设置 → 通用 → 登录项」中允许 QBNAS 剪贴板代理在后台运行。"
+                    )
+                } else if outcome == .failed {
+                    self.showLoginGuidanceWindow(
+                        title: "没能启用登录项",
+                        message: "可以稍后在菜单中重新开启「登录时启动」。"
+                    )
+                }
             }
             return
         }
@@ -114,7 +131,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 若注册后 status == .enabled 则立即退出交由 launchd 托管唯一实例；
     /// 否则重新加锁并按需恢复 AgentCore，在需要用户批准时打开登录项设置。
     @discardableResult
-    private func registerLoginItemAndHandOffIfEnabled(restartCoreIfKept: Bool) async -> LoginItemOutcome {
+    private func registerLoginItemAndHandOffIfEnabled(
+        restartCoreIfKept: Bool,
+        presentGuidanceInline: Bool = true
+    ) async -> LoginItemOutcome {
         if let activeCore = core {
             await activeCore.stop()
         }
@@ -123,11 +143,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let status = try LaunchAgent.register()
             if status == .enabled {
                 log.info("登录项已启用，交由 launchd 托管唯一实例")
-                isTerminating = true
+                readyToTerminateNow = true
                 exit(0)
             }
             guard await instanceLock.acquireAsync(retryFor: 1.0) else {
-                isTerminating = true
+                readyToTerminateNow = true
                 exit(0)
             }
             if restartCoreIfKept, let activeCore = core {
@@ -135,27 +155,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if status == .requiresApproval {
                 log.info("登录项等待系统设置批准")
-                LaunchAgent.openLoginItemsSettings()
-                showSimpleAlert(
-                    title: "请在系统设置中允许后台启动",
-                    message: "请在「系统设置 → 通用 → 登录项」中允许 QBNAS 剪贴板代理在后台运行。"
-                )
+                if presentGuidanceInline {
+                    LaunchAgent.openLoginItemsSettings()
+                    showLoginGuidanceWindow(
+                        title: "请在系统设置中允许后台启动",
+                        message: "请在「系统设置 → 通用 → 登录项」中允许 QBNAS 剪贴板代理在后台运行。"
+                    )
+                }
                 return .requiresApproval
             }
             return .failed
         } catch {
             log.warn("注册登录项失败：\(error.localizedDescription)")
             guard await instanceLock.acquireAsync(retryFor: 1.0) else {
-                isTerminating = true
+                readyToTerminateNow = true
                 exit(0)
             }
             if restartCoreIfKept, let activeCore = core {
                 await activeCore.start()
             }
-            showSimpleAlert(
-                title: "没能启用登录项",
-                message: "可以稍后在菜单中重新开启「登录时启动」。错误：\(error.localizedDescription)"
-            )
+            if presentGuidanceInline {
+                showSimpleAlert(
+                    title: "没能启用登录项",
+                    message: "可以稍后在菜单中重新开启「登录时启动」。错误：\(error.localizedDescription)"
+                )
+            }
             return .failed
         }
     }
@@ -163,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var terminationReplied = false
 
     private func finishTerminationReply() {
+        readyToTerminateNow = true
         guard !terminationReplied else { return }
         terminationReplied = true
         instanceLock.release()
@@ -170,16 +195,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if isTerminating || isUninstalling {
-            return .terminateNow
-        }
-        guard let activeCore = core else {
+        if readyToTerminateNow {
             instanceLock.release()
             return .terminateNow
         }
-        isTerminating = true
+        if isDrainingTermination || isUninstalling {
+            isDrainingTermination = true
+            return .terminateLater
+        }
+        guard let activeCore = core else {
+            readyToTerminateNow = true
+            instanceLock.release()
+            return .terminateNow
+        }
+        isDrainingTermination = true
         Task { @MainActor [weak self] in
             await activeCore.stop()
+            self?.client?.invalidate()
+            self?.store?.close()
+            await self?.log?.shutdown()
             self?.finishTerminationReply()
         }
         Task { @MainActor [weak self] in
@@ -217,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func visual(for snapshot: AgentSnapshot) -> StatusIcon.Visual {
         if snapshot.keyRejected { return .keyRejected }
+        if snapshot.accessDenied { return .accessDenied }
         if !snapshot.keyConfigured { return .keyMissing }
         if snapshot.paused { return .paused }
         return snapshot.online ? .online : .offline
@@ -224,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func flashCapture(_ item: ClipItem) {
         _ = item
-        statusItem.button?.image = StatusIcon.image(for: .online)
+        statusItem.button?.image = StatusIcon.image(for: visual(for: snapshot))
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -385,9 +420,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showInstallPrompt()
             return
         }
-        if LaunchAgent.isEnabled || LaunchAgent.requiresApproval {
+        if LaunchAgent.isEnabled {
             LaunchAgent.unregister()
             log.info("登录项已移除")
+        } else if LaunchAgent.requiresApproval {
+            log.info("登录项等待系统批准，打开登录项设置引导开启")
+            LaunchAgent.openLoginItemsSettings()
+            showLoginGuidanceWindow(
+                title: "请在系统设置中允许后台启动",
+                message: "登录项已提交，请在「系统设置 → 通用 → 登录项」中打开允许开关。"
+            )
         } else if LaunchAgent.isManagedByLaunchd() {
             _ = registerManagedLoginItem(showAlert: true)
         } else {
@@ -478,6 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 // 未安装临时副本绝不自行调用 SMAppService.register()：先停核心再放锁，再唤起已安装副本带 --register-login-item 注册并退出。
                 let activeCore = self.core!
+                let currentPID = ProcessInfo.processInfo.processIdentifier
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     await activeCore.stop()
@@ -485,25 +528,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let config = NSWorkspace.OpenConfiguration()
                     config.arguments = [LaunchAgent.registerFlag]
                     config.activates = false
-                    NSWorkspace.shared.openApplication(at: Installer.paths.app, configuration: config) { _, error in
-                        let errorDesc = error?.localizedDescription
+                    config.createsNewApplicationInstance = true
+                    NSWorkspace.shared.openApplication(at: Installer.paths.app, configuration: config) { runningApp, error in
+                        let handoffFailure: String?
+                        if let err = error {
+                            handoffFailure = err.localizedDescription
+                        } else if runningApp == nil || runningApp?.processIdentifier == currentPID {
+                            handoffFailure = "系统未拉起独立新进程"
+                        } else {
+                            handoffFailure = nil
+                        }
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            if let errorDesc {
-                                self.log.warn("启动已安装副本失败：\(errorDesc)")
+                            if let handoffFailure {
+                                self.log.warn("启动已安装副本失败：\(handoffFailure)")
                                 guard await self.instanceLock.acquireAsync(retryFor: 1.0) else {
-                                    self.isTerminating = true
-                                    NSApp.terminate(nil)
+                                    self.readyToTerminateNow = true
+                                    if self.isDrainingTermination {
+                                        self.finishTerminationReply()
+                                    } else {
+                                        NSApp.terminate(nil)
+                                    }
                                     return
                                 }
                                 await activeCore.start()
                                 self.showSimpleAlert(
                                     title: "没能启动已安装版本",
-                                    message: "已安装到「应用程序」，但自动启动失败，请手动打开。错误：\(errorDesc)"
+                                    message: "已安装到「应用程序」，但自动启动独立新进程失败，请手动打开。错误：\(handoffFailure)"
                                 )
                             } else {
-                                self.isTerminating = true
-                                NSApp.terminate(nil)
+                                self.readyToTerminateNow = true
+                                if self.isDrainingTermination {
+                                    self.finishTerminationReply()
+                                } else {
+                                    NSApp.terminate(nil)
+                                }
                             }
                         }
                     }
@@ -538,7 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         只读剪贴板文本，只认 magnet: 和 http(s)://，
         交给 NAS 入库；不在本地保存剪贴板全文。
 
-        地址：\(settings.baseURLString)
+        地址：\(Redact.urlSummary(settings.baseURLString))
         API Key：\(settings.keySourceDescription)
         登录项：\(loginState)
         安装位置：\(Installer.currentBundle.path)
@@ -563,17 +622,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 self.isUninstalling = true
                 await activeCore.stop()
+                self.client?.invalidate()
+                self.store?.close()
+                await self.log?.shutdown()
                 self.instanceLock.release()
                 Installer.uninstallCore()
                 if shouldRecycle {
                     NSWorkspace.shared.recycle([bundleToRecycle]) { _, _ in
-                        Task { @MainActor in NSApp.terminate(nil) }
+                        Task { @MainActor [weak self] in
+                            guard let self else {
+                                NSApp.terminate(nil)
+                                return
+                            }
+                            self.finishUninstallExit()
+                        }
                     }
                 } else {
-                    NSApp.terminate(nil)
+                    self.finishUninstallExit()
                 }
             }
         }
+    }
+
+    private func finishUninstallExit() {
+        readyToTerminateNow = true
+        if isDrainingTermination {
+            finishTerminationReply()
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func showLoginGuidanceWindow(title: String, message: String) {
+        loginGuidanceWindow?.close()
+        let model = LoginGuidanceModel(
+            title: title,
+            message: message,
+            onOpenSettings: { LaunchAgent.openLoginItemsSettings() },
+            onClose: { [weak self] in
+                self?.loginGuidanceWindow?.close()
+                self?.loginGuidanceWindow = nil
+            }
+        )
+        let window = makeWindow(title: title, rootView: LoginGuidanceView(model: model))
+        loginGuidanceWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     private func showSimpleAlert(title: String, message: String) {
@@ -583,5 +677,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "好")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+}
+
+@MainActor
+private final class LoginGuidanceModel: ObservableObject {
+    let title: String
+    let message: String
+    let onOpenSettings: @MainActor () -> Void
+    let onClose: @MainActor () -> Void
+
+    init(
+        title: String,
+        message: String,
+        onOpenSettings: @escaping @MainActor () -> Void,
+        onClose: @escaping @MainActor () -> Void
+    ) {
+        self.title = title
+        self.message = message
+        self.onOpenSettings = onOpenSettings
+        self.onClose = onClose
+    }
+}
+
+private struct LoginGuidanceView: View {
+    @ObservedObject var model: LoginGuidanceModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(model.title)
+                .font(.headline)
+            Text(model.message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Button("打开登录项设置…") { model.onOpenSettings() }
+                    .keyboardShortcut(.defaultAction)
+                Button("好") { model.onClose() }
+                Spacer()
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
     }
 }

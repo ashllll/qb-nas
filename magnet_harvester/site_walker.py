@@ -29,6 +29,7 @@ LISTING_PATH_RE = re.compile(
 HREF_RE = re.compile(r"""href\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 _SCRIPT_TAG_RE = re.compile(r"<script\b", re.IGNORECASE)
 _OFFLOAD_HTML_BYTES = 65536
+_WORKER_DONE = object()
 
 
 def is_detail_url(url: str) -> bool:
@@ -111,7 +112,12 @@ class MagnetPageWalker:
 
     async def stream(self) -> AsyncGenerator[dict[str, Any], None]:
         root = await self._fetch_root()
-        followable = root.ok and self._max_links > 0 and not is_detail_url(self.root_url)
+        followable = (
+            root.ok
+            and self._max_links > 0
+            and not is_detail_url(self.root_url)
+            and not is_detail_url(root.url)
+        )
         level_urls = (
             await _extract_links_async(root.html, root.url, limit=self._max_links)
             if followable
@@ -127,7 +133,10 @@ class MagnetPageWalker:
             retried = await self._fetch_root(force_browser=True)
             if retried.ok:
                 root = retried
-                level_urls = await _extract_links_async(root.html, root.url, limit=self._max_links)
+                if not is_detail_url(root.url):
+                    level_urls = await _extract_links_async(
+                        root.html, root.url, limit=self._max_links
+                    )
         root.is_root = True
         root.detail_links = len(level_urls)
         yield root.as_event()
@@ -138,12 +147,18 @@ class MagnetPageWalker:
         level = 1
         while level_urls and level <= self.depth:
             next_level: list[str] = []
-            failed: list[str] = []
-            async for page in self._fetch_many(level_urls):
-                yield page.as_event()
+            can_rescue = (
+                level == 1 and not self._browser_all and bool(self._config.browser_fallback)
+            )
+            failed_pages: list[tuple[str, PageFetch]] = []
+            async for target_url, page in self._fetch_many_pairs(level_urls):
                 if not page.ok:
-                    failed.append(page.url)
+                    if can_rescue:
+                        failed_pages.append((target_url, page))
+                    else:
+                        yield page.as_event()
                     continue
+                yield page.as_event()
                 if level >= self.depth:
                     continue
                 for link in await _extract_links_async(page.html, page.url):
@@ -152,17 +167,28 @@ class MagnetPageWalker:
                     if link not in self._seen:
                         self._seen.add(link)
                         next_level.append(link)
-            if level == 1 and failed and not self._browser_all and self._detail_ok == 0:
-                async for rescued in self._browser_rescue(failed):
-                    yield rescued.as_event()
-                    if level >= self.depth:
-                        continue
-                    for link in await _extract_links_async(rescued.html, rescued.url):
-                        if len(self._seen) > self._max_links:
-                            break
-                        if link not in self._seen:
-                            self._seen.add(link)
-                            next_level.append(link)
+            if can_rescue and failed_pages:
+                if not self._browser_all and self._detail_ok == 0:
+                    rescued_urls: set[str] = set()
+                    failed_urls = [p.url for _, p in failed_pages]
+                    async for rescued_target, rescued in self._browser_rescue_pairs(failed_urls):
+                        rescued_urls.add(rescued_target)
+                        rescued_urls.add(rescued.url)
+                        yield rescued.as_event()
+                        if level >= self.depth:
+                            continue
+                        for link in await _extract_links_async(rescued.html, rescued.url):
+                            if len(self._seen) > self._max_links:
+                                break
+                            if link not in self._seen:
+                                self._seen.add(link)
+                                next_level.append(link)
+                    for target_url, failed_page in failed_pages:
+                        if target_url not in rescued_urls and failed_page.url not in rescued_urls:
+                            yield failed_page.as_event()
+                else:
+                    for _, failed_page in failed_pages:
+                        yield failed_page.as_event()
             level_urls = next_level
             level += 1
 
@@ -206,20 +232,26 @@ class MagnetPageWalker:
             self._detail_ok += 1
         return page
 
-    async def _browser_rescue(self, failed: list[str]) -> AsyncGenerator[PageFetch, None]:
+    async def _browser_rescue_pairs(
+        self, failed: list[str]
+    ) -> AsyncGenerator[tuple[str, PageFetch], None]:
         if not failed:
             return
         probe_url, rest = failed[0], failed[1:]
         probe = await self._fetch(probe_url, force_browser=True)
         if not probe.ok:
             return
-        yield probe
+        yield probe_url, probe
         self._browser_all = True
         if not rest:
             return
-        async for page in self._fetch_many(rest):
+        async for target_url, page in self._fetch_many_pairs(rest):
             if page.ok:
-                yield page
+                yield target_url, page
+
+    async def _browser_rescue(self, failed: list[str]) -> AsyncGenerator[PageFetch, None]:
+        async for _, page in self._browser_rescue_pairs(failed):
+            yield page
 
     async def _fetch_one(self, url: str) -> PageFetch:
         try:
@@ -228,32 +260,58 @@ class MagnetPageWalker:
             return PageFetch(url=url, reason=FailureReason.UNSAFE_URL, message=str(exc)[:300])
         return await self._fetch(admitted)
 
-    async def _fetch_many(self, urls: list[str]) -> AsyncGenerator[PageFetch, None]:
-        """有界并发工作池 + 有界队列背压（maxsize=8），显式清理 worker 并转发异常避免队列死锁。"""
+    async def _fetch_many_pairs(
+        self, urls: list[str]
+    ) -> AsyncGenerator[tuple[str, PageFetch], None]:
+        """有界并发工作池 + 有界队列背压（maxsize=8），每个 worker 在 finally 放入哨兵防死锁。"""
         if not urls:
             return
-        results: asyncio.Queue[PageFetch | Exception] = asyncio.Queue(maxsize=8)
+        results: asyncio.Queue[tuple[str, PageFetch] | BaseException | object] = asyncio.Queue(
+            maxsize=8
+        )
         url_iter = iter(urls)
         worker_count = min(max(1, int(self._config.per_host_concurrency)), len(urls))
 
         async def _worker() -> None:
-            for target_url in url_iter:
-                try:
-                    page = await self._fetch_one(target_url)
-                except Exception as exc:
-                    await results.put(exc)
-                    return
-                await results.put(page)
+            try:
+                for target_url in url_iter:
+                    try:
+                        page = await self._fetch_one(target_url)
+                    except asyncio.CancelledError:
+                        raise
+                    except BaseException as exc:
+                        await results.put(exc)
+                        return
+                    await results.put((target_url, page))
+            finally:
+                while True:
+                    try:
+                        results.put_nowait(_WORKER_DONE)
+                        break
+                    except asyncio.QueueFull:
+                        try:
+                            await results.put(_WORKER_DONE)
+                            break
+                        except asyncio.CancelledError:
+                            break
 
         workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+        finished_workers = 0
         try:
-            for _ in range(len(urls)):
+            while finished_workers < worker_count:
                 item = await results.get()
-                if isinstance(item, Exception):
+                if item is _WORKER_DONE:
+                    finished_workers += 1
+                    continue
+                if isinstance(item, BaseException):
                     raise item
-                yield item
+                yield item  # type: ignore[misc]
         finally:
             for task in workers:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+
+    async def _fetch_many(self, urls: list[str]) -> AsyncGenerator[PageFetch, None]:
+        async for _, page in self._fetch_many_pairs(urls):
+            yield page

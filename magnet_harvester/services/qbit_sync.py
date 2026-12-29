@@ -185,10 +185,12 @@ class QBitSyncLoop:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                self._backoff.record_failure()
+                if qbit is self._qbit:
+                    self._backoff.record_failure()
                 log.exception("qB 状态同步轮次失败，按指数退避继续")
             else:
-                self._backoff.record_success()
+                if qbit is self._qbit:
+                    self._backoff.record_success()
 
     async def _sync_round(self, qbit: Aria2BridgeClient, store: ItemStore) -> None:
         poll_fn = qbit.poll_torrent_snapshot_with_removed

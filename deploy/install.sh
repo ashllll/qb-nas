@@ -171,11 +171,13 @@ CONTAINER_GID=1001
 STAGE=""
 OLD_ENV=""
 NEW_ENV=""
+PRE_UPGRADE_APP=""
 PRE_UPGRADE_ENV=""
 PRE_UPGRADE_COMPOSE=""
 PRE_UPGRADE_KEY=""
 cleanup() {
   rm -rf ${STAGE:+"$STAGE"} ${OLD_ENV:+"$OLD_ENV"} ${NEW_ENV:+"$NEW_ENV"} \
+    ${PRE_UPGRADE_APP:+"$PRE_UPGRADE_APP"} \
     ${PRE_UPGRADE_ENV:+"$PRE_UPGRADE_ENV"} ${PRE_UPGRADE_COMPOSE:+"$PRE_UPGRADE_COMPOSE"} \
     ${PRE_UPGRADE_KEY:+"$PRE_UPGRADE_KEY"}
 }
@@ -193,6 +195,7 @@ esac
 # 不能用 127.0.0.1（那样自检会假失败）。
 URL_HOST=$BIND_IP
 [ "$URL_HOST" = "0.0.0.0" ] && URL_HOST=127.0.0.1
+HEALTH_URL="http://$URL_HOST:$HOST_PORT/api/health"
 
 printf '%s\n' "${c_dim}qb-nas 中心服务 · 容器化安装（${MODE_NAME}）${c_0}"
 dim "根目录 ${PREFIX}（数据只在 /vol3）"
@@ -311,6 +314,12 @@ printf '%s\n' "$COMMIT" > "$STAGE/COMMIT"
 step "2/8 落地代码与目录"
 # fnOS 上有些目录 stat 出来是 000（实际可写）：先把根目录放开，再往下建
 chmod 700 "$PREFIX" 2>/dev/null || true
+if [ -d "$APP" ]; then
+  PRE_UPGRADE_APP="$RUN/pre-upgrade-app.$$"
+  if ! cp -al "$APP" "$PRE_UPGRADE_APP" 2>/dev/null && ! cp -a "$APP" "$PRE_UPGRADE_APP" 2>/dev/null; then
+    PRE_UPGRADE_APP=""
+  fi
+fi
 mkdir -p "$APP" "$CONFIG_DIR" "$DATA" "$LOGS" "$RUN" "$PREFIX/backup" "$PREFIX/venv"
 # 给容器 uid1000 一个明确的 700（配置目录必须：界面保存要在里面建临时文件）
 chmod 700 "$PREFIX" "$PREFIX/venv" "$CONFIG_DIR" "$PREFIX/data" "$PREFIX/logs" "$PREFIX/run" 2>/dev/null || true
@@ -318,6 +327,7 @@ chmod 700 "$DATA" "$RUN"; chmod 750 "$LOGS"
 # 写入托管标记供 uninstall.sh 校验，防止误删非本服务目录
 printf 'managed-by=qb-nas-install\n' > "$PREFIX/.qb-nas-managed"
 chmod 644 "$PREFIX/.qb-nas-managed" 2>/dev/null || true
+rm -f "$APP/Dockerfile"
 cp -p "$SELF_DIR/docker/Dockerfile" "$APP/Dockerfile"
 # 把安装器本身也放到 $PREFIX/deploy（之后重跑不用再从 Mac 传）
 rsync -a --delete --exclude '导入包/' "$SELF_DIR/" "$PREFIX/deploy/"
@@ -375,15 +385,18 @@ fi
 [ -f "$ENV_FILE" ] || : > "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 
-# 老值一律「原样保留整行」：优先命中首个非空值行，避免空占位覆盖旧文件中的真实配置。
+# 老值一律「原样保留整行」：按候选文件优先级取第一个包含该键的文件中的最后一条匹配行，
+# 严格遵循 dotenv 同文件末行覆盖语义，避免旧备份或首行空值覆盖最新值。
 old_line() {
-  local non_empty
-  non_empty=$(grep -E "^$1=" "$OLD_ENV" 2>/dev/null | grep -Ev "^$1=(\"\"|''|)$" | head -1 || true)
-  if [ -n "$non_empty" ]; then
-    printf '%s\n' "$non_empty"
-  else
-    grep -E "^$1=" "$OLD_ENV" 2>/dev/null | head -1 || true
-  fi
+  local key=$1 candidate match
+  for candidate in "$ENV_FILE" "$LEGACY_DATA_ENV" "$LEGACY_ENV"; do
+    [ -f "$candidate" ] || continue
+    match=$(grep -E "^${key}=" "$candidate" 2>/dev/null | tail -n 1 || true)
+    if [ -n "$match" ]; then
+      printf '%s\n' "$match"
+      return 0
+    fi
+  done
 }
 # 取第一个「非空」值：按 config/.env > /data/.env > $PREFIX/.env 顺序解析，避免空行触发轮换
 old_value() {
@@ -474,6 +487,16 @@ ENV_HEAD
     esac
     [ -z "$EXTRA_KEYS" ] && printf '\n# 以下键不在模板里：安装脚本原样保留\n'
     EXTRA_KEYS=1
+    if [ "$key" = "TRUSTED_PROXY_IPS" ]; then
+      old_proxy_val=$(old_value TRUSTED_PROXY_IPS)
+      case "$old_proxy_val" in
+        '*'|'0.0.0.0/0'|'::/0'|'::ffff:0:0/96')
+          warn "旧配置 TRUSTED_PROXY_IPS=${old_proxy_val} 不安全，升级已自动清空；如需反代请改为内网 IP/网段"
+          printf 'TRUSTED_PROXY_IPS=\n'
+          continue
+          ;;
+      esac
+    fi
     old_line "$key"
   done < <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "$OLD_ENV" 2>/dev/null | tr -d '=' | awk '!seen[$0]++')
 } > "$NEW_ENV"
@@ -564,7 +587,8 @@ python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.
   "BIND_IP=$BIND_IP" \
   "HOST_PORT=$HOST_PORT" \
   "PROJECT=$PROJECT" \
-  "CONTAINER=$CONTAINER"
+  "CONTAINER=$CONTAINER" \
+  "PYPI_INDEX=$PYPI_INDEX"
 chmod 640 "$PREFIX/compose.nobuild.yaml"
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   docker compose -f "$COMPOSE" --project-name "$PROJECT" config >/dev/null \
@@ -574,27 +598,93 @@ else
 fi
 info "$COMPOSE"
 
+clear_upgrade_backups() {
+  rm -rf ${PRE_UPGRADE_APP:+"$PRE_UPGRADE_APP"} \
+    ${PRE_UPGRADE_ENV:+"$PRE_UPGRADE_ENV"} \
+    ${PRE_UPGRADE_COMPOSE:+"$PRE_UPGRADE_COMPOSE"} \
+    ${PRE_UPGRADE_KEY:+"$PRE_UPGRADE_KEY"}
+  PRE_UPGRADE_APP=""
+  PRE_UPGRADE_ENV=""
+  PRE_UPGRADE_COMPOSE=""
+  PRE_UPGRADE_KEY=""
+}
+
+rollback_upgrade() {
+  local reason=$1
+  if [ -z "$PRE_UPGRADE_APP" ] && [ -z "$PRE_UPGRADE_ENV" ] \
+    && [ -z "$PRE_UPGRADE_KEY" ] && [ -z "$PRE_UPGRADE_COMPOSE" ] \
+    && [ -z "$OLD_IMAGE_ID" ]; then
+    return 1
+  fi
+  warn "${reason}：尝试成套回滚升级前的代码、配置、compose 与镜像${OLD_IMAGE_ID:+（${OLD_IMAGE_ID:7:12}）}"
+  if [ -n "$PRE_UPGRADE_APP" ] && [ -d "$PRE_UPGRADE_APP" ]; then
+    rm -rf "$APP" 2>/dev/null || true
+    mv -f "$PRE_UPGRADE_APP" "$APP" 2>/dev/null || cp -a "$PRE_UPGRADE_APP" "$APP" 2>/dev/null || true
+    PRE_UPGRADE_APP=""
+  fi
+  if [ -n "$PRE_UPGRADE_ENV" ] && [ -f "$PRE_UPGRADE_ENV" ]; then
+    cp -p "$PRE_UPGRADE_ENV" "$ENV_FILE" 2>/dev/null || true
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+  fi
+  if [ -n "$PRE_UPGRADE_KEY" ] && [ -f "$PRE_UPGRADE_KEY" ]; then
+    cp -p "$PRE_UPGRADE_KEY" "$PREFIX/api-key.txt" 2>/dev/null || true
+    chmod 600 "$PREFIX/api-key.txt" 2>/dev/null || true
+  fi
+  if [ -n "$PRE_UPGRADE_COMPOSE" ] && [ -f "$PRE_UPGRADE_COMPOSE" ]; then
+    cp -p "$PRE_UPGRADE_COMPOSE" "$COMPOSE" 2>/dev/null || true
+    chmod 640 "$COMPOSE" 2>/dev/null || true
+  fi
+  if [ -n "$OLD_IMAGE_ID" ] && [ -f "$COMPOSE" ]; then
+    local rolled=0
+    if docker tag "$OLD_IMAGE_ID" "$IMAGE" >>"$RUN/rollback.log" 2>&1 \
+      && docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --force-recreate >>"$RUN/rollback.log" 2>&1; then
+      for _ in $(seq 1 60); do
+        if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1 \
+          || curl -fsS --max-time 3 "http://$URL_HOST:$HOST_PORT/api/v1/health" >/dev/null 2>&1; then
+          rolled=1
+          break
+        fi
+        sleep 1
+      done
+    fi
+    if [ "$rolled" = "1" ]; then
+      info "已成套回滚至升级前镜像与配置（${HEALTH_URL} 已恢复）"
+      return 0
+    fi
+    warn "回滚也没起来。旧镜像 ID ${OLD_IMAGE_ID} 还在，手动回切：docker tag ${OLD_IMAGE_ID} ${IMAGE} && docker compose -f ${COMPOSE} --project-name ${PROJECT} up -d --force-recreate"
+    return 1
+  fi
+  return 0
+}
+
 # ── 5. 构建 + 启动 ──────────────────────────────────────────────────────────
 step "5/8 构建镜像并启动（首次 3–8 分钟，取决于拉基础镜像）"
 OLD_IMAGE_ID=""
 if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
   BUILD_LOG="$RUN/build.log"
-  # 升级前记下镜像 ID：新 tag 会覆盖旧 tag，但旧镜像层还在，健康检查失败时回切
+  UP_LOG="$RUN/up.log"
+  # 升级前记下镜像 ID：新 tag 会覆盖旧 tag，但旧镜像层还在，构建/启动/健康检查失败时回切
   OLD_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)
   if docker compose -f "$COMPOSE" --project-name "$PROJECT" build --progress plain >"$BUILD_LOG" 2>&1; then
     tail -n 6 "$BUILD_LOG" | sed 's/^/  /'
   else
     tail -n 40 "$BUILD_LOG" | sed 's/^/  /'
+    rollback_upgrade "镜像构建失败" || true
     die "镜像构建失败，完整日志 $BUILD_LOG"
   fi
-  docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --remove-orphans 2>&1 | sed 's/^/  /'
+  if docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --remove-orphans >"$UP_LOG" 2>&1; then
+    sed 's/^/  /' "$UP_LOG"
+  else
+    sed 's/^/  /' "$UP_LOG" >&2
+    rollback_upgrade "容器启动失败" || true
+    die "容器启动失败，完整日志 $UP_LOG"
+  fi
 else
   info "跳过构建/启动（$([ "$DOCKER_OK" = "1" ] && echo "--no-start" || echo "没有 docker 权限")）"
 fi
 
 # ── 6. 健康检查 ─────────────────────────────────────────────────────────────
 step "6/8 健康检查"
-HEALTH_URL="http://$URL_HOST:$HOST_PORT/api/health"
 if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
   ok=0
   for _ in $(seq 1 90); do
@@ -609,43 +699,18 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
   if [ "$ok" != "1" ]; then
     printf '\n%s✗ 容器没起来。最近日志：%s\n' "$c_err" "$c_0" >&2
     docker logs --tail 80 "$CONTAINER" 2>&1 | sed 's/^/  /' >&2 || true
-    if [ -n "$OLD_IMAGE_ID" ]; then
-      warn "尝试成套回滚升级前的配置、compose 与镜像（${OLD_IMAGE_ID:7:12}）"
-      if [ -n "$PRE_UPGRADE_ENV" ] && [ -f "$PRE_UPGRADE_ENV" ]; then
-        cp -p "$PRE_UPGRADE_ENV" "$ENV_FILE" 2>/dev/null || true
-        chmod 600 "$ENV_FILE" 2>/dev/null || true
-      fi
-      if [ -n "$PRE_UPGRADE_KEY" ] && [ -f "$PRE_UPGRADE_KEY" ]; then
-        cp -p "$PRE_UPGRADE_KEY" "$PREFIX/api-key.txt" 2>/dev/null || true
-        chmod 600 "$PREFIX/api-key.txt" 2>/dev/null || true
-      fi
-      if [ -n "$PRE_UPGRADE_COMPOSE" ] && [ -f "$PRE_UPGRADE_COMPOSE" ]; then
-        cp -p "$PRE_UPGRADE_COMPOSE" "$COMPOSE" 2>/dev/null || true
-        chmod 640 "$COMPOSE" 2>/dev/null || true
-      fi
-      rolled=0
-      if docker tag "$OLD_IMAGE_ID" "$IMAGE" >>"$RUN/rollback.log" 2>&1 \
-        && docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --force-recreate >>"$RUN/rollback.log" 2>&1; then
-        for _ in $(seq 1 60); do
-          if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1 \
-            || curl -fsS --max-time 3 "http://$URL_HOST:$HOST_PORT/api/v1/health" >/dev/null 2>&1; then
-            rolled=1; break
-          fi
-          sleep 1
-        done
-      fi
-      if [ "$rolled" = "1" ]; then
-        die "新镜像健康检查未通过，已回滚到升级前的镜像（${HEALTH_URL} 已恢复）。新版本排查：docker logs ${CONTAINER}（回滚日志 $RUN/rollback.log）"
-      fi
-      warn "回滚也没起来。旧镜像 ID ${OLD_IMAGE_ID} 还在，手动回切：docker tag ${OLD_IMAGE_ID} ${IMAGE} && docker compose -f ${COMPOSE} --project-name ${PROJECT} up -d --force-recreate"
+    if rollback_upgrade "新镜像健康检查未通过" && [ -n "$OLD_IMAGE_ID" ]; then
+      die "新镜像健康检查未通过，已回滚到升级前的镜像与配置（${HEALTH_URL} 已恢复）。新版本排查：docker logs ${CONTAINER}（回滚日志 $RUN/rollback.log）"
     fi
     die "排查：docker logs ${CONTAINER}；构建日志 $RUN/build.log"
   fi
+  clear_upgrade_backups
   info "健康检查通过：$HEALTH_URL"
   HC=$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null || echo unknown)
   info "容器 $CONTAINER · $(docker inspect -f '{{.State.Status}}' "$CONTAINER") · health=$HC"
   archive_legacy_envs
 else
+  clear_upgrade_backups
   info "跳过健康检查（构建/启动未执行）"
   archive_legacy_envs
 fi

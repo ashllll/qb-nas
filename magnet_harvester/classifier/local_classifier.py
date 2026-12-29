@@ -10,24 +10,28 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 from pathlib import Path
-from typing import Callable, List
+from typing import Any, Callable, List
 
 from cachetools import LRUCache
 
 from magnet_harvester.classifier.limits import clip_name
 from magnet_harvester.classifier.rule import (
+    ClassificationResult,
     ClassificationRule,
     FallbackRule,
     KeywordRule,
     StudioRule,
 )
+from magnet_harvester.classifier.studio_recognizer import normalize_known_studio
 
 log = logging.getLogger(__name__)
 
 # 小批量本地纯正则耗时 <0.5ms，直接事件循环执行避免 asyncio.to_thread 线程唤醒开销
 _THREAD_OFFLOAD_THRESHOLD = 32
+_XXX_MARKER_RE = re.compile(r"(?<![A-Za-z0-9])xxx(?![A-Za-z0-9])", re.IGNORECASE)
 
 
 class LocalClassificationEngine:
@@ -55,25 +59,24 @@ class LocalClassificationEngine:
         self._generation = 0
         self._cache_hits = 0
         self._cache_misses = 0
-        self._cache_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._cache_lock = self._lock
 
     def classify_name(self, name: str) -> dict:
         """分类单个名称：类型校验 + clip_name + 代际号安全 LRUCache。"""
         safe_name = clip_name(name if isinstance(name, str) else str(name or ""))
-        if self._cache_enabled:
-            with self._cache_lock:
-                gen = self._generation
+        with self._lock:
+            gen = self._generation
+            if self._cache_enabled:
                 cached = self._cache.get((gen, safe_name))
                 if cached is not None:
                     self._cache_hits += 1
                     return cached.copy()
                 self._cache_misses += 1
-        else:
-            gen = self._generation
 
         result = self._classify_clipped(safe_name)
         if self._cache_enabled:
-            with self._cache_lock:
+            with self._lock:
                 if self._generation == gen:
                     self._cache[(gen, safe_name)] = result.copy()
         return result
@@ -83,6 +86,7 @@ class LocalClassificationEngine:
         return self._classify_clipped(safe_name)
 
     def _classify_clipped(self, safe_name: str) -> dict:
+        pending_unknown_studio: ClassificationResult | None = None
         for rule in self._rule_chain:
             try:
                 result = rule.apply(safe_name)
@@ -91,17 +95,34 @@ class LocalClassificationEngine:
                     "规则 %s 处理名称 '%s' 时出错，已跳过", type(rule).__name__, safe_name
                 )
                 continue
-            if result is not None:
-                return {
-                    "category": result.category,
-                    "confidence": result.confidence,
-                    "reason": result.reason,
-                    "save_path": result.save_path,
-                }
+            if result is None:
+                continue
+            if (
+                isinstance(rule, StudioRule)
+                and normalize_known_studio(result.category) is None
+                and _XXX_MARKER_RE.search(safe_name) is None
+            ):
+                pending_unknown_studio = result
+                continue
+            if pending_unknown_studio is not None and result.category == "其他":
+                result = pending_unknown_studio
+            return {
+                "category": result.category,
+                "confidence": result.confidence,
+                "reason": result.reason,
+                "save_path": result.save_path,
+            }
+        if pending_unknown_studio is not None:
+            return {
+                "category": pending_unknown_studio.category,
+                "confidence": pending_unknown_studio.confidence,
+                "reason": pending_unknown_studio.reason,
+                "save_path": pending_unknown_studio.save_path,
+            }
         return {"category": "其他", "confidence": "low", "reason": "no_match", "save_path": "其他"}
 
     def get_cache_stats(self) -> dict:
-        with self._cache_lock:
+        with self._lock:
             size = len(self._cache)
             hits = self._cache_hits
             misses = self._cache_misses
@@ -116,7 +137,7 @@ class LocalClassificationEngine:
         }
 
     def clear_cache(self) -> None:
-        with self._cache_lock:
+        with self._lock:
             self._generation += 1
             self._cache.clear()
             self._cache_hits = 0
@@ -125,18 +146,40 @@ class LocalClassificationEngine:
     def reload_rules(self) -> dict:
         reloaded = 0
         failed: List[str] = []
+        staged_commits: list[tuple[Any, Any]] = []
+        direct_reload_rules: list[tuple[Any, Callable[[], bool]]] = []
+
         for rule in self._rule_chain:
             if not getattr(rule, "reloadable", True):
                 continue
-            reload_rule = getattr(rule, "reload", None)
-            if reload_rule is None:
+            recognizer = getattr(rule, "_recognizer", None)
+            prepare_fn = getattr(recognizer, "prepare_reload", None)
+            commit_fn = getattr(recognizer, "commit_reload", None)
+            if callable(prepare_fn) and callable(commit_fn):
+                snapshot = prepare_fn()
+                if snapshot is None:
+                    failed.append(type(rule).__name__)
+                else:
+                    staged_commits.append((commit_fn, snapshot))
                 continue
-            if reload_rule():
+            reload_rule = getattr(rule, "reload", None)
+            if reload_rule is not None:
+                direct_reload_rules.append((rule, reload_rule))
+
+        with self._lock:
+            for commit_fn, snapshot in staged_commits:
+                commit_fn(snapshot)
                 reloaded += 1
-            else:
-                failed.append(type(rule).__name__)
-        if reloaded:
-            self.clear_cache()
+            for rule, reload_rule in direct_reload_rules:
+                if reload_rule():
+                    reloaded += 1
+                else:
+                    failed.append(type(rule).__name__)
+            if reloaded:
+                self._generation += 1
+                self._cache.clear()
+                self._cache_hits = 0
+                self._cache_misses = 0
         return {"rules_reloaded": reloaded, "failed_rules": failed}
 
 

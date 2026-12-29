@@ -74,7 +74,12 @@ function el(tag, props, ...children) {
     }
   }
   for (const child of children) {
-    if (child !== undefined && child !== null && child !== false && child !== "") {
+    if (
+      child !== undefined &&
+      child !== null &&
+      child !== false &&
+      child !== ""
+    ) {
       node.append(child);
     }
   }
@@ -94,6 +99,7 @@ let serverPaged = false;
 let serverFiltered = false;
 let itemsLoading = false;
 let itemsLoadedOnce = false;
+let itemsSyncPending = true;
 
 const apiClient = new MagnetApiClient({
   onUnauthorized: (error) => handleUnauthorized(error),
@@ -102,6 +108,12 @@ const apiClient = new MagnetApiClient({
 
 let ws = null;
 let wsAuthed = false;
+let wsHelloReceived = false;
+let wsHasSeenHello = false;
+let wsPreAuthFailures = 0;
+let wsReconnectHalted = false;
+let wsRateLimitedUntil = 0;
+let wsRateLimitTimer = null;
 let heartbeatTimer = null;
 let wsHeartbeatMisses = 0;
 let wsReconnectBackoffTimer = null;
@@ -113,6 +125,11 @@ let renderTableRafId = null;
 let renderJobsRafId = null;
 let searchFetchTimer = null;
 let itemsRefreshTimer = null;
+let itemsRefreshDeadline = 0;
+const ITEMS_REFRESH_MAX_WAIT_MS = 1000;
+const WS_RATE_LIMIT_COOLDOWN_MS = 60000;
+const WS_PREAUTH_PROBE_THRESHOLD = 3;
+const WS_PREAUTH_HALT_THRESHOLD = 5;
 const writeActionsInFlight = new Set();
 
 /* 访问状态唯一事实源（N23：浏览器零密钥，由 /api/auth 回答 trusted / readonly / unknown） */
@@ -154,7 +171,9 @@ function initIcons(root = document) {
 let fieldAnimId = null;
 let fieldPulseEnergy = 0;
 let fieldBreathPhase = 0;
-const fieldReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const fieldReducedMotion = window.matchMedia(
+  "(prefers-reduced-motion: reduce)"
+).matches;
 const fieldCanvas = $("fieldCanvas");
 const fieldCtx = fieldCanvas?.getContext("2d");
 
@@ -167,10 +186,16 @@ function drawFieldFrame() {
   fieldCtx.globalAlpha = Math.min(1, 0.45 + pulse);
   for (let i = 0; i < FIELD_LINES.length; i += 1) {
     const l = FIELD_LINES[i];
-    const offset = Math.sin(fieldBreathPhase + i * 1.3) * (0.6 + fieldPulseEnergy * 2);
+    const offset =
+      Math.sin(fieldBreathPhase + i * 1.3) * (0.6 + fieldPulseEnergy * 2);
     fieldCtx.beginPath();
     fieldCtx.moveTo(8, l.y0 + offset);
-    fieldCtx.quadraticCurveTo(w / 2, l.cpY + offset * 1.5, w - 8, l.y1 + offset);
+    fieldCtx.quadraticCurveTo(
+      w / 2,
+      l.cpY + offset * 1.5,
+      w - 8,
+      l.y1 + offset
+    );
     fieldCtx.strokeStyle =
       i % 2 === 0
         ? `rgba(124,111,240,${0.3 + pulse * 0.4})`
@@ -237,6 +262,11 @@ function teardownWsTimers() {
   wsReconnectBackoffTimer = null;
 }
 
+function clearWsRateLimitTimer() {
+  clearTimeout(wsRateLimitTimer);
+  wsRateLimitTimer = null;
+}
+
 function markReadOnly(keyState = "missing") {
   auth.mode = "strict";
   auth.trusted = false;
@@ -249,6 +279,7 @@ function markReadOnly(keyState = "missing") {
 
 function connectWS() {
   teardownWsTimers();
+  clearWsRateLimitTimer();
   if (authMode() === "readonly") {
     setRealtimeReadOnly();
     return;
@@ -261,16 +292,18 @@ function connectWS() {
           WebSocket: window.WebSocket,
           maxEnqueuedMessages: 0,
           connectionTimeout: 10000,
+          minUptime: 15000,
           minReconnectionDelay: 2000,
           maxReconnectionDelay: 30000,
           shouldReconnectOnClose: (event) => {
             const code = Number(event?.code || 0);
-            return code !== 4401 && code !== 4403;
+            return code !== 4401 && code !== 4403 && code !== 4429;
           },
         })
       : new window.WebSocket(wsSocketUrl());
   ws = sock;
   wsAuthed = false;
+  wsHelloReceived = false;
 
   const onOpen = () => {
     if (ws !== sock) return;
@@ -278,6 +311,7 @@ function connectWS() {
     wsReconnectBackoffTimer = null;
     wsLastMessageAt = Date.now();
     wsAuthed = false;
+    wsHelloReceived = false;
     wsReconnectSynced = false;
     sendWsAuth(sock);
     clearInterval(heartbeatTimer);
@@ -303,13 +337,24 @@ function connectWS() {
   const onClose = (event) => {
     teardownWsTimers();
     wsAuthed = false;
+    wsReconnectSynced = false;
     if (ws !== sock) return;
     const code = Number(event?.code || 0);
     const reason = String(event?.reason || "");
-    if (code === 4401 || code === 4403) {
+    const hadHello = wsHelloReceived;
+    wsHelloReceived = false;
+    if (code === 4401 || code === 4403 || code === 4429) {
       ws = null;
       try {
-        sock.close(code, reason || (code === 4401 ? "readonly" : "forbidden"));
+        sock.close(
+          code,
+          reason ||
+            (code === 4401
+              ? "readonly"
+              : code === 4429
+                ? "auth_rate_limited"
+                : "forbidden")
+        );
       } catch {
         /* 已关闭 */
       }
@@ -317,6 +362,20 @@ function connectWS() {
         markReadOnly(reason === "api_key_invalid" ? "invalid" : "missing");
         setRealtimeReadOnly();
         notifyAuthBlocked("实时事件");
+      } else if (code === 4429) {
+        wsRateLimitedUntil = Date.now() + WS_RATE_LIMIT_COOLDOWN_MS;
+        clearWsRateLimitTimer();
+        wsRateLimitTimer = setTimeout(() => {
+          wsRateLimitTimer = null;
+          wsRateLimitedUntil = 0;
+          syncRealtimeChannel();
+        }, WS_RATE_LIMIT_COOLDOWN_MS);
+        setWsState("offline", "鉴权受限 · 稍后重试");
+        addLog(
+          "实时通道鉴权触发限流（4429），已停止高频重连并刷新访问状态",
+          "warn"
+        );
+        loadAuthState();
       } else {
         auth.trusted = false;
         auth.write = false;
@@ -325,6 +384,34 @@ function connectWS() {
         addLog("实时通道被服务端拒绝：这个地址不在允许列表里", "error");
       }
       return;
+    }
+    if (!hadHello) {
+      wsPreAuthFailures += 1;
+      if (wsPreAuthFailures >= WS_PREAUTH_HALT_THRESHOLD) {
+        wsReconnectHalted = true;
+        ws = null;
+        try {
+          sock.close(4003, "pre_auth_failed");
+        } catch {
+          /* 已关闭 */
+        }
+        const proxyHint =
+          "实时通道连续握手失败，已停止自动重连（若经反向代理访问，请检查 TRUSTED_PROXY_IPS / TRUSTED_HOSTS 配置）";
+        console.warn(proxyHint);
+        setWsState("offline", "连接受阻 · 检查反代配置");
+        const detail = $("wsDetail");
+        if (detail)
+          detail.textContent =
+            "请检查反代 TRUSTED_PROXY_IPS / TRUSTED_HOSTS 配置";
+        const chip = $("wsChip");
+        if (chip) chip.title = proxyHint;
+        addLog(proxyHint, "error");
+        loadAuthState();
+        return;
+      }
+      if (wsPreAuthFailures === WS_PREAUTH_PROBE_THRESHOLD) {
+        loadAuthState();
+      }
     }
     setWsState("offline", "重连中");
   };
@@ -367,7 +454,8 @@ function watchWs() {
     wsReconnectBackoffTimer = null;
     if (ws !== sock) return;
     try {
-      if (typeof sock.reconnect === "function") sock.reconnect(4000, "heartbeat timeout");
+      if (typeof sock.reconnect === "function")
+        sock.reconnect(4000, "heartbeat timeout");
       else sock.close(4000, "heartbeat timeout");
     } catch {
       /* 忽略 */
@@ -376,33 +464,43 @@ function watchWs() {
 }
 
 function isStaleEvent(msg) {
-  const latest = itemState.seenAt.get(msg.hash);
-  const incoming = itemState.versionOf(msg);
-  return {
-    stale: Number.isFinite(latest) && Number.isFinite(incoming) && incoming < latest,
-    incoming,
-  };
+  return itemState.isStaleEvent(msg);
+}
+
+function recordEventVersion(msg) {
+  itemState.recordEventVersion(msg);
 }
 
 function handleMsg(msg) {
   switch (msg.type) {
     case "hello": {
-      const reconnected = wsWasConnected;
+      const reconnected = wsWasConnected || wsHasSeenHello;
       wsAuthed = true;
+      wsHelloReceived = true;
+      wsHasSeenHello = true;
+      wsPreAuthFailures = 0;
+      wsReconnectHalted = false;
       wsHeartbeatMisses = 0;
       if (typeof msg.mode === "string") auth.mode = msg.mode;
       setWsState("online", "已连接");
       renderAuthState();
-      if (reconnected && !wsReconnectSynced) {
+      if (reconnected) {
         wsReconnectSynced = true;
+        itemsSyncPending = true;
+        if (serverPaged && currentPage > 1) {
+          resetPage();
+        }
         checkStatus({ force: true });
-        scheduleItemsRefresh(0);
+        loadItems();
       }
       break;
     }
     case "init": {
       fieldPulse(0.5);
       wsAuthed = true;
+      wsHelloReceived = true;
+      wsPreAuthFailures = 0;
+      wsReconnectHalted = false;
       wsHeartbeatMisses = 0;
       const reconnected = wsWasConnected;
       wsWasConnected = true;
@@ -415,8 +513,12 @@ function handleMsg(msg) {
         addLog("实时数据已重新同步", "info");
         if (!wsReconnectSynced) {
           wsReconnectSynced = true;
+          itemsSyncPending = true;
+          if (serverPaged && currentPage > 1) {
+            resetPage();
+          }
           checkStatus({ force: true });
-          scheduleItemsRefresh(0);
+          loadItems();
         }
       } else {
         if (!serverPaged && !serverFiltered) {
@@ -445,7 +547,11 @@ function handleMsg(msg) {
       wsWasConnected = true;
       if (msg.skipped) {
         addLog("实时通道已就绪", "info");
-        if (!wasConnected) {
+        if (
+          !wasConnected &&
+          !itemsLoading &&
+          (!itemsLoadedOnce || itemsSyncPending)
+        ) {
           scheduleItemsRefresh(0);
         }
         break;
@@ -466,7 +572,9 @@ function handleMsg(msg) {
       addLog(`开始爬取 ${shortUrl(msg.url)}`, "info");
       break;
     case "crawl_progress":
-      addLog(`${msg.msg || "处理中"}${msg.url ? ` · ${shortUrl(msg.url)}` : ""}`);
+      addLog(
+        `${msg.msg || "处理中"}${msg.url ? ` · ${shortUrl(msg.url)}` : ""}`
+      );
       break;
     case "magnet_found":
       fieldPulse(0.8);
@@ -486,7 +594,9 @@ function handleMsg(msg) {
         const prev = items.get(msg.item.hash);
         const wasMatched = prev ? itemState.matches(prev) : false;
         const membershipChanged =
-          !prev || prev.status !== msg.item.status || prev.category !== msg.item.category;
+          !prev ||
+          prev.status !== msg.item.status ||
+          prev.category !== msg.item.category;
         if (serverPaged || serverFiltered) {
           if (prev && itemState.upsert(msg.item)) {
             if (!patchRow(msg.item)) scheduleRenderTable();
@@ -507,7 +617,14 @@ function handleMsg(msg) {
         setProgress(Math.min(90, 10 + items.size + batch.length));
       }
       if (serverPaged || serverFiltered) {
-        scheduleItemsRefresh(300);
+        let needsRender = false;
+        for (const it of batch) {
+          if (it && it.hash && items.has(it.hash) && itemState.upsert(it)) {
+            if (!patchRow(it)) needsRender = true;
+          }
+        }
+        if (needsRender) scheduleRenderTable();
+        scheduleItemsRefresh(400);
       } else if (itemState.upsertMany(batch) > 0) {
         scheduleRenderTable();
       }
@@ -515,7 +632,14 @@ function handleMsg(msg) {
     }
     case "item_removed":
       if (msg.hash) {
-        const removed = itemState.remove(msg.hash);
+        const parsedRemovedTs = msg.removed_at
+          ? itemState.parseTime(msg.removed_at)
+          : NaN;
+        const removedTs =
+          Number.isFinite(parsedRemovedTs) && parsedRemovedTs > 0
+            ? parsedRemovedTs
+            : Date.now();
+        const removed = itemState.remove(msg.hash, removedTs);
         if (removed || serverPaged || serverFiltered) {
           scheduleRenderTable();
           addLog("资源记录已删除（下载中心队列未动）", "info");
@@ -528,16 +652,23 @@ function handleMsg(msg) {
       break;
     case "classify_done": {
       const existing = items.get(msg.hash);
-      const { stale, incoming } = isStaleEvent(msg);
-      if (existing && !stale) {
+      if (existing && !isStaleEvent(msg)) {
         const prevCat = existing.category;
         const prevStatus = existing.status;
         existing.category = msg.category;
-        if (typeof msg.status === "string" && msg.status) existing.status = msg.status;
+        if (typeof msg.status === "string" && msg.status)
+          existing.status = msg.status;
+        const incomingVer = MagnetItemState.parseVersion(msg.version);
+        if (incomingVer > 0) existing.version = incomingVer;
+        if (typeof msg.updated_at === "string" && msg.updated_at) {
+          existing.updated_at = msg.updated_at;
+        }
+        recordEventVersion(msg);
         itemState.reindex(existing);
-        if (Number.isFinite(incoming)) itemState.seenAt.set(msg.hash, incoming);
-        const changed = prevCat !== existing.category || prevStatus !== existing.status;
-        if (changed && (serverPaged || serverFiltered)) scheduleItemsRefresh(500);
+        const changed =
+          prevCat !== existing.category || prevStatus !== existing.status;
+        if (changed && (serverPaged || serverFiltered))
+          scheduleItemsRefresh(500);
         if ((!changed || !hasActiveFilter()) && patchRow(existing)) break;
         scheduleRenderTable();
       }
@@ -558,18 +689,27 @@ function handleMsg(msg) {
       toast("采集任务已完成", "success", { key: "crawl:done" });
       break;
     case "download_start":
-      addLog(`发送到下载中心 · ${(items.get(msg.hash) || {}).name || msg.hash}`, "info");
+      addLog(
+        `发送到下载中心 · ${(items.get(msg.hash) || {}).name || msg.hash}`,
+        "info"
+      );
       break;
     case "download_result": {
       const item = items.get(msg.hash);
-      const { stale, incoming } = isStaleEvent(msg);
-      if (item && !stale) {
+      if (item && !isStaleEvent(msg)) {
         const prevStatus = item.status;
         item.status = msg.status;
         if (msg.error_msg !== undefined) item.error_msg = msg.error_msg;
         if (msg.progress !== undefined) item.progress = msg.progress;
-        if (msg.torrent_state !== undefined) item.torrent_state = msg.torrent_state;
-        if (Number.isFinite(incoming)) itemState.seenAt.set(msg.hash, incoming);
+        if (msg.torrent_state !== undefined)
+          item.torrent_state = msg.torrent_state;
+        const incomingVer = MagnetItemState.parseVersion(msg.version);
+        if (incomingVer > 0) item.version = incomingVer;
+        if (typeof msg.updated_at === "string" && msg.updated_at) {
+          item.updated_at = msg.updated_at;
+        }
+        recordEventVersion(msg);
+        itemState.reindex(item);
         if (prevStatus !== item.status && (serverPaged || serverFiltered)) {
           scheduleItemsRefresh(500);
         }
@@ -587,7 +727,7 @@ function handleMsg(msg) {
     }
     case "items_cleared":
       itemsRequestSeq += 1;
-      clearTimeout(itemsRefreshTimer);
+      cancelItemsRefresh();
       clearTimeout(searchFetchTimer);
       serverTotal = 0;
       serverCounts = null;
@@ -597,18 +737,30 @@ function handleMsg(msg) {
       resetPage();
       renderTable();
       addLog(
-        Number(msg.count) > 0 ? `资源库已清空（${msg.count} 条）` : "资源库已清空",
+        Number(msg.count) > 0
+          ? `资源库已清空（${msg.count} 条）`
+          : "资源库已清空",
         "warn"
       );
+      if (ingest.crawlActive) {
+        itemsSyncPending = true;
+        scheduleItemsRefresh(300);
+      }
       break;
     case "crawl_error": {
       setCrawling(false);
       ingest.crawlActive = false;
       setProgress(0);
       const crawlErr =
-        typeof msg.msg === "string" ? msg.msg : msg.message || msg.error || "爬取失败";
+        typeof msg.msg === "string"
+          ? msg.msg
+          : msg.message || msg.error || "爬取失败";
       reportError(
-        { message: crawlErr, hint: msg.hint || "", code: msg.code || "crawl_error" },
+        {
+          message: crawlErr,
+          hint: msg.hint || "",
+          code: msg.code || "crawl_error",
+        },
         { context: "采集失败", key: "ws:crawl_error" }
       );
       break;
@@ -647,7 +799,10 @@ async function loadConfig() {
     passwordInput.placeholder = data.aria2_secret_configured
       ? "已保存密钥，留空保持不变"
       : "请输入桥接 RPC 密钥";
-    setConfigResult("已读取 NAS 上的当前配置；密钥仅保存在服务端，不会回显", "");
+    setConfigResult(
+      "已读取 NAS 上的当前配置；密钥仅保存在服务端，不会回显",
+      ""
+    );
   } catch (error) {
     if (error && error.status === 401) {
       setConfigResult(
@@ -688,7 +843,8 @@ async function runWriteAction(
 
 function chunkArray(list, size = BATCH_SIZE) {
   const chunks = [];
-  for (let i = 0; i < list.length; i += size) chunks.push(list.slice(i, i + size));
+  for (let i = 0; i < list.length; i += size)
+    chunks.push(list.slice(i, i + size));
   return chunks;
 }
 
@@ -701,9 +857,12 @@ const trackerController = window.MagnetTrackerUI?.createTrackerController({
   isReadOnly: () => authMode() === "readonly",
 });
 
-const loadTrackerSettings = () => trackerController?.load() ?? Promise.resolve(false);
-const saveTrackerSettings = () => trackerController?.save() ?? Promise.resolve(false);
-const refreshTrackers = () => trackerController?.refresh() ?? Promise.resolve(false);
+const loadTrackerSettings = () =>
+  trackerController?.load() ?? Promise.resolve(false);
+const saveTrackerSettings = () =>
+  trackerController?.save() ?? Promise.resolve(false);
+const refreshTrackers = () =>
+  trackerController?.refresh() ?? Promise.resolve(false);
 
 async function saveConfig() {
   await runWriteAction(
@@ -721,6 +880,7 @@ async function saveConfig() {
         const data = await apiClient.fetch("/api/config", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
+          timeoutMs: 15000,
           body: JSON.stringify(payload),
         });
         if (data && data.connected === false) {
@@ -756,7 +916,10 @@ async function saveConfig() {
           );
         } else {
           setConfigResult(error.message, "error", error.hint || "");
-          reportError(error, { context: "保存连接设置失败", key: "config:save" });
+          reportError(error, {
+            context: "保存连接设置失败",
+            key: "config:save",
+          });
         }
       }
     },
@@ -800,7 +963,9 @@ async function startCrawl() {
     const parsed = new URL(url);
     if (!["http:", "https:"].includes(parsed.protocol)) throw new Error();
   } catch {
-    toast("请输入有效的 HTTP 或 HTTPS 网址", "error", { key: "crawl:url-invalid" });
+    toast("请输入有效的 HTTP 或 HTTPS 网址", "error", {
+      key: "crawl:url-invalid",
+    });
     urlInput.focus();
     return;
   }
@@ -852,12 +1017,15 @@ async function importTorrent() {
       try {
         const query = new URLSearchParams({ auto_download: "true" });
         if (url) query.set("url", url);
-        const result = await apiClient.fetch(`/api/v1/ingest/torrent?${query}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-bittorrent" },
-          timeoutMs: 60000,
-          body: file || undefined,
-        });
+        const result = await apiClient.fetch(
+          `/api/v1/ingest/torrent?${query}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-bittorrent" },
+            timeoutMs: 60000,
+            body: file || undefined,
+          }
+        );
         const dl = result?.download;
         if (dl && dl.status === "error") {
           reportError(
@@ -913,12 +1081,17 @@ async function downloadSelected() {
           );
           toast("没有可提交的下载任务", "error", { key: "download:none" });
         } else {
-          const skippedNote = totalSkipped ? `，${totalSkipped} 个已在队列跳过` : "";
+          const skippedNote = totalSkipped
+            ? `，${totalSkipped} 个已在队列跳过`
+            : "";
           addLog(`已提交 ${totalCount} 个下载任务${skippedNote}`, "info");
           toast("下载任务已提交", "success", { key: "download:submitted" });
         }
       } catch (error) {
-        reportError(error, { context: "提交下载失败", key: "download:selected" });
+        reportError(error, {
+          context: "提交下载失败",
+          key: "download:selected",
+        });
       } finally {
         updateCounts();
       }
@@ -929,7 +1102,8 @@ async function downloadSelected() {
 
 function currentServerFilter() {
   const filter = {};
-  if (itemState.category && itemState.category !== "all") filter.category = itemState.category;
+  if (itemState.category && itemState.category !== "all")
+    filter.category = itemState.category;
   if (itemState.statusFilter && itemState.statusFilter !== "all") {
     filter.status_bucket = itemState.statusFilter;
   }
@@ -938,13 +1112,24 @@ function currentServerFilter() {
 }
 
 async function reclassifySelected() {
-  const useFilter = !selected.size && serverPaged;
+  const useFilter = !selected.size && (serverPaged || serverFiltered);
+  const visible = !selected.size && !useFilter ? visibleItems() : [];
   const hashes = selected.size
     ? [...selected]
     : useFilter
       ? []
-      : visibleItems().map((item) => item.hash);
-  if (!useFilter && !hashes.length) return;
+      : visible
+          .filter((item) => !item.category_locked)
+          .map((item) => item.hash);
+  if (!useFilter && !hashes.length) {
+    if (!selected.size && visible.length > 0) {
+      addLog(
+        "当前列表中的资源均已锁定分类，如需强制重分类请先勾选目标条目",
+        "info"
+      );
+    }
+    return;
+  }
   await runWriteAction(
     "reclassify-selected",
     $("classifyBtn"),
@@ -969,7 +1154,10 @@ async function reclassifySelected() {
           addLog(`已提交 ${hashes.length} 个分类任务`, "info");
         }
       } catch (error) {
-        reportError(error, { context: "提交重新分类失败", key: "reclassify:selected" });
+        reportError(error, {
+          context: "提交重新分类失败",
+          key: "reclassify:selected",
+        });
       }
     },
     { actionLabel: "重新分类" }
@@ -979,8 +1167,8 @@ async function reclassifySelected() {
 function hasActiveFilter() {
   return Boolean(
     (itemState.category && itemState.category !== "all") ||
-      (itemState.statusFilter && itemState.statusFilter !== "all") ||
-      itemState.query
+    (itemState.statusFilter && itemState.statusFilter !== "all") ||
+    itemState.query
   );
 }
 
@@ -1047,7 +1235,7 @@ async function clearAll() {
     }
     await apiClient.fetch("/api/items?scope=all", { method: "DELETE" });
     itemsRequestSeq += 1;
-    clearTimeout(itemsRefreshTimer);
+    cancelItemsRefresh();
     clearTimeout(searchFetchTimer);
     serverTotal = 0;
     serverCounts = null;
@@ -1058,9 +1246,15 @@ async function clearAll() {
     renderTable();
     closeClearDialog();
     toast(`已清空 ${total} 条资源记录`, "success", { key: "clear:done" });
+    if (ingest.crawlActive) {
+      itemsSyncPending = true;
+      scheduleItemsRefresh(300);
+    }
   } catch (error) {
     errorBox.hidden = false;
-    errorBox.textContent = error.hint ? `${error.message}。${error.hint}` : error.message;
+    errorBox.textContent = error.hint
+      ? `${error.message}。${error.hint}`
+      : error.message;
     reportError(error, { context: "清空资源库失败", key: "clear:failed" });
   } finally {
     clearBusy = false;
@@ -1122,7 +1316,8 @@ function statusLabel(status) {
 
 function resultSentence(item) {
   const status = item.status || "pending";
-  if (status === "pending") return item.category ? `已分类到「${item.category}」` : "待你点选";
+  if (status === "pending")
+    return item.category ? `已分类到「${item.category}」` : "待你点选";
   if (status === "classifying") return "正在分类";
   if (status === "adding") return "正在提交下载中心";
   if (status === "queued") return "已提交下载中心，排队中";
@@ -1153,10 +1348,33 @@ function sourceKindClass(kind) {
 
 function visibleItems() {
   const rows = itemState.visible();
+  if (serverPaged) return rows;
   return rows.sort((a, b) => {
-    const diff = itemState.sortTimeOf(b) - itemState.sortTimeOf(a);
-    return Number.isFinite(diff) ? diff : 0;
+    const ta = itemState.sortTimeOf(a);
+    const tb = itemState.sortTimeOf(b);
+    const fa = Number.isFinite(ta);
+    const fb = Number.isFinite(tb);
+    if (!fa && !fb) return 0;
+    if (fa !== fb) return fb ? 1 : -1;
+    if (tb !== ta) return tb - ta;
+    const ua = itemState.versionOf(a);
+    const ub = itemState.versionOf(b);
+    const fua = Number.isFinite(ua);
+    const fub = Number.isFinite(ub);
+    if (fua && fub && ub !== ua) return ub - ua;
+    if (fua !== fub) return fub ? 1 : -1;
+    const ha = String(a.hash || "");
+    const hb = String(b.hash || "");
+    return hb < ha ? -1 : hb > ha ? 1 : 0;
   });
+}
+
+function currentPageRows(rows = visibleItems()) {
+  if (serverPaged) return rows;
+  const pages = pageCountOf(rows.length);
+  const page = currentPage > pages ? pages : currentPage;
+  const start = (page - 1) * PAGE_SIZE;
+  return rows.slice(start, start + PAGE_SIZE);
 }
 
 function pageCountOf(total) {
@@ -1175,7 +1393,8 @@ function renderPagination(total) {
   const pages = pageCountOf(total);
   pager.hidden = total <= PAGE_SIZE && currentPage <= 1;
   if (pager.hidden) return;
-  $("pageInfo").textContent = `第 ${currentPage} / ${pages} 页 · 共 ${total} 条`;
+  $("pageInfo").textContent =
+    `第 ${currentPage} / ${pages} 页 · 共 ${total} 条`;
   $("prevPageBtn").disabled = itemsLoading || currentPage <= 1;
   $("nextPageBtn").disabled =
     itemsLoading || (serverPaged ? !nextCursor : currentPage >= pages);
@@ -1201,7 +1420,9 @@ async function goToPage(page) {
     if (res === "error") {
       currentPage = prevPage;
       cursorStack = prevStack;
-      renderPagination(Number.isFinite(serverTotal) ? serverTotal : visibleItems().length);
+      renderPagination(
+        Number.isFinite(serverTotal) ? serverTotal : visibleItems().length
+      );
       return;
     }
     if (res === "superseded") return;
@@ -1234,7 +1455,8 @@ function safeHttpUrl(raw) {
   if (!value) return "";
   try {
     const parsed = new URL(value);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.href;
+    if (parsed.protocol === "http:" || parsed.protocol === "https:")
+      return parsed.href;
   } catch {
     /* 拒绝非 http(s) URL */
   }
@@ -1287,7 +1509,10 @@ function createRowElement(item) {
     el(
       "td",
       { class: "result-cell", title: `${statusText} · ${sentence}` },
-      el("span", { class: `badge badge-${statusTone(status)}`, text: statusText }),
+      el("span", {
+        class: `badge badge-${statusTone(status)}`,
+        text: statusText,
+      }),
       el("span", { class: "result-text", text: sentence })
     ),
     el(
@@ -1300,7 +1525,10 @@ function createRowElement(item) {
           class: `tag tag-${sourceKindClass(item.source_kind)}`,
           text: sourceKindLabel(item.source_kind),
         }),
-        el("span", { class: "source-url", text: sourceUrl ? shortUrl(sourceUrl, 30) : "" }),
+        el("span", {
+          class: "source-url",
+          text: sourceUrl ? shortUrl(sourceUrl, 30) : "",
+        }),
         safeDetailUrl &&
           el("a", {
             class: "detail-link",
@@ -1351,13 +1579,11 @@ function renderTable() {
   const rows = visibleItems();
   const effectiveTotal =
     serverPaged && Number.isFinite(serverTotal) ? serverTotal : rows.length;
-  let pageRows = rows;
   if (!serverPaged) {
     const pages = pageCountOf(rows.length);
     if (currentPage > pages) currentPage = pages;
-    const start = (currentPage - 1) * PAGE_SIZE;
-    pageRows = rows.slice(start, start + PAGE_SIZE);
   }
+  const pageRows = currentPageRows(rows);
   const tbody = $("tbody");
   const frag = document.createDocumentFragment();
   for (const item of pageRows) frag.appendChild(createRowElement(item));
@@ -1391,34 +1617,61 @@ function renderFilterIndicator(counts = activeCounts()) {
   chip.title = "点这里恢复显示全部状态";
 }
 
+function pruneSelectionForFilterChange() {
+  if (!selected.size) return;
+  if (serverPaged || serverFiltered) {
+    selected.clear();
+    return;
+  }
+  for (const hash of [...selected]) {
+    const it = items.get(hash);
+    if (!it || !itemState.matches(it)) selected.delete(hash);
+  }
+}
+
 function setStatusFilter(bucket) {
-  itemState.setStatusFilter(bucket);
+  const nextBucket = bucket || "all";
+  const changed = itemState.statusFilter !== nextBucket;
+  itemState.setStatusFilter(nextBucket);
+  if (changed) pruneSelectionForFilterChange();
   resetPage();
   document.querySelectorAll(".stat[data-status]").forEach((card) => {
-    card.setAttribute("aria-pressed", card.dataset.status === bucket ? "true" : "false");
+    card.setAttribute(
+      "aria-pressed",
+      card.dataset.status === nextBucket ? "true" : "false"
+    );
   });
   renderTable();
   if (serverPaged || serverFiltered) loadItems({ cursor: null });
 }
 
 function setFilter(category) {
-  itemState.setFilter(category);
+  const nextCategory = category || "all";
+  const changed = itemState.category !== nextCategory;
+  itemState.setFilter(nextCategory);
+  if (changed) pruneSelectionForFilterChange();
   resetPage();
   document
     .querySelectorAll(".filter-tab")
-    .forEach((tab) => tab.classList.toggle("active", tab.dataset.cat === category));
+    .forEach((tab) =>
+      tab.classList.toggle("active", tab.dataset.cat === nextCategory)
+    );
   renderTable();
   if (serverPaged || serverFiltered) loadItems({ cursor: null });
 }
 
 async function loadCategories() {
   try {
-    const data = await apiClient.fetch("/api/categories", { reportNetworkError: false });
+    const data = await apiClient.fetch("/api/categories", {
+      reportNetworkError: false,
+    });
     const list = Array.isArray(data?.categories) ? data.categories : [];
     const nav = $("filterTabs");
     if (!nav || !list.length) return;
     const existing = new Set(
-      [...nav.querySelectorAll(".filter-tab[data-cat]")].map((node) => node.dataset.cat)
+      [...nav.querySelectorAll(".filter-tab[data-cat]")].map(
+        (node) => node.dataset.cat
+      )
     );
     const frag = document.createDocumentFragment();
     for (const cat of list) {
@@ -1466,19 +1719,24 @@ function syncVisibleSelectionDOM() {
   updateCounts();
 }
 
-function toggleVisible(checked) {
-  itemState.selectVisible(checked);
+function updateSelectionUI() {
   syncVisibleSelectionDOM();
 }
 
+function toggleVisible(checked) {
+  for (const item of currentPageRows()) {
+    itemState.select(item.hash, checked);
+  }
+  updateSelectionUI();
+}
+
 function selectAllVisible() {
-  itemState.selectVisible(true);
-  syncVisibleSelectionDOM();
+  toggleVisible(true);
 }
 
 function selectNone() {
   itemState.clearSelection();
-  syncVisibleSelectionDOM();
+  updateSelectionUI();
 }
 
 function updateCounts(precomputedRows = null, precomputedCounts = null) {
@@ -1497,7 +1755,9 @@ function updateCounts(precomputedRows = null, precomputedCounts = null) {
   }
   const readonly = authMode() === "readonly";
   $("dlBtn").disabled =
-    readonly || selected.size === 0 || writeActionsInFlight.has("download-selected");
+    readonly ||
+    selected.size === 0 ||
+    writeActionsInFlight.has("download-selected");
   const clearButton = $("clearBtn");
   if (clearButton) {
     clearButton.title = counts.all
@@ -1506,9 +1766,11 @@ function updateCounts(precomputedRows = null, precomputedCounts = null) {
   }
   let pageLen = 0;
   let selectedVisible = 0;
-  if (precomputedRows) {
-    pageLen = precomputedRows.length;
-    for (const item of precomputedRows) {
+  const rowsForCheck =
+    precomputedRows || (renderTableRafId !== null ? currentPageRows() : null);
+  if (rowsForCheck) {
+    pageLen = rowsForCheck.length;
+    for (const item of rowsForCheck) {
       if (selected.has(item.hash)) selectedVisible += 1;
     }
   } else {
@@ -1549,7 +1811,8 @@ function shortUrl(value, limit = 34) {
   let text = "";
   try {
     const url = new URL(raw);
-    if (url.hostname) text = `${url.hostname}${url.pathname === "/" ? "" : url.pathname}`;
+    if (url.hostname)
+      text = `${url.hostname}${url.pathname === "/" ? "" : url.pathname}`;
   } catch {
     /* 磁力链接等按原文截断 */
   }
@@ -1594,7 +1857,8 @@ function addLog(message, type = "") {
   const level = type === "warning" ? "warn" : type;
   const now = Date.now();
   const dedupeKey =
-    level === "warn" && message.startsWith("下载中心状态异常，请在下载中心中检查该任务")
+    level === "warn" &&
+    message.startsWith("下载中心状态异常，请在下载中心中检查该任务")
       ? "qbit-transient-retry"
       : `${level}:${message}`;
   if (now - (logDedupe.get(dedupeKey) || 0) < LOG_DEDUPE_WINDOW_MS) return;
@@ -1644,7 +1908,8 @@ function setButtonBusy(button, busy, label = "") {
   button.dataset.busy = busy ? "true" : "false";
   button.setAttribute("aria-busy", busy ? "true" : "false");
   button.classList.toggle("loading", Boolean(busy));
-  const icon = button.querySelector?.("i[data-lucide], .icon-glyph, svg") || null;
+  const icon =
+    button.querySelector?.("i[data-lucide], .icon-glyph, svg") || null;
   if (icon && icon.dataset) {
     if (busy) {
       if (!button.dataset.origIcon && icon.dataset.lucide) {
@@ -1658,7 +1923,9 @@ function setButtonBusy(button, busy, label = "") {
     }
   }
   const textTarget = span || button;
-  textTarget.textContent = busy ? label || button.dataset.label : button.dataset.label;
+  textTarget.textContent = busy
+    ? label || button.dataset.label
+    : button.dataset.label;
 }
 
 const setCrawling = (active) => setButtonBusy($("crawlBtn"), active, "提交中");
@@ -1681,7 +1948,9 @@ function scheduleProgressReset(delayMs = 900) {
 
 function syncCrawlProgress() {
   const jobs = [...ingest.jobs.values()];
-  const runningJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
+  const runningJobs = jobs.filter(
+    (job) => job.status === "queued" || job.status === "running"
+  );
   if (runningJobs.length > 0) {
     runningJobs.forEach((job) => {
       if (job.job_id) ingest.activeJobIds.add(job.job_id);
@@ -1693,7 +1962,10 @@ function syncCrawlProgress() {
     return;
   }
   if (!ingest.crawlActive) {
-    if ($("crawlBtn")?.dataset.busy === "true" && !writeActionsInFlight.has("start-crawl")) {
+    if (
+      $("crawlBtn")?.dataset.busy === "true" &&
+      !writeActionsInFlight.has("start-crawl")
+    ) {
       setCrawling(false);
     }
     return;
@@ -1707,7 +1979,9 @@ function syncCrawlProgress() {
     : latestJob()
       ? [latestJob()]
       : [];
-  if (checkedJobs.some((job) => job.status === "failed" || job.status === "error")) {
+  if (
+    checkedJobs.some((job) => job.status === "failed" || job.status === "error")
+  ) {
     setProgress(0);
     return;
   }
@@ -1766,7 +2040,9 @@ function handleStatusFailure(error) {
     setCrawlerState("只读 · 未授权查询", "unknown");
     return;
   }
-  const detail = error?.status ? `状态接口失败（${error.status}）` : "连不上 NAS";
+  const detail = error?.status
+    ? `状态接口失败（${error.status}）`
+    : "连不上 NAS";
   setQbitState("unknown", detail);
   setCrawlerState(`状态未知 · ${detail}`, "offline");
   reportError(error, {
@@ -1788,7 +2064,8 @@ function setQbitState(state, detail = "", hint = "") {
   const dotClass = `dot ${online ? "online" : readonly ? "idle" : "offline"}`;
   $("dotQbit").className = dotClass;
   const label = $("qbitStatus");
-  const short = detail && detail.length > 42 ? `${detail.slice(0, 42)}…` : detail;
+  const short =
+    detail && detail.length > 42 ? `${detail.slice(0, 42)}…` : detail;
   label.textContent = short ? `${text} · ${short}` : text;
   label.title = detail || hint || text;
   const configDot = $("configDot");
@@ -1813,16 +2090,21 @@ const INGEST_STATUS = {
 const jobTone = (status) => (JOB_STATUS[status] || JOB_STATUS.queued).tone;
 const jobLabel = (status) => (JOB_STATUS[status] || JOB_STATUS.queued).label;
 const jobTime = (job) => timeOf(job && (job.created_at || job.updated_at));
-const sortedJobs = () => [...ingest.jobs.values()].sort((a, b) => jobTime(b) - jobTime(a));
+const sortedJobs = () =>
+  [...ingest.jobs.values()].sort((a, b) => jobTime(b) - jobTime(a));
 const latestJob = () => sortedJobs()[0] || null;
 const jobUrl = (job) => job?.url || "";
 
 function batchSentence(job) {
   const summary = String(job?.summary || "").trim();
   const status = job?.status;
-  if (summary) return status === "running" && !summary.includes("…") ? `${summary}…` : summary;
+  if (summary)
+    return status === "running" && !summary.includes("…")
+      ? `${summary}…`
+      : summary;
   const added = Number(job?.added || 0);
-  if (status === "running") return added ? `正在找磁力 · 已收到 ${added} 条…` : "正在找磁力…";
+  if (status === "running")
+    return added ? `正在找磁力 · 已收到 ${added} 条…` : "正在找磁力…";
   if (status === "queued") return "任务排队中";
   if (status === "error" || status === "failed") {
     return job?.reason_label ? `抓取失败：${job.reason_label}` : "抓取失败";
@@ -1880,7 +2162,10 @@ function createJobRowElement(job) {
     "div",
     { class: "job-row", dataset: { status } },
     el("span", { class: "job-url", title: url, text: shortUrl(url, 36) }),
-    el("span", { class: `badge badge-${jobTone(status)}`, text: jobLabel(status) }),
+    el("span", {
+      class: `badge badge-${jobTone(status)}`,
+      text: jobLabel(status),
+    }),
     el("span", {
       class: "job-counts",
       text: `入库 ${job.added || 0} · 找到 ${job.found || 0} · 重复 ${job.duplicates || 0}`,
@@ -1908,7 +2193,9 @@ function renderJobs() {
   }
   const jobs = sortedJobs();
   $("jobsCount").textContent = String(jobs.length);
-  const active = jobs.filter((job) => job.status === "queued" || job.status === "running").length;
+  const active = jobs.filter(
+    (job) => job.status === "queued" || job.status === "running"
+  ).length;
   $("jobsSummary").textContent = jobs.length
     ? active
       ? `${active} 个进行中`
@@ -1916,7 +2203,9 @@ function renderJobs() {
     : "还没有抓取任务";
   const jobsBody = $("jobsBody");
   if (!jobs.length) {
-    jobsBody.replaceChildren(el("div", { class: "jobs-empty", text: "还没有抓取任务" }));
+    jobsBody.replaceChildren(
+      el("div", { class: "jobs-empty", text: "还没有抓取任务" })
+    );
     return;
   }
   const frag = document.createDocumentFragment();
@@ -1967,7 +2256,10 @@ async function retryJob(jobId, button = null) {
         toast("任务已重新排队", "success", { key: `job:retried:${jobId}` });
         checkStatus();
       } catch (error) {
-        reportError(error, { context: "重新排队失败", key: `job:retry:${jobId}` });
+        reportError(error, {
+          context: "重新排队失败",
+          key: `job:retry:${jobId}`,
+        });
       }
     },
     { actionLabel: "重试任务" }
@@ -1987,10 +2279,13 @@ function dismissBatch() {
 function setJobsOpen(open) {
   const panel = $("jobsPanel");
   panel.dataset.open = open ? "true" : "false";
-  panel.querySelector(".jobs-head")?.setAttribute("aria-expanded", open ? "true" : "false");
+  panel
+    .querySelector(".jobs-head")
+    ?.setAttribute("aria-expanded", open ? "true" : "false");
 }
 
-const toggleJobsPanel = () => setJobsOpen($("jobsPanel").dataset.open !== "true");
+const toggleJobsPanel = () =>
+  setJobsOpen($("jobsPanel").dataset.open !== "true");
 
 function openJobsPanel() {
   setJobsOpen(true);
@@ -2116,7 +2411,10 @@ function receiveIngestEvent(msg) {
     event,
     ...ingest.events.filter((item) => item.event_id !== event.event_id),
   ].slice(0, 12);
-  if (!ingest.lastEventAt || timeOf(event.created_at) >= timeOf(ingest.lastEventAt)) {
+  if (
+    !ingest.lastEventAt ||
+    timeOf(event.created_at) >= timeOf(ingest.lastEventAt)
+  ) {
     ingest.lastEventAt = event.created_at;
   }
   fieldPulse(0.35);
@@ -2148,11 +2446,16 @@ function applyStatusSnapshot(data) {
   }
   if (Array.isArray(data.recent_events)) {
     const merged = new Map();
-    for (const ev of ingest.events) if (ev?.event_id) merged.set(ev.event_id, ev);
+    for (const ev of ingest.events)
+      if (ev?.event_id) merged.set(ev.event_id, ev);
     for (const ev of data.recent_events) {
       if (!ev?.event_id) continue;
       const prev = merged.get(ev.event_id) || {};
-      merged.set(ev.event_id, { ...prev, ...ev, created_at: ev.created_at || prev.created_at || "" });
+      merged.set(ev.event_id, {
+        ...prev,
+        ...ev,
+        created_at: ev.created_at || prev.created_at || "",
+      });
     }
     ingest.events = [...merged.values()]
       .sort((a, b) => timeOf(b.created_at) - timeOf(a.created_at))
@@ -2162,7 +2465,10 @@ function applyStatusSnapshot(data) {
   if (lastEventAt) ingest.lastEventAt = lastEventAt;
   if (data.crawler && typeof data.crawler === "object") {
     const ok = Boolean(data.crawler.ok);
-    setCrawlerState(ok ? "可用 · 边抓边入库" : "不可用", ok ? "online" : "offline");
+    setCrawlerState(
+      ok ? "可用 · 边抓边入库" : "不可用",
+      ok ? "online" : "offline"
+    );
   }
   renderJobs();
   renderBatchBar();
@@ -2174,19 +2480,43 @@ function applyStatusSnapshot(data) {
 }
 
 /* ---- 资源列表分页刷新 ---- */
-function scheduleItemsRefresh(delay = 300) {
+function cancelItemsRefresh() {
   clearTimeout(itemsRefreshTimer);
-  itemsRefreshTimer = setTimeout(() => loadItems(), delay);
+  itemsRefreshTimer = null;
+  itemsRefreshDeadline = 0;
+}
+
+function scheduleItemsRefresh(
+  delay = 300,
+  maxWait = ITEMS_REFRESH_MAX_WAIT_MS
+) {
+  const now = Date.now();
+  if (!itemsRefreshDeadline) {
+    itemsRefreshDeadline = now + Math.max(0, maxWait);
+  }
+  const remaining = itemsRefreshDeadline - now;
+  const effectiveDelay = Math.max(0, Math.min(delay, remaining));
+  clearTimeout(itemsRefreshTimer);
+  itemsRefreshTimer = setTimeout(() => {
+    itemsRefreshTimer = null;
+    itemsRefreshDeadline = 0;
+    loadItems();
+  }, effectiveDelay);
 }
 
 async function loadItems({ cursor = undefined } = {}) {
-  clearTimeout(itemsRefreshTimer);
+  cancelItemsRefresh();
   clearTimeout(searchFetchTimer);
   const seq = ++itemsRequestSeq;
-  const activeCursor = cursor !== undefined ? cursor : (cursorStack[currentPage - 1] ?? null);
+  const activeCursor =
+    cursor !== undefined ? cursor : (cursorStack[currentPage - 1] ?? null);
   const isFiltered = hasActiveFilter();
-  const params = new URLSearchParams({ order: "newest", limit: String(PAGE_SIZE) });
-  if (itemState.category && itemState.category !== "all") params.set("category", itemState.category);
+  const params = new URLSearchParams({
+    order: "newest",
+    limit: String(PAGE_SIZE),
+  });
+  if (itemState.category && itemState.category !== "all")
+    params.set("category", itemState.category);
   if (itemState.statusFilter && itemState.statusFilter !== "all") {
     params.set("status_bucket", itemState.statusFilter);
   }
@@ -2194,7 +2524,9 @@ async function loadItems({ cursor = undefined } = {}) {
   if (activeCursor) params.set("cursor", activeCursor);
   itemsLoading = true;
   renderPagination(
-    serverPaged && Number.isFinite(serverTotal) ? serverTotal : visibleItems().length
+    serverPaged && Number.isFinite(serverTotal)
+      ? serverTotal
+      : visibleItems().length
   );
   try {
     const data = await apiClient.fetch(`/api/items?${params.toString()}`, {
@@ -2203,15 +2535,20 @@ async function loadItems({ cursor = undefined } = {}) {
     if (seq !== itemsRequestSeq) return "superseded";
     const list = Array.isArray(data.items) ? data.items : null;
     if (!list) return "error";
-    const total = Number.isFinite(Number(data.total)) ? Number(data.total) : list.length;
+    const total = Number.isFinite(Number(data.total))
+      ? Number(data.total)
+      : list.length;
     if (list.length === 0 && total > 0 && currentPage > 1) {
       resetPage();
       itemsLoading = false;
       return loadItems({ cursor: null });
     }
-    const countsObj = data.counts && typeof data.counts === "object" ? data.counts : null;
+    const countsObj =
+      data.counts && typeof data.counts === "object" ? data.counts : null;
     const unfilteredTotal =
-      countsObj && Number.isFinite(Number(countsObj.all)) ? Number(countsObj.all) : null;
+      countsObj && Number.isFinite(Number(countsObj.all))
+        ? Number(countsObj.all)
+        : null;
     const wasServerPaged = serverPaged;
     nextCursor = typeof data.next_cursor === "string" ? data.next_cursor : null;
     serverTotal = total;
@@ -2223,7 +2560,12 @@ async function loadItems({ cursor = undefined } = {}) {
       currentPage > 1 ||
       (unfilteredTotal !== null && unfilteredTotal > PAGE_SIZE) ||
       (isFiltered && serverPaged);
-    if (!wasServerPaged && serverPaged && currentPage > 1 && activeCursor === null) {
+    if (
+      !wasServerPaged &&
+      serverPaged &&
+      currentPage > 1 &&
+      activeCursor === null
+    ) {
       resetPage();
     }
     itemState.setPage(list);
@@ -2235,6 +2577,7 @@ async function loadItems({ cursor = undefined } = {}) {
       }
     }
     itemsLoadedOnce = true;
+    itemsSyncPending = false;
     return "ok";
   } catch (error) {
     if (seq !== itemsRequestSeq) return "superseded";
@@ -2266,7 +2609,9 @@ function setMobileView(view) {
   $("appWindow").dataset.mobileView = view;
   document
     .querySelectorAll(".mobile-nav button")
-    .forEach((button) => button.classList.toggle("active", button.dataset.view === view));
+    .forEach((button) =>
+      button.classList.toggle("active", button.dataset.view === view)
+    );
 }
 
 /* ---- Toast 与统一错误上报 ---- */
@@ -2320,7 +2665,11 @@ function toast(message, type = "", { key = "", hint = "" } = {}) {
     el("i", {
       dataset: {
         lucide:
-          type === "error" ? "circle-alert" : type === "success" ? "circle-check" : "info",
+          type === "error"
+            ? "circle-alert"
+            : type === "success"
+              ? "circle-check"
+              : "info",
       },
     }),
     el(
@@ -2353,7 +2702,10 @@ function reportError(error, { context = "", key = "" } = {}) {
     notifyAuthBlocked(context);
     return toastKey;
   }
-  toast(context || "操作失败", "error", { key: toastKey, hint: hint || detail });
+  toast(context || "操作失败", "error", {
+    key: toastKey,
+    hint: hint || detail,
+  });
   return toastKey;
 }
 
@@ -2364,7 +2716,11 @@ function handleNetworkFailure(error) {
 
 /* ---- 授权状态机 ---- */
 const AUTH_COPY = {
-  trusted: { text: "局域网内可直接读写 · 浏览器不保存任何密钥", cls: "ok", hint: "" },
+  trusted: {
+    text: "局域网内可直接读写 · 浏览器不保存任何密钥",
+    cls: "ok",
+    hint: "",
+  },
   readonly: {
     text: "这台设备当前只读 · NAS 要求 API Key",
     cls: "muted",
@@ -2394,7 +2750,8 @@ function applyAuthControls() {
   const readonlyTitle = "这台设备当前只读：NAS 要求 API Key";
   const applyButton = (btn, inFlightKey, extraDisabled = false) => {
     if (!btn) return;
-    if (btn.dataset.origTitle === undefined) btn.dataset.origTitle = btn.title || "";
+    if (btn.dataset.origTitle === undefined)
+      btn.dataset.origTitle = btn.title || "";
     btn.disabled =
       readonly ||
       extraDisabled ||
@@ -2414,7 +2771,10 @@ function applyAuthControls() {
   const latest = latestJob();
   applyButton($("batchRetry"), latest?.job_id ? `retry:${latest.job_id}` : "");
   document.querySelectorAll("[data-retry-job]").forEach((btn) => {
-    applyButton(btn, btn.dataset.retryJob ? `retry:${btn.dataset.retryJob}` : "");
+    applyButton(
+      btn,
+      btn.dataset.retryJob ? `retry:${btn.dataset.retryJob}` : ""
+    );
   });
   applyButton($("dlBtn"), "download-selected", selected.size === 0);
   trackerController?.syncControls();
@@ -2450,9 +2810,13 @@ function setRealtimeReadOnly() {
 function syncRealtimeChannel() {
   const mode = authMode();
   if (mode === "trusted" || mode === "unknown" || mode === "checking") {
+    if (wsReconnectHalted || Date.now() < wsRateLimitedUntil) return;
     if (!ws) connectWS();
     return;
   }
+  wsRateLimitedUntil = 0;
+  wsReconnectHalted = false;
+  clearWsRateLimitTimer();
   teardownWsTimers();
   if (ws) {
     const old = ws;
@@ -2474,9 +2838,14 @@ async function loadAuthState() {
     if (seq !== authProbeSeq) return authMode();
     const legacyWritable = data && data.required === false;
     auth.mode =
-      typeof data.mode === "string" ? data.mode : legacyWritable ? "trusted" : "strict";
+      typeof data.mode === "string"
+        ? data.mode
+        : legacyWritable
+          ? "trusted"
+          : "strict";
     auth.write = typeof data.write === "boolean" ? data.write : legacyWritable;
-    auth.trusted = typeof data.trusted === "boolean" ? data.trusted : auth.write === true;
+    auth.trusted =
+      typeof data.trusted === "boolean" ? data.trusted : auth.write === true;
     auth.keyState = typeof data.key === "string" ? data.key : "unknown";
     auth.reason = typeof data.reason === "string" ? data.reason : "";
     auth.probe = "ok";
@@ -2497,7 +2866,10 @@ function notifyAuthBlocked(actionLabel = "") {
   const title = "只读模式：这个操作没有执行";
   const hint =
     "这台设备没有写权限（NAS 要求 API Key）。只读浏览不受影响；要写操作请在局域网内直接打开 NAS 页面。";
-  addLog(`${actionLabel ? `${actionLabel}没有执行：` : ""}${title}。${hint}`, "warn");
+  addLog(
+    `${actionLabel ? `${actionLabel}没有执行：` : ""}${title}。${hint}`,
+    "warn"
+  );
   toast(title, "info", { key: "auth:readonly", hint });
   setMobileView("config");
 }
@@ -2551,7 +2923,9 @@ $("urlInput").addEventListener("keydown", (event) => {
   if (event.key === "Enter") startCrawl();
 });
 $("searchInput").addEventListener("input", (event) => {
+  const prevQuery = itemState.query;
   itemState.setQuery(event.target.value);
+  if (itemState.query !== prevQuery) pruneSelectionForFilterChange();
   resetPage();
   renderTable();
   if (serverPaged || serverFiltered) {
@@ -2601,7 +2975,11 @@ document.addEventListener("visibilitychange", () => {
     stopFieldAnimation();
     return;
   }
-  if (ws && ws.readyState === WebSocket.OPEN && wsAuthed) {
+  if (wsReconnectHalted && authMode() !== "readonly") {
+    wsPreAuthFailures = 0;
+    wsReconnectHalted = false;
+    syncRealtimeChannel();
+  } else if (ws && ws.readyState === WebSocket.OPEN && wsAuthed) {
     wsLastMessageAt = Date.now();
     try {
       ws.send("ping");
@@ -2629,7 +3007,8 @@ document.addEventListener("visibilitychange", () => {
 setInterval(() => {
   if (document.hidden) return;
   checkStatus();
-  if (authMode() === "readonly" || !itemsLoadedOnce) loadItems();
+  if (authMode() === "readonly" || !itemsLoadedOnce || itemsSyncPending)
+    loadItems();
 }, 30000);
 setInterval(refreshRelativeLabels, 10000);
 setInterval(watchWs, 15000);

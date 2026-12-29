@@ -23,7 +23,8 @@ public enum StatusReport {
     }
 
     public static func signature(for snapshot: AgentSnapshot) -> String {
-        "\(snapshot.online)|\(snapshot.paused)|\(snapshot.queueCount)|\(snapshot.trackedJobCount)|\(snapshot.keyConfigured)|\(snapshot.keyRejected)|\(snapshot.keySourceDescription)|\(snapshot.lastError ?? "")|\(snapshot.results.count)|\(snapshot.lastSentAt ?? 0)|\(snapshot.lastCaptureAt ?? 0)|\(snapshot.baseURL)|\(snapshot.version)"
+        let safeBaseURL = Redact.urlSummary(snapshot.baseURL)
+        return "\(snapshot.online)|\(snapshot.paused)|\(snapshot.queueCount)|\(snapshot.trackedJobCount)|\(snapshot.keyConfigured)|\(snapshot.keyRejected)|\(snapshot.accessDenied)|\(snapshot.keySourceDescription)|\(snapshot.lastError ?? "")|\(snapshot.results.count)|\(snapshot.lastSentAt ?? 0)|\(snapshot.lastCaptureAt ?? 0)|\(safeBaseURL)|\(snapshot.version)"
     }
 
     @discardableResult
@@ -32,7 +33,11 @@ public enum StatusReport {
         settings: Settings,
         previousSignature: String
     ) -> String {
-        let sig = signature(for: snapshot)
+        let rawBaseURL = snapshot.baseURL.isEmpty ? settings.baseURLString : snapshot.baseURL
+        let safeBaseURL = Redact.urlSummary(rawBaseURL)
+        var effectiveSnapshot = snapshot
+        effectiveSnapshot.baseURL = safeBaseURL
+        let sig = signature(for: effectiveSnapshot)
         if sig == previousSignature { return previousSignature }
         let dir = settings.supportDir
         Settings.ensurePrivateDirectory(dir)
@@ -47,7 +52,7 @@ public enum StatusReport {
             key_source: snapshot.keySourceDescription,
             queue_count: snapshot.queueCount,
             tracked_job_count: snapshot.trackedJobCount,
-            base_url: snapshot.baseURL,
+            base_url: safeBaseURL,
             last_health_at: snapshot.lastHealthAt ?? 0,
             last_sent_at: snapshot.lastSentAt ?? 0,
             last_capture_label: snapshot.lastCaptureLabel ?? "",

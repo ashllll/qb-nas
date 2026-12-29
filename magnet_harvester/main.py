@@ -17,6 +17,7 @@ from magnet_harvester.api.routes import router as api_router
 from magnet_harvester.api.security import (
     install_host_guard,
     install_origin_guard,
+    install_proxy_headers,
     install_security_headers,
 )
 from magnet_harvester.api.websocket import router as ws_router
@@ -93,6 +94,7 @@ install_origin_guard(app)
 _configure_cors(app)
 install_host_guard(app)
 install_security_headers(app)
+install_proxy_headers(app)
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.include_router(pages_router)
@@ -106,13 +108,11 @@ if __name__ == "__main__":
 
     from magnet_harvester.logger import uvicorn_log_config
 
-    trusted_proxies = settings.TRUSTED_PROXY_IPS.strip()
     uvicorn.run(
         "magnet_harvester.main:app",
         host=settings.SERVICE_HOST,
         port=settings.SERVICE_PORT,
         reload=False,
-        proxy_headers=bool(trusted_proxies),
-        forwarded_allow_ips=trusted_proxies or "127.0.0.1",
+        proxy_headers=False,
         log_config=uvicorn_log_config(),
     )

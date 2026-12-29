@@ -33,6 +33,7 @@ from aiolimiter import AsyncLimiter
 from cachetools import LRUCache, TTLCache
 
 from magnet_harvester.config import CrawlerConfig
+from magnet_harvester.utils.url_validator import validate_crawl_url
 
 log = logging.getLogger(__name__)
 
@@ -172,10 +173,15 @@ class HostRateLimiter:
     def __init__(self, min_interval: float, *, max_hosts: int = 512) -> None:
         self._min_interval = max(0.0, float(min_interval))
         self._limiters: LRUCache[str, AsyncLimiter] = LRUCache(maxsize=max_hosts)
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     async def wait(self, host: str) -> float:
         if self._min_interval <= 0:
             return 0.0
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._limiters.clear()
+            self._loop = loop
         limiter = self._limiters.get(host)
         if limiter is None:
             limiter = AsyncLimiter(1, self._min_interval)
@@ -368,8 +374,11 @@ class _PlaywrightBrowserSession:
         self._playwright = await async_playwright().start()
         try:
             self._browser = await self._playwright.chromium.launch(headless=self._config.headless)
-        except Exception:
-            await self.close()
+        except BaseException:
+            try:
+                await asyncio.shield(self.close())
+            except BaseException:
+                pass
             raise
 
     async def close(self) -> None:
@@ -513,7 +522,9 @@ class PageFetcher:
         self._browser: Any = None
         self._http_lock = asyncio.Lock()
         self._browser_lock = asyncio.Lock()
-        self._loop: asyncio.AbstractEventLoop | None = None
+        self._http_loop: asyncio.AbstractEventLoop | None = None
+        self._browser_loop: asyncio.AbstractEventLoop | None = None
+        self._slots_loop: asyncio.AbstractEventLoop | None = None
         self._limiter = HostRateLimiter(config.per_host_min_interval)
         self._host_slots: LRUCache[str, asyncio.Semaphore] = LRUCache(maxsize=512)
         self._browser_page_sem = asyncio.Semaphore(max(1, int(config.browser_max_pages)))
@@ -573,27 +584,39 @@ class PageFetcher:
         except Exception as exc:  # pragma: no cover
             log.debug("关闭浏览器会话时出错: %s", exc)
 
-    def _loop_changed(self) -> bool:
+    def _get_http_lock(self) -> asyncio.Lock:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:  # pragma: no cover
-            return False
-        changed = self._loop is not None and self._loop is not loop
-        self._loop = loop
-        return changed
+            return self._http_lock
+        bound = getattr(self._http_lock, "_loop", None)
+        if bound is not None and bound is not loop:
+            self._http_lock = asyncio.Lock()
+        return self._http_lock
+
+    def _get_browser_lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover
+            return self._browser_lock
+        bound = getattr(self._browser_lock, "_loop", None)
+        if bound is not None and bound is not loop:
+            self._browser_lock = asyncio.Lock()
+        return self._browser_lock
 
     async def _ensure_http(self) -> Any:
-        async with self._http_lock:
-            if self._loop_changed():
-                # 事件循环换了（测试/重启），旧会话作废，避免跨循环使用。
+        async with self._get_http_lock():
+            loop = asyncio.get_running_loop()
+            if self._http_loop is not None and self._http_loop is not loop:
+                # 事件循环换了（测试/重启），旧 HTTP 会话作废，避免跨循环使用。
                 await self._close_http()
-                await self._close_browser()
+            self._http_loop = loop
             if self._http is not None:
                 return self._http
             ctx = self._http_factory()
             try:
                 session = await ctx.__aenter__()
-            except Exception:
+            except BaseException:
                 self._http_ctx = None
                 self._http = None
                 raise
@@ -602,13 +625,18 @@ class PageFetcher:
             return self._http
 
     async def _ensure_browser(self) -> Any:
-        async with self._browser_lock:
-            if self._loop_changed():
-                await self._close_http()
+        async with self._get_browser_lock():
+            loop = asyncio.get_running_loop()
+            sem_loop = getattr(self._browser_page_sem, "_loop", None)
+            if (self._browser_loop is not None and self._browser_loop is not loop) or (
+                sem_loop is not None and sem_loop is not loop
+            ):
                 await self._close_browser()
                 self._browser_page_sem = asyncio.Semaphore(
                     max(1, int(self._config.browser_max_pages))
                 )
+                self._browser_origin_locks.clear()
+            self._browser_loop = loop
             if self._browser is not None:
                 is_connected = getattr(self._browser, "is_connected", None)
                 if not callable(is_connected) or is_connected():
@@ -618,10 +646,10 @@ class PageFetcher:
             browser = self._browser_factory()
             try:
                 await browser.start()
-            except Exception:
+            except BaseException:
                 try:
-                    await browser.close()
-                except Exception:
+                    await asyncio.shield(browser.close())
+                except BaseException:
                     pass
                 raise
             self._browser = browser
@@ -653,6 +681,13 @@ class PageFetcher:
         return page
 
     def _slot(self, host: str) -> asyncio.Semaphore:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and self._slots_loop is not loop:
+            self._host_slots.clear()
+            self._slots_loop = loop
         slot = self._host_slots.get(host)
         if slot is None:
             slot = asyncio.Semaphore(max(1, self._config.per_host_concurrency))
@@ -916,6 +951,7 @@ class PageFetcher:
         for attempt in range(attempts):
             await self._limiter.wait(host)
             started = time.monotonic()
+            browser: Any = None
             try:
                 browser = await self._ensure_browser()
                 kwargs: dict[str, Any] = {
@@ -942,11 +978,12 @@ class PageFetcher:
             except Exception as exc:
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 log.warning("浏览器取页失败 %s: %s", url, exc)
-                is_connected = getattr(self._browser, "is_connected", None)
-                if callable(is_connected) and not is_connected():
-                    await self._close_browser()
-                elif "TargetClosed" in type(exc).__name__ or "closed" in str(exc).lower():
-                    await self._close_browser()
+                if browser is not None:
+                    async with self._get_browser_lock():
+                        if self._browser is browser:
+                            is_connected = getattr(browser, "is_connected", None)
+                            if callable(is_connected) and not is_connected():
+                                await self._close_browser()
                 last = PageFetch(
                     url=url,
                     via="browser",
@@ -1041,9 +1078,9 @@ class PageFetcher:
                     await self._safe_abort(route, "blockedbyclient")
                     return
 
-            # 若不具备 route.fetch（如离线最小测试桩），或外部已配置受控出口代理，直接放行
+            # 若不具备 route.fetch（如离线最小测试桩），直接放行；配置 egress_proxy 时仍走 route.fetch 逐跳准入与体积限制
             fetch_fn = getattr(route, "fetch", None)
-            if admission is None or not callable(fetch_fn) or self._config.egress_proxy:
+            if admission is None or not callable(fetch_fn):
                 await route.continue_()
                 return
 
@@ -1082,7 +1119,9 @@ class PageFetcher:
                     await self._safe_abort(route, "aborted")
                     return
 
-                if await self._response_exceeds_limit(resp, headers, _MAX_PAGE_BYTES):
+                if await self._response_exceeds_limit(
+                    resp, headers, _MAX_PAGE_BYTES, reject_binary=True
+                ):
                     await self._safe_abort(route, "blockedbyclient")
                     return
                 await route.fulfill(response=resp, headers=_strip_location_headers(headers))
@@ -1118,7 +1157,12 @@ class PageFetcher:
                 status = int(getattr(resp, "status", 0) or 0)
                 headers = dict(getattr(resp, "headers", None) or {})
                 if status not in _REDIRECT_STATUSES:
-                    if await self._response_exceeds_limit(resp, headers, _MAX_PAGE_BYTES):
+                    if await self._response_exceeds_limit(
+                        resp,
+                        headers,
+                        _MAX_PAGE_BYTES,
+                        reject_binary=bool(is_nav or disable_resources),
+                    ):
                         await self._safe_abort(route, "blockedbyclient")
                         return
                     await route.fulfill(response=resp, headers=_strip_location_headers(headers))
@@ -1151,7 +1195,11 @@ class PageFetcher:
         await page.route("**/*", _route_handler)
 
     @staticmethod
-    async def _response_exceeds_limit(resp: Any, headers: dict[str, str], limit: int) -> bool:
+    async def _response_exceeds_limit(
+        resp: Any, headers: dict[str, str], limit: int, *, reject_binary: bool = True
+    ) -> bool:
+        if reject_binary and _is_binary_content_type(_header_get(headers, "content-type")):
+            return True
         if _content_length_exceeds(headers, limit):
             return True
         body_fn = getattr(resp, "body", None)
@@ -1171,13 +1219,15 @@ class PageFetcher:
 
     async def _admit_browser_target(self, admission: Any, target: str) -> None:
         parsed = urlparse(target)
-        if parsed.scheme in {"data", "blob"}:
+        if parsed.scheme.lower() in {"data", "blob"}:
             return
+        validate_crawl_url(target, allow_fake_ip=self._config.allow_fake_ip)
         origin = _origin_tuple(target)
         if origin in self._admitted_browser_origins:
             return
+        loop = asyncio.get_running_loop()
         lock = self._browser_origin_locks.get(origin)
-        if lock is None:
+        if lock is None or getattr(lock, "_loop", None) not in (None, loop):
             lock = asyncio.Lock()
             self._browser_origin_locks[origin] = lock
         async with lock:

@@ -54,7 +54,10 @@ public enum Installer {
             throw InstallError.copyFailed(error.localizedDescription)
         }
 
-        // 拷贝成功后、覆盖前再摘除旧服务注册，避免拷贝失败把原有登录项拆掉
+        // 拷贝成功后、覆盖前再摘除旧服务注册，避免拷贝失败把原有登录项拆掉；
+        // 若替换阶段抛错且旧 .app 仍在原地，则尽力恢复原有登录项注册。
+        let shouldRestoreRegistration = fm.fileExists(atPath: target.path)
+            && (LaunchAgent.isEnabled || LaunchAgent.requiresApproval)
         LaunchAgent.unregister()
 
         do {
@@ -64,6 +67,9 @@ public enum Installer {
                 try fm.moveItem(at: staging, to: target)
             }
         } catch {
+            if shouldRestoreRegistration, fm.fileExists(atPath: target.path) {
+                _ = try? LaunchAgent.register()
+            }
             throw InstallError.replaceFailed(error.localizedDescription)
         }
     }

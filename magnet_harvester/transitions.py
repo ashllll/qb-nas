@@ -17,6 +17,7 @@ from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.qbit_client.paths import _safe_fs_segment
 from magnet_harvester.store import ItemStore
 from magnet_harvester.utils.serializers import item_payload
+from magnet_harvester.utils.timeutil import utc_now
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ _FAILABLE_STATUSES = frozenset(TaskStatus) - {
     TaskStatus.error,
     TaskStatus.skipped,
 }
-_REMOVABLE_STATUSES = frozenset(TaskStatus) - {TaskStatus.success}
+_REMOVABLE_STATUSES = frozenset(TaskStatus) - {TaskStatus.success, TaskStatus.adding}
 _MAX_CAS_RETRIES = 3
 # 超过此批量阈值改为单帧 ITEMS_BATCH_CHANGED，避免 500 条批量分类打爆客户端 WS 有界队列。
 _BATCH_EVENT_THRESHOLD = 10
@@ -126,6 +127,7 @@ class _TransitionBase:
                         "error_msg": item.error_msg,
                         "progress": item.progress,
                         "torrent_state": item.torrent_state,
+                        "version": item.version,
                         "updated_at": item.updated_at.isoformat(),
                     },
                 )
@@ -139,7 +141,7 @@ class DiscoveryTransitions(_TransitionBase):
         if not await self._store.add(item):
             return False
         try:
-            await self._bus.emit(Event(EventType.MAGNET_FOUND, {"item": item.model_dump()}))
+            await self._bus.emit(Event(EventType.MAGNET_FOUND, {"item": item_payload(item)}))
         except Exception:
             log.warning("MAGNET_FOUND emit 失败，item 已持久化 hash=%s", item.hash, exc_info=True)
         return True
@@ -152,7 +154,9 @@ class DiscoveryTransitions(_TransitionBase):
         try:
             if len(added) <= _BATCH_EVENT_THRESHOLD:
                 for item in added:
-                    await self._bus.emit(Event(EventType.MAGNET_FOUND, {"item": item.model_dump()}))
+                    await self._bus.emit(
+                        Event(EventType.MAGNET_FOUND, {"item": item_payload(item)})
+                    )
             else:
                 await self._emit_batch_changed(added, kind="magnet_found")
         except Exception:
@@ -165,13 +169,32 @@ class DiscoveryTransitions(_TransitionBase):
         remaining = await self._store.count()
         if remaining > 0:
             log.warning("cleared() 后 store 仍有 %d 个条目（并发写入）", remaining)
+            try:
+                survivors = await self._store.list(limit=min(max(remaining, 500), 5000))
+                if survivors:
+                    await self._bus.emit(
+                        Event(
+                            EventType.ITEMS_BATCH_CHANGED,
+                            {
+                                "kind": "magnet_found",
+                                "items": [item_payload(item) for item in survivors],
+                            },
+                        )
+                    )
+            except Exception:
+                log.warning("cleared() 后补发并发幸存条目事件失败", exc_info=True)
         return count
 
     async def removed(self, hash_key: str) -> bool:
         if not await self._store.remove(hash_key):
             return False
         try:
-            await self._bus.emit(Event(EventType.ITEM_REMOVED, {"hash": hash_key}))
+            await self._bus.emit(
+                Event(
+                    EventType.ITEM_REMOVED,
+                    {"hash": hash_key, "removed_at": utc_now().isoformat()},
+                )
+            )
         except Exception:
             log.warning("ITEM_REMOVED emit 失败，item 已删除 hash=%s", hash_key, exc_info=True)
         return True
@@ -180,7 +203,12 @@ class DiscoveryTransitions(_TransitionBase):
 class ClassificationTransitions(_TransitionBase):
     """分类域：分类生命周期相关的状态转换（含单事务批量迁移）。"""
 
+    def __init__(self, store: ItemStore, bus: MessageBus):
+        super().__init__(store, bus)
+        self._prior_error_snapshots: dict[str, tuple[float, str | None, str | None]] = {}
+
     async def started(self, hash_key: str) -> bool:
+        prior = await self._store.get(hash_key)
         item = await self._store.update_if_status(
             hash_key,
             {TaskStatus.pending, TaskStatus.error},
@@ -189,33 +217,87 @@ class ClassificationTransitions(_TransitionBase):
         )
         if item is None:
             return False
+        if prior is not None and prior.status == TaskStatus.error:
+            self._prior_error_snapshots[hash_key] = (
+                prior.progress,
+                prior.torrent_state,
+                prior.error_msg,
+            )
+        else:
+            self._prior_error_snapshots.pop(hash_key, None)
         await self._emit_item_changed(item)
         return True
 
-    async def started_many(self, hashes: Sequence[str]) -> list[MagnetItem]:
-        """单事务批量进入 classifying。"""
-        updated = await self._store.update_if_status_many(
-            hashes,
-            {TaskStatus.pending, TaskStatus.error},
-            status=TaskStatus.classifying,
-            error_msg=None,
-        )
+    async def started_many(
+        self, hashes: Sequence[str], *, exclude_category_locked: bool = False
+    ) -> list[MagnetItem]:
+        """单事务批量进入 classifying，记录原 error 状态快照以便重分类后保留。"""
+        existing = await self._store.get_many(hashes) if hashes else {}
+        try:
+            updated = await self._store.update_if_status_many(
+                hashes,
+                {TaskStatus.pending, TaskStatus.error},
+                exclude_category_locked=exclude_category_locked,
+                status=TaskStatus.classifying,
+                error_msg=None,
+            )
+        except TypeError:
+            # 兼容未实现 exclude_category_locked 的极简测试桩
+            filtered = (
+                [
+                    h
+                    for h in hashes
+                    if not ((it := existing.get(h)) is not None and it.category_locked)
+                ]
+                if exclude_category_locked
+                else hashes
+            )
+            updated = await self._store.update_if_status_many(
+                filtered,
+                {TaskStatus.pending, TaskStatus.error},
+                status=TaskStatus.classifying,
+                error_msg=None,
+            )
+        for item in updated:
+            prior = existing.get(item.hash)
+            if prior is not None and prior.status == TaskStatus.error:
+                self._prior_error_snapshots[item.hash] = (
+                    prior.progress,
+                    prior.torrent_state,
+                    prior.error_msg,
+                )
+            else:
+                self._prior_error_snapshots.pop(item.hash, None)
         await self._emit_batch_changed(updated, kind="classify_start")
         return updated
 
     async def classified(self, hash_key: str, result: dict) -> MagnetItem | None:
-        category = result.get("category", "其他")
+        raw_cat = result.get("category")
+        category = raw_cat.strip() if isinstance(raw_cat, str) and raw_cat.strip() else "其他"
+        prior_err = self._prior_error_snapshots.get(hash_key)
+        if prior_err is not None:
+            status_fields: dict = {
+                "status": TaskStatus.error,
+                "progress": prior_err[0],
+                "torrent_state": prior_err[1],
+                "error_msg": prior_err[2],
+            }
+        else:
+            status_fields = {
+                "status": TaskStatus.pending,
+                "progress": 0.0,
+                "torrent_state": None,
+                "error_msg": None,
+            }
         item = await self._store.update_if_status(
             hash_key,
             {TaskStatus.classifying},
             category=category,
             save_path=result.get("save_path", ""),
-            status=TaskStatus.pending,
-            progress=0.0,
-            torrent_state=None,
-            error_msg=None,
             category_locked=False,
+            **status_fields,
         )
+        self._prior_error_snapshots.pop(hash_key, None)
         if item is None:
             log.warning(
                 "classified 跳过 %s（不在 classifying，可能已被并发删除或转入下载）", hash_key
@@ -230,6 +312,7 @@ class ClassificationTransitions(_TransitionBase):
                     "status": item.status.value,
                     "confidence": result.get("confidence", ""),
                     "reason": result.get("reason", ""),
+                    "version": item.version,
                     "updated_at": item.updated_at.isoformat(),
                 },
             )
@@ -251,21 +334,35 @@ class ClassificationTransitions(_TransitionBase):
             result_by_hash[hash_key] = res
             raw_cat = res.get("category")
             category = raw_cat.strip() if isinstance(raw_cat, str) and raw_cat.strip() else "其他"
+            prior_err = self._prior_error_snapshots.get(hash_key)
+            if prior_err is not None:
+                status_fields: dict = {
+                    "status": TaskStatus.error,
+                    "progress": prior_err[0],
+                    "torrent_state": prior_err[1],
+                    "error_msg": prior_err[2],
+                }
+            else:
+                status_fields = {
+                    "status": TaskStatus.pending,
+                    "progress": 0.0,
+                    "torrent_state": None,
+                    "error_msg": None,
+                }
             updates.append(
                 (
                     hash_key,
                     {
                         "category": category,
                         "save_path": res.get("save_path") or "",
-                        "status": TaskStatus.pending,
-                        "progress": 0.0,
-                        "torrent_state": None,
-                        "error_msg": None,
                         "category_locked": False,
+                        **status_fields,
                     },
                 )
             )
         updated = await self._store.update_many(updates, expected_statuses={TaskStatus.classifying})
+        for h in seen_hashes:
+            self._prior_error_snapshots.pop(h, None)
         if len(updated) <= _BATCH_EVENT_THRESHOLD:
             for item in updated:
                 res = result_by_hash.get(item.hash, {})
@@ -278,6 +375,7 @@ class ClassificationTransitions(_TransitionBase):
                             "status": item.status.value,
                             "confidence": res.get("confidence", ""),
                             "reason": res.get("reason", ""),
+                            "version": item.version,
                             "updated_at": item.updated_at.isoformat(),
                         },
                     )
@@ -288,6 +386,7 @@ class ClassificationTransitions(_TransitionBase):
         return updated
 
     async def failed(self, hash_key: str, error_msg: str):
+        self._prior_error_snapshots.pop(hash_key, None)
         item = await self._store.update_if_status(
             hash_key,
             {TaskStatus.classifying},
@@ -298,12 +397,34 @@ class ClassificationTransitions(_TransitionBase):
             await self._emit_item_changed(item)
 
     async def failed_many(self, hashes: Sequence[str], error_msg: str) -> list[MagnetItem]:
-        updated = await self._store.update_if_status_many(
-            hashes,
-            {TaskStatus.classifying},
-            status=TaskStatus.pending,
-            error_msg=error_msg,
-        )
+        if any(h in self._prior_error_snapshots for h in hashes):
+            updates: list[tuple[str, dict]] = []
+            for h in dict.fromkeys(hashes):
+                prior_err = self._prior_error_snapshots.pop(h, None)
+                if prior_err is not None:
+                    updates.append(
+                        (
+                            h,
+                            {
+                                "status": TaskStatus.error,
+                                "progress": prior_err[0],
+                                "torrent_state": prior_err[1],
+                                "error_msg": prior_err[2] or error_msg,
+                            },
+                        )
+                    )
+                else:
+                    updates.append((h, {"status": TaskStatus.pending, "error_msg": error_msg}))
+            updated = await self._store.update_many(
+                updates, expected_statuses={TaskStatus.classifying}
+            )
+        else:
+            updated = await self._store.update_if_status_many(
+                hashes,
+                {TaskStatus.classifying},
+                status=TaskStatus.pending,
+                error_msg=error_msg,
+            )
         await self._emit_batch_changed(updated, kind="classify_failed")
         return updated
 
@@ -328,6 +449,7 @@ class ClassificationTransitions(_TransitionBase):
                     "status": item.status.value,
                     "confidence": "manual",
                     "reason": "手动修改",
+                    "version": item.version,
                     "updated_at": item.updated_at.isoformat(),
                 },
             )
@@ -539,7 +661,7 @@ class DownloadTransitions(_TransitionBase):
             if current is None:
                 return False
             if mapped is None:
-                if current.status == TaskStatus.success or (
+                if current.status not in _REMOVABLE_STATUSES or (
                     current.status == TaskStatus.error
                     and current.torrent_state == "removed"
                     and current.error_msg == "任务已从下载器中移除"
@@ -562,7 +684,7 @@ class DownloadTransitions(_TransitionBase):
             if current is None or (
                 mapped is None
                 and (
-                    current.status == TaskStatus.success
+                    current.status not in _REMOVABLE_STATUSES
                     or (
                         current.status == TaskStatus.error
                         and current.torrent_state == "removed"

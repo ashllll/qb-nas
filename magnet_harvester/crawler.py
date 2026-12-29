@@ -193,15 +193,18 @@ class MagnetCrawler:
         )
 
         crawl_timeout = self._crawl_timeout(effective_depth)
+        deadline = time.monotonic() + crawl_timeout
         timed_out_metrics: CrawlMetrics | None = None
         try:
-            # Python 3.11 asyncio.timeout：整轮抓取硬墙钟上限（而非每次事件重置的空闲超时）
-            async with asyncio.timeout(crawl_timeout):
-                while True:
-                    msg = await events.get()
-                    if msg is None:
-                        break
-                    yield msg
+            # 仅在从事件队列取消息时按整轮硬墙钟上限计时，绝不包裹 yield msg（防止跨帧向消费端注入 CancelledError）
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                msg = await asyncio.wait_for(events.get(), timeout=remaining)
+                if msg is None:
+                    break
+                yield msg
         except TimeoutError:
             log.error(
                 "爬取会话超时 url=%s depth=%d timeout=%ds",

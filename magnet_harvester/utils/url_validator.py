@@ -44,11 +44,16 @@ MAX_CRAWL_URL_LENGTH = 8192
 # 代理端本地 DNS 将域名解析为该网段地址，主机真实 IP（如 Cloudflare）为公网地址
 FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 
-# SSRF 显式拦截网段：NAT64、CGNAT、6to4、Teredo
+# SSRF 显式拦截网段：NAT64、IPv4-compatible/SIIT、CGNAT、6to4（含任播中继）、Teredo
 _BLOCKED_NETWORKS = (
     ipaddress.ip_network("64:ff9b::/96"),  # RFC 6052 Well-Known NAT64
     ipaddress.ip_network("64:ff9b:1::/48"),  # RFC 8215 Local-Use NAT64
+    ipaddress.ip_network("::/96"),  # RFC 4291 IPv4-compatible IPv6 (e.g. ::127.0.0.1)
+    ipaddress.ip_network(
+        "::ffff:0:0:0/96"
+    ),  # RFC 2765 SIIT IPv4-translated IPv6 (::ffff:0:x.x.x.x)
     ipaddress.ip_network("100.64.0.0/10"),  # RFC 6598 CGNAT
+    ipaddress.ip_network("192.88.99.0/24"),  # RFC 7526 6to4 relay anycast
     ipaddress.ip_network("2002::/16"),  # RFC 3056 6to4
     ipaddress.ip_network("2001::/32"),  # RFC 4380 Teredo
 )

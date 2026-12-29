@@ -16,6 +16,7 @@ OUT="${QB_NAS_PACK_OUT:-$SELF_DIR/导入包}"
 BIND_IP="${QB_NAS_BIND_IP:-192.168.20.193}"
 HOST_PORT="${QB_NAS_PORT:-8899}"
 PLATFORM="${QB_NAS_DOCKER_PLATFORM:-linux/amd64}"
+PYPI_INDEX="${PYPI_INDEX:-${QB_NAS_PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}}"
 STAMP=$(date +%Y%m%d-%H%M)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/qb-nas-import.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -28,7 +29,10 @@ case "$BIND_IP" in
 esac
 
 B="$WORK/qb-nas"
-mkdir -p "$B/app" "$B/config" "$B/data" "$B/logs" "$B/backup"
+mkdir -p "$B/app" "$B/config" "$B/data" "$B/logs" "$B/backup" "$B/venv"
+chmod 755 "$B/venv"
+printf 'managed-by=qb-nas-import\n' > "$B/.qb-nas-managed"
+chmod 644 "$B/.qb-nas-managed"
 
 echo "▶ 收代码（git archive HEAD）"
 if command -v git >/dev/null 2>&1 && git -C "$APP_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -42,6 +46,9 @@ else
 fi
 cp "$SELF_DIR/docker/Dockerfile" "$B/app/Dockerfile"
 cp "$APP_ROOT/.dockerignore" "$B/app/.dockerignore"
+find "$B/app" -type d -exec chmod 755 {} +
+find "$B/app" -type f -exec chmod 644 {} +
+find "$B/app" -type f \( -name '*.sh' -o -name '*.command' \) -exec chmod 755 {} +
 
 echo "▶ 生成预构建 compose（绑定局域网 ${BIND_IP}:${HOST_PORT}）"
 python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/compose.prebuilt.yaml.tpl" "$B/compose.yaml" \
@@ -63,7 +70,8 @@ python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.
   "BIND_IP=$BIND_IP" \
   "HOST_PORT=$HOST_PORT" \
   "PROJECT=qb-nas" \
-  "CONTAINER=qb-nas-center"
+  "CONTAINER=qb-nas-center" \
+  "PYPI_INDEX=$PYPI_INDEX"
 
 cat > "$B/config/.env.template" <<ENVT
 # 配置唯一事实源：/vol3/1000/qb-nas/config/.env（600）
@@ -107,7 +115,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   docker buildx build \
     --platform "$PLATFORM" \
     --load \
-    --build-arg "PYPI_INDEX=${QB_NAS_PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}" \
+    --build-arg "PYPI_INDEX=$PYPI_INDEX" \
     --build-arg "GIT_COMMIT=$COMMIT" \
     -t qb-nas-center:local \
     "$B/app"

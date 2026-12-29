@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import re
 import threading
 import traceback
 from dataclasses import dataclass, field
@@ -104,16 +105,33 @@ def _format_exception_tb(exc: BaseException | None) -> Optional[str]:
     return formatted or None
 
 
+_SENSITIVE_DICT_KEY_RE = re.compile(
+    r"(?:^|[-_.])(?:api[-_]?key|secret|password|passwd|pwd|token|authorization|cookie|cookies|set[-_]?cookie)(?:$|[-_.])",
+    re.IGNORECASE,
+)
+
+
 def _redact_value(value: object) -> object:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
-        return {k: _redact_value(v) for k, v in value.items()}
+        redacted_dict: dict[object, object] = {}
+        for k, v in value.items():
+            safe_k = redact_secrets(k) if isinstance(k, str) else _redact_value(k)
+            if _SENSITIVE_DICT_KEY_RE.search(str(k).strip()):
+                redacted_dict[safe_k] = "" if v == "" or v is None else "***"
+            else:
+                redacted_dict[safe_k] = _redact_value(v)
+        return redacted_dict
     if isinstance(value, list):
         return [_redact_value(item) for item in value]
     if isinstance(value, tuple):
         return tuple(_redact_value(item) for item in value)
-    return value
+    if isinstance(value, set):
+        return {_redact_value(item) for item in value}
+    return redact_secrets(str(value))
 
 
 class ErrorHandler(logging.Handler):

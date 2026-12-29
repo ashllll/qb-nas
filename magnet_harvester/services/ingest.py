@@ -582,6 +582,7 @@ class IngestService:
             except asyncio.CancelledError:
                 cancel_fields = {
                     "status": JobStatus.queued,
+                    "attempts": int(job.attempts or 0) + 1,
                     "message": "服务关闭，重启后继续",
                     "submission_unknown": True,
                     **counters,

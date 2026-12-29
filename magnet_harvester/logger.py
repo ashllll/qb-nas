@@ -19,14 +19,37 @@ from uvicorn.logging import AccessFormatter, DefaultFormatter
 # ── 统一大小写不敏感凭据脱敏 ─────────────────────────
 
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # 查询串或键值形式：api_key=... / API_KEY=...
-    (re.compile(r"(api_key=)[^&\s\"']*", re.IGNORECASE), r"\1***"),
-    # 请求头或键值形式：X-API-Key: ... / X-API-Key=...
-    (re.compile(r"(x-api-key\s*[:=]\s*)[^\s,;\"']+", re.IGNORECASE), r"\1***"),
-    # Authorization: Bearer ... / Basic ... / Token ... / Digest ... 或裸凭证
+    # URL 内嵌凭据：http(s)://user:pass@host
+    (re.compile(r"(https?://[^/\s:@\"']+:)(?!\*\*\*@)[^@\s/\"']+(@)", re.IGNORECASE), r"\1***\2"),
+    # 查询串、JSON 或 Python dict 形式：api_key=... / "api_key": "..." / 'aria2_secret': '...'
     (
         re.compile(
-            r"(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest)\s+)?)[^\s,;\"']+",
+            r"([\"']?(?:api_key|aria2_secret)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^&\s,;\}\]]*)",
+            re.IGNORECASE,
+        ),
+        r"\1***",
+    ),
+    # 请求头、JSON 或 Python dict 形式：X-API-Key: ... / 'X-API-Key': '...'
+    (
+        re.compile(
+            r"([\"']?x-api-key[\"']?\s*[:=]\s*)(?:\"[^\"]+\"|'[^']+'|[^\s,;\"'\}\]]+)",
+            re.IGNORECASE,
+        ),
+        r"\1***",
+    ),
+    # Authorization: Bearer ... / Basic ... / "Bearer ..." / {'Authorization': 'Bearer ...'}
+    (
+        re.compile(
+            r"([\"']?authorization[\"']?\s*[:=]\s*[\"']?(?:(?:bearer|basic|token|digest)\s+)?)"
+            r"(?:\"[^\"]+\"|'[^']+'|[^\s,;\"'\}\]]+)",
+            re.IGNORECASE,
+        ),
+        r"\1***",
+    ),
+    # Cookie / Set-Cookie 头或键值
+    (
+        re.compile(
+            r"([\"']?(?:set-cookie|cookie)[\"']?\s*[:=]\s*)(?:\"[^\"]+\"|'[^']+'|[^\r\n\"'\}\]]+)",
             re.IGNORECASE,
         ),
         r"\1***",

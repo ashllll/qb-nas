@@ -17,6 +17,12 @@
     return STATUS_BUCKETS[status] || "unknown";
   }
 
+  function parseVersion(value) {
+    if (typeof value === "boolean" || value === null || value === "") return 0;
+    const num = Number(value);
+    return Number.isInteger(num) && num > 0 ? num : 0;
+  }
+
   const MAX_TOMBSTONES = 1000;
   const TOMBSTONE_TTL_MS = 10 * 60 * 1000;
   const MAX_SEEN_AT = 5000;
@@ -29,6 +35,7 @@
       this.statusFilter = "all";
       this.query = "";
       this.seenAt = new Map();
+      this.seenVersion = new Map();
       this.removedAt = new Map();
       // 预计算小写检索串与排序时间戳，避免每次 renderTable O(N log N) 重复解析与小写化
       this._searchText = new Map();
@@ -82,7 +89,26 @@
           continue;
         }
         this.seenAt.delete(oldest);
+        this.seenVersion.delete(oldest);
       }
+      let verSkipped = 0;
+      while (this.seenVersion.size > MAX_SEEN_AT) {
+        const oldest = this.seenVersion.keys().next().value;
+        if (oldest === undefined) break;
+        if (this.items.has(oldest)) {
+          const prevVer = this.seenVersion.get(oldest);
+          this.seenVersion.delete(oldest);
+          this.seenVersion.set(oldest, prevVer);
+          verSkipped += 1;
+          if (verSkipped > this.items.size) break;
+          continue;
+        }
+        this.seenVersion.delete(oldest);
+      }
+    }
+
+    parseVersion(value) {
+      return parseVersion(value);
     }
 
     versionOf(item) {
@@ -124,21 +150,112 @@
 
     upsert(item) {
       if (!item || !item.hash) return false;
-      const version = this.versionOf(item);
-      const removed = this.removedAt.get(item.hash);
+      const key = item.hash;
+      const incomingTs = this.versionOf(item);
+      const removed = this.removedAt.get(key);
       if (Number.isFinite(removed)) {
-        if (!Number.isFinite(version) || version <= removed) return false;
-        this.removedAt.delete(item.hash);
+        if (!Number.isFinite(incomingTs) || incomingTs <= removed) return false;
+        this.removedAt.delete(key);
       }
-      if (Number.isFinite(version)) {
-        const prev = this.seenAt.get(item.hash);
-        if (Number.isFinite(prev) && version < prev) return false;
-        this.seenAt.set(item.hash, version);
+      const incomingVer = parseVersion(item.version);
+      const prevVer = this.seenVersion.get(key) || 0;
+      const prevTs = this.seenAt.get(key);
+
+      if (prevVer > 0 && incomingVer > 0) {
+        if (incomingVer < prevVer) return false;
+        if (
+          incomingVer === prevVer &&
+          Number.isFinite(incomingTs) &&
+          Number.isFinite(prevTs) &&
+          incomingTs < prevTs
+        ) {
+          return false;
+        }
+      } else if (Number.isFinite(incomingTs)) {
+        if (Number.isFinite(prevTs) && incomingTs < prevTs) return false;
       }
-      this.items.set(item.hash, item);
+
+      const prevItem = this.items.get(key);
+      if (prevItem && prevItem !== item) {
+        for (const [field, val] of Object.entries(prevItem)) {
+          if (item[field] === undefined) item[field] = val;
+        }
+      }
+
+      if (Number.isFinite(incomingTs)) {
+        const nextTs =
+          incomingVer > prevVer || !Number.isFinite(prevTs)
+            ? incomingTs
+            : Math.max(prevTs, incomingTs);
+        this.seenAt.set(key, nextTs);
+      }
+      if (incomingVer > 0) {
+        this.seenVersion.set(key, Math.max(prevVer, incomingVer));
+      }
+      this.items.set(key, item);
       this._indexItem(item);
-      if (this.seenAt.size > MAX_SEEN_AT) this._pruneMaps();
+      if (
+        this.seenAt.size > MAX_SEEN_AT ||
+        this.seenVersion.size > MAX_SEEN_AT
+      ) {
+        this._pruneMaps();
+      }
       return true;
+    }
+
+    recordEventVersion(msgOrHash, maybeMsg) {
+      const msg =
+        typeof msgOrHash === "string"
+          ? { ...(maybeMsg || {}), hash: msgOrHash }
+          : msgOrHash;
+      if (!msg || !msg.hash) return;
+      const key = msg.hash;
+      const incomingVer = parseVersion(msg.version);
+      const prevVer = this.seenVersion.get(key) || 0;
+      const incomingTs = this.versionOf(msg);
+      const prevTs = this.seenAt.get(key);
+      if (Number.isFinite(incomingTs)) {
+        const nextTs =
+          incomingVer > prevVer || !Number.isFinite(prevTs)
+            ? incomingTs
+            : Math.max(prevTs, incomingTs);
+        this.seenAt.set(key, nextTs);
+      }
+      if (incomingVer > 0) {
+        this.seenVersion.set(key, Math.max(prevVer, incomingVer));
+      }
+      if (
+        this.seenAt.size > MAX_SEEN_AT ||
+        this.seenVersion.size > MAX_SEEN_AT
+      ) {
+        this._pruneMaps();
+      }
+    }
+
+    isStaleEvent(msg) {
+      if (!msg || !msg.hash) return false;
+      const key = msg.hash;
+      const incomingTs = this.versionOf(msg);
+      const removed = this.removedAt.get(key);
+      if (Number.isFinite(removed)) {
+        if (!Number.isFinite(incomingTs) || incomingTs <= removed) return true;
+      }
+      const incomingVer = parseVersion(msg.version);
+      const prevVer = this.seenVersion.get(key) || 0;
+      const prevTs = this.seenAt.get(key);
+      if (incomingVer > 0 && prevVer > 0) {
+        if (incomingVer < prevVer) return true;
+        if (incomingVer > prevVer) {
+          this.seenVersion.set(key, incomingVer);
+          if (Number.isFinite(incomingTs)) this.seenAt.set(key, incomingTs);
+          return false;
+        }
+      }
+      return (
+        Number.isFinite(prevTs) &&
+        Number.isFinite(incomingTs) &&
+        incomingTs < prevTs
+      );
     }
 
     upsertMany(items) {
@@ -160,6 +277,7 @@
       this.items.clear();
       this.selected.clear();
       this.seenAt.clear();
+      this.seenVersion.clear();
       this.removedAt.clear();
       this._searchText.clear();
       this._sortTs.clear();
@@ -167,12 +285,20 @@
 
     remove(hash, at = Date.now()) {
       if (!hash) return false;
+      const parsedAt =
+        typeof at === "string"
+          ? this.parseTime(at)
+          : typeof at === "number"
+            ? at
+            : NaN;
+      const effectiveAt = Number.isFinite(parsedAt) ? parsedAt : Date.now();
       this.selected.delete(hash);
       this.seenAt.delete(hash);
+      this.seenVersion.delete(hash);
       this._searchText.delete(hash);
       this._sortTs.delete(hash);
-      this.removedAt.set(hash, at);
-      this._pruneMaps(at);
+      this.removedAt.set(hash, effectiveAt);
+      this._pruneMaps(effectiveAt);
       return this.items.delete(hash);
     }
 
@@ -185,7 +311,9 @@
     }
 
     setQuery(query) {
-      this.query = String(query || "").trim().toLowerCase();
+      this.query = String(query || "")
+        .trim()
+        .toLowerCase();
     }
 
     matches(item) {
@@ -246,6 +374,7 @@
   }
 
   MagnetItemState.bucketOf = bucketOf;
+  MagnetItemState.parseVersion = parseVersion;
   MagnetItemState.STATUS_BUCKETS = STATUS_BUCKETS;
   global.MagnetItemState = MagnetItemState;
 })(window);

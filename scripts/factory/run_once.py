@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,17 +66,45 @@ FORBIDDEN_PREFIXES = (
     ".venv/",
     "data/",
     "deploy/",
+    "mac_agent/",
     "qb-nas/",
     "research/",
     "scripts/",
     "tests/",
 )
 FORBIDDEN_EXACT = {
+    ".gitattributes",
+    ".gitmodules",
+    "AGENTS.md",
+    "CLAUDE.md",
     "package.json",
     "package-lock.json",
     "pyproject.toml",
     "requirements.txt",
     "uv.lock",
+}
+MAX_CMD_DISPLAY = 1000
+MAX_COMMENT_ERROR_CHARS = 4000
+_DANGEROUS_GIT_SECTIONS = {
+    "alias",
+    "diff",
+    "filter",
+    "fsmonitor",
+    "include",
+    "includeif",
+    "merge",
+    "pager",
+}
+_DANGEROUS_GIT_KEYS = {
+    "askpass",
+    "editor",
+    "fsmonitor",
+    "gitproxy",
+    "hookspath",
+    "pager",
+    "receivepack",
+    "sshcommand",
+    "uploadpack",
 }
 LOG_DIR = Path(tempfile.gettempdir()) / "qb-nas-factory" / "logs"
 WORKTREE_ROOT = Path(tempfile.gettempdir()) / "qb-nas-factory" / "worktrees"
@@ -103,10 +132,18 @@ def log(message: str) -> None:
         LOG.flush()
 
 
+def _format_cmd(cmd: list[str]) -> str:
+    rendered = " ".join(cmd)
+    if len(rendered) > MAX_CMD_DISPLAY:
+        return rendered[:MAX_CMD_DISPLAY] + "...[truncated]"
+    return rendered
+
+
 def run(
     cmd: list[str], *, cwd: Path | None = None, timeout: int = 300, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    log("$ " + " ".join(cmd))
+    cmd_summary = _format_cmd(cmd)
+    log("$ " + cmd_summary)
     try:
         proc = subprocess.run(
             cmd,
@@ -117,12 +154,12 @@ def run(
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
     except subprocess.TimeoutExpired as exc:
-        raise FactoryError(f"timeout after {timeout}s: {' '.join(cmd)}") from exc
-    output = (proc.stdout or "") + (proc.stderr or "")
+        raise FactoryError(f"timeout after {timeout}s: {cmd_summary}") from exc
+    output = ((proc.stdout or "") + (proc.stderr or "")).replace("\0", "\n")
     if output.strip():
         log(output.rstrip())
     if check and proc.returncode != 0:
-        raise FactoryError(f"command failed ({proc.returncode}): {' '.join(cmd)}")
+        raise FactoryError(f"command failed ({proc.returncode}): {cmd_summary}")
     return proc
 
 
@@ -272,11 +309,16 @@ def claim(issue: dict[str, Any]) -> None:
 
 
 def fail(issue: dict[str, Any] | None, message: str, log_path: Path | None = None) -> None:
-    log("FACTORY FAILED: " + message)
+    safe_message = (
+        message[:MAX_COMMENT_ERROR_CHARS] + "...[truncated]"
+        if len(message) > MAX_COMMENT_ERROR_CHARS
+        else message
+    )
+    log("FACTORY FAILED: " + safe_message)
     if issue is None:
         return
     number = str(issue["number"])
-    body = f"工厂停止：{message}"
+    body = f"工厂停止：{safe_message}"
     if log_path:
         body += f"\n\n本机日志：{log_path}"
     for cmd in (
@@ -290,17 +332,225 @@ def fail(issue: dict[str, Any] | None, message: str, log_path: Path | None = Non
             pass
 
 
+def _split_git_z_paths(raw: str) -> set[str]:
+    tokens = raw.split("\0") if "\0" in raw else raw.splitlines()
+    return {token for token in tokens if token}
+
+
+def _resolve_common_git_dir(root: Path) -> Path:
+    root_git = root / ".git"
+    try:
+        st = os.lstat(root_git)
+    except OSError as exc:
+        raise FactoryError(f"repository .git not found: {root_git}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        return root_git.resolve()
+    if stat.S_ISREG(st.st_mode):
+        lines = root_git.read_text(encoding="utf-8", errors="strict").splitlines()
+        if len(lines) == 1 and lines[0].startswith("gitdir:"):
+            gitdir = (root / lines[0][len("gitdir:") :].strip()).resolve()
+            commondir_file = gitdir / "commondir"
+            if commondir_file.is_file():
+                rel = commondir_file.read_text(encoding="utf-8", errors="strict").strip()
+                return (gitdir / rel).resolve()
+            return gitdir
+    raise FactoryError(f"invalid repository .git entry: {root_git}")
+
+
+def _strip_git_config_comment(line: str) -> str:
+    in_quotes = False
+    escaped = False
+    out: list[str] = []
+    for ch in line:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            out.append(ch)
+            continue
+        if not in_quotes and ch in ("#", ";"):
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def _inspect_git_config_file(cfg_path: Path) -> None:
+    try:
+        st = os.lstat(cfg_path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise FactoryError(f"unable to stat git config {cfg_path}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise FactoryError(f"unsafe non-regular git config file: {cfg_path}")
+    if st.st_size > 256 * 1024:
+        raise FactoryError(f"git config file unexpectedly large: {cfg_path}")
+
+    raw_text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    logical_lines: list[str] = []
+    buf = ""
+    for raw_line in raw_text.splitlines():
+        stripped_comment = _strip_git_config_comment(raw_line)
+        if stripped_comment.endswith("\\") and not stripped_comment.endswith("\\\\"):
+            buf += stripped_comment[:-1]
+            continue
+        buf += stripped_comment
+        if buf:
+            logical_lines.append(buf)
+        buf = ""
+    if buf:
+        logical_lines.append(buf)
+
+    section = ""
+    for line in logical_lines:
+        if line.startswith("["):
+            close_idx = line.rfind("]")
+            if close_idx == -1:
+                raise FactoryError(f"malformed section header in {cfg_path}: {line!r}")
+            header = line[1:close_idx].strip()
+            sec_match = re.match(r"^([A-Za-z0-9-]+)(?:\s+\".*\")?$", header)
+            if not sec_match:
+                raise FactoryError(f"invalid section header in {cfg_path}: {header!r}")
+            section = sec_match.group(1).lower()
+            if section in _DANGEROUS_GIT_SECTIONS:
+                raise FactoryError(
+                    f"dangerous git config section [{section}] detected in {cfg_path.name}"
+                )
+            continue
+
+        if "=" in line:
+            key_raw, val_raw = line.split("=", 1)
+        else:
+            key_raw, val_raw = line, "true"
+        key = key_raw.strip().lower()
+        val = val_raw.strip().strip('"')
+        if not key:
+            continue
+        if section in _DANGEROUS_GIT_SECTIONS or key in _DANGEROUS_GIT_KEYS:
+            raise FactoryError(
+                f"dangerous git config option {section}.{key} detected in {cfg_path.name}"
+            )
+        if section == "credential" and (key == "helper" or val.lstrip().startswith("!")):
+            raise FactoryError(
+                f"dangerous git credential config {section}.{key} detected in {cfg_path.name}"
+            )
+        if section == "protocol" and (key == "allow" or val.lower() == "always"):
+            raise FactoryError(
+                f"dangerous git protocol config {section}.{key} detected in {cfg_path.name}"
+            )
+
+
+def verify_worktree_git_integrity(repo_root_path: Path, worktree: Path) -> None:
+    """宿主机对不可信 worktree 执行任何 git 命令前，校验 .git 指针文件与 worktree gitdir 未被篡改。"""
+    try:
+        wt_stat = os.lstat(worktree)
+    except OSError as exc:
+        raise FactoryError(f"worktree missing or inaccessible: {worktree}") from exc
+    if stat.S_ISLNK(wt_stat.st_mode) or not stat.S_ISDIR(wt_stat.st_mode):
+        raise FactoryError(f"worktree path is not a real directory: {worktree}")
+
+    dot_git = worktree / ".git"
+    try:
+        git_stat = os.lstat(dot_git)
+    except OSError as exc:
+        raise FactoryError(f"worktree .git file missing: {dot_git}") from exc
+    if stat.S_ISLNK(git_stat.st_mode) or not stat.S_ISREG(git_stat.st_mode):
+        raise FactoryError(
+            f"tampered worktree .git (expected regular file, got mode {oct(git_stat.st_mode)}): {dot_git}"
+        )
+    if git_stat.st_size > 4096:
+        raise FactoryError(f"tampered worktree .git (oversized {git_stat.st_size} bytes)")
+
+    try:
+        content = dot_git.read_text(encoding="utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise FactoryError("tampered worktree .git (invalid UTF-8)") from exc
+
+    lines = [ln for ln in content.splitlines() if ln.strip()]
+    if len(lines) != 1 or not lines[0].startswith("gitdir:"):
+        raise FactoryError(f"tampered worktree .git content: {content!r}")
+
+    raw_target = lines[0][len("gitdir:") :].strip()
+    if not raw_target:
+        raise FactoryError("tampered worktree .git: empty gitdir target")
+
+    common_git_dir = _resolve_common_git_dir(repo_root_path)
+    expected_gitdir = (common_git_dir / "worktrees" / worktree.name).resolve()
+    actual_gitdir = (worktree / raw_target).resolve()
+    if actual_gitdir != expected_gitdir:
+        raise FactoryError(
+            f"tampered worktree .git target: {actual_gitdir} != expected {expected_gitdir}"
+        )
+
+    try:
+        gd_stat = os.lstat(expected_gitdir)
+    except OSError as exc:
+        raise FactoryError(f"expected worktree gitdir missing: {expected_gitdir}") from exc
+    if stat.S_ISLNK(gd_stat.st_mode) or not stat.S_ISDIR(gd_stat.st_mode):
+        raise FactoryError(f"expected worktree gitdir is not a real directory: {expected_gitdir}")
+
+    commondir_file = expected_gitdir / "commondir"
+    if os.path.lexists(commondir_file):
+        cd_stat = os.lstat(commondir_file)
+        if stat.S_ISLNK(cd_stat.st_mode) or not stat.S_ISREG(cd_stat.st_mode):
+            raise FactoryError(f"tampered worktree commondir entry: {commondir_file}")
+        rel_common = commondir_file.read_text(encoding="utf-8", errors="strict").strip()
+        if (expected_gitdir / rel_common).resolve() != common_git_dir:
+            raise FactoryError("tampered worktree commondir target")
+
+    hooks_entry = expected_gitdir / "hooks"
+    if os.path.lexists(hooks_entry):
+        raise FactoryError(f"unexpected hooks entry in worktree gitdir: {hooks_entry}")
+
+    _inspect_git_config_file(expected_gitdir / "config")
+    _inspect_git_config_file(expected_gitdir / "config.worktree")
+
+
+def check_worktree_and_branch_available(root: Path, branch: str, candidate_worktree: Path) -> None:
+    if candidate_worktree.exists() or os.path.lexists(candidate_worktree):
+        raise FactoryError(f"worktree already exists: {candidate_worktree}")
+    ref_check = git(
+        "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", cwd=root, check=False
+    )
+    if ref_check.returncode == 0:
+        raise FactoryError(f"local branch already exists: {branch}")
+
+
 def check_paths(worktree: Path) -> list[str]:
-    changed = set(git("diff", "--name-only", "factory/main", cwd=worktree).stdout.splitlines())
-    changed |= set(
-        git("ls-files", "--others", "--exclude-standard", cwd=worktree).stdout.splitlines()
+    changed = _split_git_z_paths(
+        git(
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "factory/main",
+            cwd=worktree,
+        ).stdout
+    )
+    changed |= _split_git_z_paths(
+        git(
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            cwd=worktree,
+        ).stdout
     )
     bad = []
     for name in sorted(changed):
-        if not name:
-            continue
         if name in FORBIDDEN_EXACT or any(
-            name == p or name.startswith(p) for p in FORBIDDEN_PREFIXES
+            name == p.rstrip("/") or name == p or name.startswith(p) for p in FORBIDDEN_PREFIXES
         ):
             bad.append(name)
     return bad
@@ -320,7 +570,7 @@ Issue body:
 
 Constraints:
 - Implement only this issue. Do not touch unrelated tickets.
-- Do not edit .github/, .husky/, .env, data/, deploy/, scripts/, tests/, package.json, package-lock.json, pyproject.toml, requirements.txt, uv.lock.
+- Do not edit .github/, .husky/, .env, .gitattributes, .gitmodules, AGENTS.md, CLAUDE.md, data/, deploy/, mac_agent/, scripts/, tests/, package.json, package-lock.json, pyproject.toml, requirements.txt, uv.lock.
 - Do not add dependencies.
 - Follow TDD where practical: add or adjust tests that prove the acceptance criteria.
 - Run focused tests with the venv python; keep the full suite green if feasible.
@@ -443,16 +693,16 @@ def main() -> int:
             raise FactoryError(f"opencode not found: {OPENCODE}")
         root = repo_root()
         wip_guard()
-        issue = choose_issue(args.issue)
-        log(f"selected #{issue['number']}: {issue['title']}")
+        selected = choose_issue(args.issue)
+        log(f"selected #{selected['number']}: {selected['title']}")
         if args.dry_run:
-            blockers = [item["number"] for item in issue["blockedBy"]["nodes"]]
+            blockers = [item["number"] for item in selected["blockedBy"]["nodes"]]
             print(
                 json.dumps(
                     {
-                        "number": issue["number"],
-                        "title": issue["title"],
-                        "url": issue["url"],
+                        "number": selected["number"],
+                        "title": selected["title"],
+                        "url": selected["url"],
                         "blockers": blockers,
                         "log": str(log_path),
                     },
@@ -462,13 +712,16 @@ def main() -> int:
             )
             return 0
 
-        claim(issue)
-        number = issue["number"]
+        number = selected["number"]
         branch = f"factory/{number}"
-        worktree = WORKTREE_ROOT / str(number)
-        if worktree.exists():
-            raise FactoryError(f"worktree already exists: {worktree}")
+        candidate_worktree = WORKTREE_ROOT / str(number)
+        check_worktree_and_branch_available(root, branch, candidate_worktree)
         git("fetch", REMOTE_URL, f"{BASE}:refs/remotes/factory/main", cwd=root, timeout=300)
+        check_worktree_and_branch_available(root, branch, candidate_worktree)
+
+        claim(selected)
+        issue = selected
+        worktree = candidate_worktree
         git("worktree", "add", "-b", branch, str(worktree), "factory/main", cwd=root, timeout=300)
         if not (worktree / ".venv").exists():
             run(
@@ -494,6 +747,7 @@ def main() -> int:
             timeout=args.implement_timeout,
             read_only=False,
         )
+        verify_worktree_git_integrity(root, worktree)
 
         if (
             git("rev-parse", "HEAD", cwd=worktree).stdout.strip()
@@ -508,6 +762,7 @@ def main() -> int:
 
         log("=== gates ===")
         _run_gates(worktree, timeout=args.check_timeout)
+        verify_worktree_git_integrity(root, worktree)
         git("diff", "--check", cwd=worktree)
         git("add", "-A", cwd=worktree)
         git("diff", "--cached", "--check", cwd=worktree)
@@ -523,6 +778,7 @@ def main() -> int:
             timeout=args.review_timeout,
             read_only=True,
         )
+        verify_worktree_git_integrity(root, worktree)
         review_text = (review.stdout or "") + (review.stderr or "")
         if re.search(r"(?m)^VERDICT:\s*FAIL\s*$", review_text, re.I):
             raise FactoryError("independent review returned FAIL: " + review_text[-1200:])

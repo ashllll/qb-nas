@@ -33,9 +33,20 @@ MAGNET_RE = re.compile(
 )
 
 _CANDIDATE_MAGNET_RE = re.compile(r"""magnet:\?[^\s'"<>]+""", re.IGNORECASE)
-_PCT_MAGNET_RE = re.compile(r"magnet%3a%3f[^\s'\"<>]+", re.IGNORECASE)
-_ENTITY_MAGNET_RE = re.compile(r"magnet(?:&#0*(?:58|x3a);|:)(?:&#0*(?:63|x3f);|\?)", re.IGNORECASE)
-_FAST_PRECHECK_RE = re.compile(r"magnet(?::\?|%3a%3f|&#0*(?:58|x3a);)", re.IGNORECASE | re.ASCII)
+_PCT_MAGNET_RE = re.compile(r"magnet%3a%3f[^&'\"<>\s]+", re.IGNORECASE)
+_ENTITY_MAGNET_RE = re.compile(
+    r"magnet(?:\s*&#0*(?:58|x3a);|:\s*)(?:&#0*(?:63|x3f);|\?)", re.IGNORECASE
+)
+_FAST_PRECHECK_RE = re.compile(
+    r"magnet(?::\?|%3a%3f|\s*&#0*(?:58|x3a);|:\s*&#0*(?:63|x3f);)",
+    re.IGNORECASE | re.ASCII,
+)
+_EMBEDDED_QUOTE_TAIL_RE = re.compile(
+    r"""(?:&quot;|&#0*34;|&#x0*22;|&apos;|&#0*39;|&#x0*27;|\\["']).*|\\+$""",
+    re.IGNORECASE | re.DOTALL,
+)
+_MAGNET_COLON_SPACE_RE = re.compile(r"^magnet\s*:\s*\?", re.IGNORECASE)
+_4K_MARKERS = ("2160p", "4k", "uhd")
 
 HASH_RE = re.compile(rf"btih:({BTIH_VALUE_PATTERN})(?![a-zA-Z0-9])", re.IGNORECASE)
 BASE64_MAGNET_RE = re.compile(r"bWFnbmV0[A-Za-z0-9+/]{10,2040}={0,2}")
@@ -78,10 +89,13 @@ def _strip_unbalanced_trailing_paren(token: str) -> str:
 
 def _clean_raw_magnet(raw: str) -> str:
     s = raw.strip()
+    if "&" in s or "\\" in s:
+        s = _EMBEDDED_QUOTE_TAIL_RE.sub("", s)
     if "&" in s and ";" in s:
         s = html.unescape(s)
     if "\\" in s:
         s = _decode_json_escapes(s)
+    s = _MAGNET_COLON_SPACE_RE.sub("magnet:?", s)
     s = s.strip("'\" \t\r\n").rstrip(_TRAILING_PUNCT)
     return _strip_unbalanced_trailing_paren(s)
 
@@ -143,35 +157,42 @@ def _iter_base64_candidates(text: str):
             yield candidate
 
 
-def _decode_candidate(candidate: str) -> str | None:
+def _decode_candidate(candidate: str) -> list[str]:
     if not BASE64_VALID_RE.match(candidate):
-        return None
+        return []
     try:
         missing = len(candidate) % 4
         if missing:
             candidate += "=" * (4 - missing)
         decoded_bytes = base64.b64decode(candidate)
     except (binascii.Error, ValueError):
-        return None
+        return []
     try:
         decoded = decoded_bytes.decode("utf-8")
     except UnicodeDecodeError:
         decoded = decoded_bytes.decode("utf-8", errors="replace")
     if len(decoded) < 10:
-        return None
+        return []
     low = decoded.lower()
     if "magnet:" not in low and "btih:" not in low:
-        return None
+        return []
+    results: list[str] = []
+    seen: set[str] = set()
     for match in _CANDIDATE_MAGNET_RE.finditer(decoded):
         cleaned = _clean_raw_magnet(match.group())
-        if _extract_btih(cleaned) is not None:
-            return cleaned
-    hash_match = BTIH_PATTERN_RE.search(decoded)
-    if hash_match:
+        if _extract_btih(cleaned) is not None and cleaned not in seen:
+            seen.add(cleaned)
+            results.append(cleaned)
+    if results:
+        return results
+    for hash_match in BTIH_PATTERN_RE.finditer(decoded):
         normalized = normalize_infohash(hash_match.group(1))
         if normalized:
-            return f"magnet:?xt=urn:btih:{normalized}"
-    return None
+            uri = f"magnet:?xt=urn:btih:{normalized}"
+            if uri not in seen:
+                seen.add(uri)
+                results.append(uri)
+    return results
 
 
 def try_decode_base64(text: str) -> List[str]:
@@ -179,10 +200,10 @@ def try_decode_base64(text: str) -> List[str]:
     results: List[str] = []
     seen: Set[str] = set()
     for candidate in _iter_base64_candidates(text):
-        decoded = _decode_candidate(candidate)
-        if decoded and decoded not in seen:
-            seen.add(decoded)
-            results.append(decoded)
+        for decoded in _decode_candidate(candidate):
+            if decoded and decoded not in seen:
+                seen.add(decoded)
+                results.append(decoded)
     return results
 
 
@@ -239,7 +260,7 @@ def _iter_magnet_candidates(text: str) -> Iterable[str]:
         for match in _ENTITY_MAGNET_RE.finditer(text):
             start = match.start()
             raw_window = text[start : min(n, start + 4096)]
-            unescaped = html.unescape(raw_window)
+            unescaped = _MAGNET_COLON_SPACE_RE.sub("magnet:?", html.unescape(raw_window))
             prefix = text[max(0, start - 2) : start]
             quoted = None
             if prefix and prefix[-1] in "\"' \t":
@@ -251,7 +272,7 @@ def _iter_magnet_candidates(text: str) -> Iterable[str]:
             if m:
                 yield m.group()
 
-    if "%3" in text:
+    if "%3" in text or "%3" in text.lower():
         for match in _PCT_MAGNET_RE.finditer(text):
             yield urllib.parse.unquote(match.group())
 
@@ -259,8 +280,87 @@ def _iter_magnet_candidates(text: str) -> Iterable[str]:
         yield from try_decode_base64(text)
 
 
+def _has_4k_marker(name: str) -> bool:
+    low = (name or "").lower()
+    return any(m in low for m in _4K_MARKERS)
+
+
+def _is_placeholder_name(name: str, info_hash: str) -> bool:
+    s = (name or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if low == info_hash.lower() or low == f"unknown_{info_hash[:8].lower()}":
+        return True
+    norm = _normalize_infohash(s)
+    return norm is not None and norm == info_hash
+
+
+def _should_upgrade_name(existing: dict, candidate: dict) -> bool:
+    if not candidate.get("has_dn"):
+        return False
+    new_name = str(candidate.get("name") or "").strip()
+    if not new_name:
+        return False
+    h = existing["hash"]
+    if not existing.get("has_dn"):
+        return True
+    old_name = str(existing.get("name") or "").strip()
+    old_placeholder = _is_placeholder_name(old_name, h)
+    new_placeholder = _is_placeholder_name(new_name, h)
+    if old_placeholder and not new_placeholder:
+        return True
+    if new_placeholder:
+        return False
+    old_4k = _has_4k_marker(old_name)
+    new_4k = _has_4k_marker(new_name)
+    if new_4k and not old_4k:
+        return True
+    if old_4k and not new_4k:
+        return False
+    if len(new_name) > len(old_name) and old_name.lower() in new_name.lower():
+        return True
+    return False
+
+
+def _extract_tracker_params(magnet: str) -> list[tuple[str, str]]:
+    base = magnet.partition("#")[0]
+    q_idx = base.find("?")
+    if q_idx < 0:
+        return []
+    out: list[tuple[str, str]] = []
+    for part in base[q_idx + 1 :].split("&"):
+        if not part:
+            continue
+        k, sep, v = part.partition("=")
+        if not sep or not v:
+            continue
+        key = (urllib.parse.unquote(k) if "%" in k else k).strip().lower()
+        if key == "tr":
+            out.append((urllib.parse.unquote(v), f"tr={v}"))
+    return out
+
+
+def _merge_magnet_trackers(base_magnet: str, donor_magnet: str) -> str:
+    donor_trs = _extract_tracker_params(donor_magnet)
+    if not donor_trs:
+        return base_magnet
+    existing_urls = {url for url, _ in _extract_tracker_params(base_magnet)}
+    additions: list[str] = []
+    for tr_url, raw_param in donor_trs:
+        if not tr_url or tr_url in existing_urls:
+            continue
+        existing_urls.add(tr_url)
+        additions.append(raw_param)
+    if not additions:
+        return base_magnet
+    base, sep, fragment = base_magnet.partition("#")
+    joiner = "" if base.endswith(("?", "&")) else "&"
+    return base + joiner + "&".join(additions) + (sep + fragment)
+
+
 def extract_from_text(text: str) -> List[dict]:
-    """从文本或 HTML 中提取所有去重后的磁力链接（主入口）；同哈希优先保留带 dn/size 的完整版本。"""
+    """从文本或 HTML 中提取所有去重后的磁力链接（主入口）；同哈希自动升级完整标题并合并 tr=。"""
     if not text:
         return []
     if "magnet:?" not in text and "bWFnbmV0" not in text and _FAST_PRECHECK_RE.search(text) is None:
@@ -282,10 +382,14 @@ def extract_from_text(text: str) -> List[dict]:
             items.append(item)
         else:
             existing = items[idx]
-            if item["has_dn"] and not existing["has_dn"]:
-                if not item["size"] and existing["size"]:
-                    item["size"] = existing["size"]
-                items[idx] = item
-            elif item["size"] and not existing["size"]:
-                existing["size"] = item["size"]
+            if _should_upgrade_name(existing, item):
+                existing["magnet"] = _merge_magnet_trackers(item["magnet"], existing["magnet"])
+                existing["name"] = item["name"]
+                existing["has_dn"] = item["has_dn"]
+                if item["size"]:
+                    existing["size"] = item["size"]
+            else:
+                existing["magnet"] = _merge_magnet_trackers(existing["magnet"], item["magnet"])
+                if item["size"] and not existing["size"]:
+                    existing["size"] = item["size"]
     return items
