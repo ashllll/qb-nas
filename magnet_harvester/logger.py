@@ -19,8 +19,14 @@ from uvicorn.logging import AccessFormatter, DefaultFormatter
 # ── 统一大小写不敏感凭据脱敏 ─────────────────────────
 
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # URL 内嵌凭据：http(s)://user:pass@host
-    (re.compile(r"(https?://[^/\s:@\"']+:)(?!\*\*\*@)[^@\s/\"']+(@)", re.IGNORECASE), r"\1***\2"),
+    # URL 内嵌凭据：http(s) / socks5(h) / ws(s)://user:pass@host
+    (
+        re.compile(
+            r"((?:https?|socks5h?|wss?)://[^/\s:@\"']+:)(?!\*\*\*@)[^@\s/\"']+(@)",
+            re.IGNORECASE,
+        ),
+        r"\1***\2",
+    ),
     # 查询串、JSON 或 Python dict 形式：api_key=... / "api_key": "..." / 'aria2_secret': '...'
     (
         re.compile(

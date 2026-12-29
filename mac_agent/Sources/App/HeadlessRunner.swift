@@ -78,6 +78,8 @@ enum HeadlessRunner {
             Task {
                 await core.shutdown()
                 client.invalidate()
+                store.close()
+                await log.shutdown()
                 instanceLock.release()
                 exit(0)
             }

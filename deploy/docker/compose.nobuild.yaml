@@ -40,15 +40,12 @@ services:
         REQ_SHA=$$(sha256sum /app/requirements.txt | cut -d' ' -f1)
         if [ ! -f /venv/.deps-ready ] || [ "$$(cat /venv/.deps-ready 2>/dev/null || true)" != "$$REQ_SHA" ]; then
           echo "初始化/同步 /venv 锁定依赖（requirements.txt 指纹变化时执行）"
+          rm -rf /venv/bin /venv/lib /venv/lib64 /venv/include /venv/pyvenv.cfg /venv/.deps-ready /venv/.tmp
           mkdir -p /venv/.tmp
           export TMPDIR=/venv/.tmp
-          if [ -n "$${PYPI_INDEX:-}" ]; then
-            export UV_DEFAULT_INDEX="$$PYPI_INDEX"
-          fi
-          rm -rf /venv/bin /venv/lib /venv/include /venv/pyvenv.cfg /venv/.deps-ready
           python -m venv /venv
           if [ -n "$${PYPI_INDEX:-}" ]; then
-            /venv/bin/pip install --no-cache-dir --index-url "$${PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}" -r requirements.txt
+            /venv/bin/pip install --no-cache-dir --index-url "$$PYPI_INDEX" -r requirements.txt
           else
             /venv/bin/pip install --no-cache-dir -r requirements.txt
           fi

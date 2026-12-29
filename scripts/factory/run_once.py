@@ -51,6 +51,9 @@ BASE = "main"
 MODEL = os.environ.get("FACTORY_MODEL", "opencode-go/deepseek-v4.1-flash")
 OPENCODE = os.environ.get("OPENCODE_BIN") or str(Path.home() / ".opencode/bin/opencode")
 SANDBOX_IMAGE = os.environ.get("FACTORY_SANDBOX_IMAGE", "").strip()
+SANDBOX_VENV = (
+    os.environ.get("FACTORY_SANDBOX_VENV", "/workspace/.venv").strip() or "/workspace/.venv"
+)
 READY = "ready-for-agent"
 AGENT = "agent"
 RUNNING = "agent:running"
@@ -87,25 +90,69 @@ MAX_CMD_DISPLAY = 1000
 MAX_COMMENT_ERROR_CHARS = 4000
 _DANGEROUS_GIT_SECTIONS = {
     "alias",
+    "commit",
+    "credential",
     "diff",
+    "difftool",
     "filter",
     "fsmonitor",
+    "gpg",
     "include",
     "includeif",
     "merge",
+    "mergetool",
     "pager",
+    "protocol",
+    "receive",
+    "remote",
+    "submodule",
+    "tag",
+    "uploadpack",
+    "url",
 }
 _DANGEROUS_GIT_KEYS = {
+    "alternaterefscommand",
     "askpass",
+    "attributesfile",
+    "cmd",
+    "command",
+    "credentialhelper",
     "editor",
+    "excludesfile",
     "fsmonitor",
     "gitproxy",
+    "gpgsign",
+    "helper",
     "hookspath",
+    "insteadof",
+    "packobjectshook",
     "pager",
+    "program",
+    "pushinsteadof",
     "receivepack",
+    "sequenceeditor",
     "sshcommand",
+    "textconv",
     "uploadpack",
 }
+_WORKTREE_CONFIG_ALLOWLIST: dict[str, set[str]] = {
+    "core": {
+        "autocrlf",
+        "bare",
+        "filemode",
+        "ignorecase",
+        "logallrefupdates",
+        "precomposeunicode",
+        "quotepath",
+        "repositoryformatversion",
+        "symlinks",
+        "worktree",
+    },
+}
+_FORBIDDEN_PREFIXES_LOWER = tuple(p.lower() for p in FORBIDDEN_PREFIXES)
+_FORBIDDEN_EXACT_LOWER = {p.lower() for p in FORBIDDEN_EXACT}
+_FORBIDDEN_BASENAMES_LOWER = {".gitattributes", ".gitmodules", ".env"}
+_FORBIDDEN_GIT_MODES = {"120000", "160000"}
 LOG_DIR = Path(tempfile.gettempdir()) / "qb-nas-factory" / "logs"
 WORKTREE_ROOT = Path(tempfile.gettempdir()) / "qb-nas-factory" / "worktrees"
 LOG = None
@@ -167,7 +214,20 @@ def git(
     *args: str, cwd: Path | None = None, timeout: int = 300, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
     return run(
-        ["git", "-c", "credential.helper=!gh auth git-credential", *args],
+        [
+            "git",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            *args,
+        ],
         cwd=cwd,
         timeout=timeout,
         check=check,
@@ -380,7 +440,39 @@ def _strip_git_config_comment(line: str) -> str:
     return "".join(out).strip()
 
 
-def _inspect_git_config_file(cfg_path: Path) -> None:
+def _parse_git_section_header(line: str, cfg_path: Path) -> tuple[str, str]:
+    """解析 git config 节头，返回 (lowercase_section, trailing_remainder)。
+
+    定位引号外第一个 `]`，支持检测单行 `[section] key = val` 及一行多 `]` 篡改。
+    """
+    in_quotes = False
+    escaped = False
+    close_idx = -1
+    for idx in range(1, len(line)):
+        ch = line[idx]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quotes:
+            escaped = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            continue
+        if not in_quotes and ch == "]":
+            close_idx = idx
+            break
+    if close_idx == -1:
+        raise FactoryError(f"malformed section header in {cfg_path}: {line!r}")
+    header = line[1:close_idx].strip()
+    remainder = line[close_idx + 1 :].strip()
+    sec_match = re.match(r'^([A-Za-z0-9-]+)(?:\s+"(?:\\.|[^"\\])*")?$', header)
+    if not sec_match:
+        raise FactoryError(f"invalid section header in {cfg_path}: {header!r}")
+    return sec_match.group(1).lower(), remainder
+
+
+def _inspect_git_config_file(cfg_path: Path, *, strict_allowlist: bool | None = None) -> None:
     try:
         st = os.lstat(cfg_path)
     except FileNotFoundError:
@@ -392,6 +484,10 @@ def _inspect_git_config_file(cfg_path: Path) -> None:
         raise FactoryError(f"unsafe non-regular git config file: {cfg_path}")
     if st.st_size > 256 * 1024:
         raise FactoryError(f"git config file unexpectedly large: {cfg_path}")
+
+    enforce_allowlist = (
+        cfg_path.name == "config.worktree" if strict_allowlist is None else strict_allowlist
+    )
 
     raw_text = cfg_path.read_text(encoding="utf-8", errors="replace")
     logical_lines: list[str] = []
@@ -411,19 +507,27 @@ def _inspect_git_config_file(cfg_path: Path) -> None:
     section = ""
     for line in logical_lines:
         if line.startswith("["):
-            close_idx = line.rfind("]")
-            if close_idx == -1:
-                raise FactoryError(f"malformed section header in {cfg_path}: {line!r}")
-            header = line[1:close_idx].strip()
-            sec_match = re.match(r"^([A-Za-z0-9-]+)(?:\s+\".*\")?$", header)
-            if not sec_match:
-                raise FactoryError(f"invalid section header in {cfg_path}: {header!r}")
-            section = sec_match.group(1).lower()
+            section, remainder = _parse_git_section_header(line, cfg_path)
             if section in _DANGEROUS_GIT_SECTIONS:
                 raise FactoryError(
                     f"dangerous git config section [{section}] detected in {cfg_path.name}"
                 )
-            continue
+            if enforce_allowlist and section not in _WORKTREE_CONFIG_ALLOWLIST:
+                raise FactoryError(
+                    f"disallowed worktree git config section [{section}] in {cfg_path.name}"
+                )
+            if not remainder:
+                continue
+            if remainder.startswith("["):
+                raise FactoryError(
+                    f"multiple section headers on one line in {cfg_path.name}: {line!r}"
+                )
+            line = remainder
+
+        if not section:
+            raise FactoryError(
+                f"git config entry outside section header in {cfg_path.name}: {line!r}"
+            )
 
         if "=" in line:
             key_raw, val_raw = line.split("=", 1)
@@ -444,6 +548,10 @@ def _inspect_git_config_file(cfg_path: Path) -> None:
         if section == "protocol" and (key == "allow" or val.lower() == "always"):
             raise FactoryError(
                 f"dangerous git protocol config {section}.{key} detected in {cfg_path.name}"
+            )
+        if enforce_allowlist and key not in _WORKTREE_CONFIG_ALLOWLIST.get(section, set()):
+            raise FactoryError(
+                f"disallowed worktree git config option {section}.{key} in {cfg_path.name}"
             )
 
 
@@ -523,20 +631,72 @@ def check_worktree_and_branch_available(root: Path, branch: str, candidate_workt
         raise FactoryError(f"local branch already exists: {branch}")
 
 
-def check_paths(worktree: Path) -> list[str]:
-    changed = _split_git_z_paths(
-        git(
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "factory/main",
-            cwd=worktree,
-        ).stdout
+def _parse_git_raw_diff_z(raw: str) -> list[tuple[str, str, str]]:
+    """解析 `git diff --raw --no-renames -z` 输出为 [(old_mode, new_mode, path), ...]。"""
+    if not raw:
+        return []
+    tokens = raw.split("\0")
+    records: list[tuple[str, str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        meta = tokens[idx]
+        idx += 1
+        if not meta:
+            continue
+        if not meta.startswith(":"):
+            continue
+        parts = meta[1:].split()
+        if len(parts) < 5 or idx >= len(tokens):
+            continue
+        old_mode, new_mode = parts[0], parts[1]
+        status = parts[4]
+        path = tokens[idx]
+        idx += 1
+        if path:
+            records.append((old_mode, new_mode, path))
+        if status[:1] in {"R", "C"} and idx < len(tokens):
+            path2 = tokens[idx]
+            idx += 1
+            if path2:
+                records.append((old_mode, new_mode, path2))
+    return records
+
+
+def _is_forbidden_path(name: str) -> bool:
+    norm = name.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    lower = norm.lower()
+    basename = lower.rsplit("/", 1)[-1]
+    if (
+        lower in _FORBIDDEN_EXACT_LOWER
+        or basename in _FORBIDDEN_BASENAMES_LOWER
+        or basename.startswith(".env.")
+    ):
+        return True
+    return any(
+        lower == p.rstrip("/") or lower == p or lower.startswith(p)
+        for p in _FORBIDDEN_PREFIXES_LOWER
     )
-    changed |= _split_git_z_paths(
+
+
+def check_paths(worktree: Path) -> list[str]:
+    changed: set[str] = set()
+    bad: set[str] = set()
+
+    for diff_args in (
+        ("diff", "--raw", "--no-renames", "-z", "factory/main"),
+        ("diff", "--cached", "--raw", "--no-renames", "-z", "factory/main"),
+    ):
+        raw_out = git("-c", "core.quotePath=false", *diff_args, cwd=worktree).stdout
+        for _old_mode, new_mode, path in _parse_git_raw_diff_z(raw_out):
+            changed.add(path)
+            if new_mode in _FORBIDDEN_GIT_MODES:
+                log(f"forbidden git filemode {new_mode}: {path}")
+                bad.add(path)
+
+    untracked = _split_git_z_paths(
         git(
             "-c",
             "core.quotePath=false",
@@ -547,13 +707,25 @@ def check_paths(worktree: Path) -> list[str]:
             cwd=worktree,
         ).stdout
     )
-    bad = []
-    for name in sorted(changed):
-        if name in FORBIDDEN_EXACT or any(
-            name == p.rstrip("/") or name == p or name.startswith(p) for p in FORBIDDEN_PREFIXES
-        ):
-            bad.append(name)
-    return bad
+    for name in untracked:
+        changed.add(name)
+        candidate = worktree / name.rstrip("/")
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            log(f"forbidden untracked symlink: {name}")
+            bad.add(name)
+        elif name.endswith("/") or (st is not None and stat.S_ISDIR(st.st_mode)):
+            if os.path.lexists(candidate / ".git"):
+                log(f"forbidden nested git repository (gitlink): {name}")
+                bad.add(name)
+
+    for name in changed:
+        if _is_forbidden_path(name):
+            bad.add(name)
+    return sorted(bad)
 
 
 def implement_prompt(issue: dict[str, Any], worktree: Path) -> str:
@@ -572,8 +744,7 @@ Constraints:
 - Implement only this issue. Do not touch unrelated tickets.
 - Do not edit .github/, .husky/, .env, .gitattributes, .gitmodules, AGENTS.md, CLAUDE.md, data/, deploy/, mac_agent/, scripts/, tests/, package.json, package-lock.json, pyproject.toml, requirements.txt, uv.lock.
 - Do not add dependencies.
-- Follow TDD where practical: add or adjust tests that prove the acceptance criteria.
-- Run focused tests with the venv python; keep the full suite green if feasible.
+- `tests/` is a protected path and MUST NOT be modified in this automated stage. Run the existing test suite with the venv python to verify no regressions, and describe the expected new test cases / verification steps in your final summary for human or follow-up testing.
 - Do not commit, push, or open a PR. Leave changes in this worktree.
 - If the issue is ambiguous or you are blocked, stop and explain instead of guessing.
 - Finish with a line starting with SUMMARY: and a line starting with FILES:.
@@ -613,13 +784,22 @@ def _run_in_sandbox(
         "--rm",
         f"--network={network}",
         "--security-opt=no-new-privileges:true",
+        "-e",
+        f"VIRTUAL_ENV={SANDBOX_VENV}",
         "-v",
         f"{worktree}:/workspace:{mount_mode}",
-        "-w",
-        "/workspace",
-        SANDBOX_IMAGE,
-        *cmd,
     ]
+    if not read_only and SANDBOX_VENV == "/workspace/.venv":
+        # 匿名卷保留镜像内预置的 Linux /workspace/.venv，避免被宿主机工作树覆盖或回写宿主机
+        docker_cmd.extend(["-v", "/workspace/.venv"])
+    docker_cmd.extend(
+        [
+            "-w",
+            "/workspace",
+            SANDBOX_IMAGE,
+            *cmd,
+        ]
+    )
     return run(docker_cmd, cwd=worktree, timeout=timeout)
 
 
@@ -723,7 +903,7 @@ def main() -> int:
         issue = selected
         worktree = candidate_worktree
         git("worktree", "add", "-b", branch, str(worktree), "factory/main", cwd=root, timeout=300)
-        if not (worktree / ".venv").exists():
+        if not SANDBOX_IMAGE and not (worktree / ".venv").exists():
             run(
                 [
                     "uv",
@@ -763,8 +943,15 @@ def main() -> int:
         log("=== gates ===")
         _run_gates(worktree, timeout=args.check_timeout)
         verify_worktree_git_integrity(root, worktree)
+        bad_after_gates = check_paths(worktree)
+        if bad_after_gates:
+            raise FactoryError("gates touched forbidden paths: " + ", ".join(bad_after_gates))
         git("diff", "--check", cwd=worktree)
         git("add", "-A", cwd=worktree)
+        verify_worktree_git_integrity(root, worktree)
+        bad_staged = check_paths(worktree)
+        if bad_staged:
+            raise FactoryError("staged forbidden paths after gates: " + ", ".join(bad_staged))
         git("diff", "--cached", "--check", cwd=worktree)
         status_before_review = git("status", "--porcelain", cwd=worktree).stdout
 
@@ -791,6 +978,10 @@ def main() -> int:
 
         log("=== commit and draft PR ===")
         git("add", "-A", cwd=worktree)
+        verify_worktree_git_integrity(root, worktree)
+        bad_before_commit = check_paths(worktree)
+        if bad_before_commit:
+            raise FactoryError("forbidden paths before commit: " + ", ".join(bad_before_commit))
         commit_message = f"fix: {issue['title']} (#{number})"
         # 门禁已在沙箱完成，宿主机提交带 --no-verify 避免在宿主机侧执行 .husky 钩子
         git(

@@ -33,6 +33,7 @@ from aiolimiter import AsyncLimiter
 from cachetools import LRUCache, TTLCache
 
 from magnet_harvester.config import CrawlerConfig
+from magnet_harvester.utils.bg_tasks import BGTaskManager
 from magnet_harvester.utils.url_validator import validate_crawl_url
 
 log = logging.getLogger(__name__)
@@ -71,8 +72,43 @@ _DISABLE_SERVICE_WORKER_SCRIPT = """
   } catch (error) {
     /* 个别浏览器不允许改写原型；禁用失败时保留页面可用的兜底。 */
   }
+  try {
+    Object.defineProperty(globalThis, "SharedWorker", {
+      configurable: true,
+      get: () => undefined,
+    });
+  } catch (error) {
+    /* 禁用 SharedWorker 防 blob: SharedWorker 绕过 CDP 路由。 */
+  }
+  try {
+    if (typeof window !== "undefined") {
+      Object.defineProperty(window, "open", {
+        configurable: true,
+        get: () => (() => null),
+      });
+    }
+  } catch (error) {
+    /* 禁用 window.open 防弹窗绕过单页路由守卫。 */
+  }
 })();
 """
+
+
+def _safe_decode(raw: bytes | bytearray, encoding: str | None) -> str:
+    """安全解码字节流：遇到未知或恶意 charset 名称时捕获 LookupError 并回退 UTF-8。"""
+    enc = (encoding or "").strip() or "utf-8"
+    try:
+        return raw.decode(enc, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return "timeout" in name or "timed out" in text
 
 
 class _SSRFBlockedError(RuntimeError):
@@ -765,8 +801,7 @@ class PageFetcher:
                     buf.extend(chunk)
                     if len(buf) > _MAX_PAGE_BYTES:
                         raise _ResponseTooLargeError(f"响应体超过上限 {_MAX_PAGE_BYTES} 字节")
-                encoding = getattr(resp, "encoding", None) or "utf-8"
-                html = buf.decode(encoding, errors="replace")
+                html = _safe_decode(buf, getattr(resp, "encoding", None))
                 return _SimpleHttpResponse(
                     status=status, html_content=html, url=final_url, headers=headers
                 )
@@ -924,11 +959,7 @@ class PageFetcher:
             )
         name = type(exc).__name__.lower()
         text = str(exc) or name
-        if (
-            isinstance(exc, (asyncio.TimeoutError, TimeoutError))
-            or "timeout" in name
-            or "timed out" in text.lower()
-        ):
+        if _is_timeout_exception(exc):
             return PageFetch(
                 url=url,
                 elapsed_ms=elapsed_ms,
@@ -984,12 +1015,19 @@ class PageFetcher:
                             is_connected = getattr(browser, "is_connected", None)
                             if callable(is_connected) and not is_connected():
                                 await self._close_browser()
+                is_timeout = _is_timeout_exception(exc)
                 last = PageFetch(
                     url=url,
                     via="browser",
                     elapsed_ms=elapsed_ms,
-                    reason=FailureReason.BROWSER_UNAVAILABLE,
-                    message=f"{type(exc).__name__}: {exc}"[:300],
+                    reason=(
+                        FailureReason.TIMEOUT if is_timeout else FailureReason.BROWSER_UNAVAILABLE
+                    ),
+                    message=(
+                        f"浏览器请求超时（{self._config.timeout}s）: {exc}"[:300]
+                        if is_timeout
+                        else f"{type(exc).__name__}: {exc}"[:300]
+                    ),
                 )
                 if attempt + 1 < attempts:
                     backoff = self._backoff_delay(attempt)
@@ -1003,6 +1041,33 @@ class PageFetcher:
             return page
         assert last is not None
         return last
+
+    @staticmethod
+    async def _safe_close_page(popup_page: Any) -> None:
+        try:
+            await popup_page.close()
+        except Exception as exc:  # pragma: no cover
+            log.debug("关闭浏览器弹窗页面失败: %s", exc)
+
+    def _install_popup_guard(self, context: Any, main_page: Any) -> None:
+        """监听 context 的 page 事件，立即关闭所有非主页面弹窗（阻断 window.open 绕过）。"""
+        on_fn = getattr(context, "on", None)
+        if not callable(on_fn):
+            return
+
+        def _on_new_page(new_page: Any) -> None:
+            if new_page is main_page:
+                return
+            close_fn = getattr(new_page, "close", None)
+            if not callable(close_fn):
+                return
+            log.warning("阻止并关闭浏览器弹窗页面: %s", getattr(new_page, "url", ""))
+            try:
+                BGTaskManager.spawn(self._safe_close_page(new_page), name="close-browser-popup")
+            except RuntimeError:
+                pass
+
+        on_fn("page", _on_new_page)
 
     async def _install_ws_guard(self, context: Any, admission: Any | None) -> None:
         """原生 Playwright 1.48+ WebSocket 路由：禁止页面脚本借 ws:// 探测内网/本机端口。"""
@@ -1021,17 +1086,21 @@ class PageFetcher:
         page: Any,
         nav_state: dict[str, Any],
     ) -> None:
-        """原生 Playwright Context/Page 守卫：拦截 WebSocket、30x 重定向与不安全子请求。"""
+        """原生 Playwright Context/Page 守卫：拦截弹窗、WebSocket、30x 重定向与不安全子请求。"""
+        self._install_popup_guard(context, page)
         await self._install_ws_guard(context, self._target_admission)
         await self._install_page_route_guard(
-            page, admission=self._target_admission, nav_state=nav_state
+            page, context=context, admission=self._target_admission, nav_state=nav_state
         )
 
     async def _guard_page_setup(self, page: Any) -> None:
-        """兼容测试直接调用的页面级守卫；同步补挂 WebSocket 拦截与 init_script。"""
+        """兼容测试直接调用的页面级守卫；同步补挂弹窗关闭、WebSocket 拦截与 init_script。"""
         context = getattr(page, "context", None)
+        self._install_popup_guard(context, page)
         await self._install_ws_guard(context, self._target_admission)
-        await self._install_page_route_guard(page, admission=self._target_admission, nav_state=None)
+        await self._install_page_route_guard(
+            page, context=context, admission=self._target_admission, nav_state=None
+        )
         add_init_script = getattr(context, "add_init_script", None)
         if callable(add_init_script):
             try:
@@ -1043,6 +1112,7 @@ class PageFetcher:
         self,
         page: Any,
         *,
+        context: Any | None = None,
         admission: Any | None,
         nav_state: dict[str, Any] | None,
     ) -> None:
@@ -1060,9 +1130,12 @@ class PageFetcher:
             is_nav_fn = getattr(req, "is_navigation_request", None)
             is_nav = bool(is_nav_fn()) if callable(is_nav_fn) else False
             main_frame = getattr(page, "main_frame", None)
-            is_main_nav = is_nav and (
-                main_frame is None or getattr(req, "frame", None) == main_frame
-            )
+            req_frame = getattr(req, "frame", None)
+            if main_frame is not None:
+                is_main_nav = is_nav and req_frame == main_frame
+            else:
+                req_page = getattr(req_frame, "page", None) if req_frame is not None else None
+                is_main_nav = is_nav and (req_page is None or req_page is page)
 
             if disable_resources and not is_nav and resource_type in _BLOCKED_RESOURCE_TYPES:
                 await route.abort()
@@ -1192,7 +1265,12 @@ class PageFetcher:
                 )
                 current_url = next_url
 
-        await page.route("**/*", _route_handler)
+        target_ctx = context if context is not None else getattr(page, "context", None)
+        context_route = getattr(target_ctx, "route", None)
+        if callable(context_route):
+            await context_route("**/*", _route_handler)
+        else:
+            await page.route("**/*", _route_handler)
 
     @staticmethod
     async def _response_exceeds_limit(
@@ -1243,7 +1321,6 @@ def _response_html(response: Any) -> str:
         if isinstance(value, str) and value:
             return value
     body = getattr(response, "body", b"")
-    if isinstance(body, bytes):
-        encoding = getattr(response, "encoding", "utf-8") or "utf-8"
-        return body.decode(encoding, errors="replace")
+    if isinstance(body, (bytes, bytearray)):
+        return _safe_decode(body, getattr(response, "encoding", None))
     return str(body or "")

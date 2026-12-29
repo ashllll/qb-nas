@@ -276,8 +276,6 @@ class HarvestPipeline:
         index_to_hash = {i: item.hash for i, item in enumerate(claimed_items)}
         classify_input = [{"index": i, "name": item.name} for i, item in enumerate(claimed_items)]
         claimed_hashes = [item.hash for item in claimed_items]
-
-        await self._bus.emit(Event(EventType.CLASSIFY_START, {"count": len(claimed_items)}))
         collected: dict[int, dict] = {}
 
         def on_result(index: int, result: dict):
@@ -288,18 +286,20 @@ class HarvestPipeline:
                 collected[index] = result
 
         try:
+            await self._bus.emit(Event(EventType.CLASSIFY_START, {"count": len(claimed_items)}))
             await self._classifier.classify_stream_batch(classify_input, on_result=on_result)
         except (Exception, asyncio.CancelledError) as exc:
             is_cancel = isinstance(exc, asyncio.CancelledError)
             err_msg = "分类任务被取消" if is_cancel else str(exc)
             if is_cancel:
-                log.warning("classify_stream_batch 被取消，安全回滚 %d 条", len(claimed_hashes))
+                log.warning("分类阶段被取消，安全回滚 %d 条", len(claimed_hashes))
             else:
-                log.exception("classify_stream_batch 失败，安全回滚 %d 条", len(claimed_hashes))
+                log.exception("分类阶段失败，安全回滚 %d 条", len(claimed_hashes))
             await asyncio.shield(self._classification.failed_many(claimed_hashes, err_msg))
             raise
 
         pairs = [(index_to_hash[idx], res) for idx, res in collected.items()]
+        missing_hashes = [item.hash for i, item in enumerate(claimed_items) if i not in collected]
         if pairs:
             try:
                 await self._classification.classified_many(pairs)
@@ -307,15 +307,16 @@ class HarvestPipeline:
                 is_cancel = isinstance(exc, asyncio.CancelledError)
                 err_msg = "分类保存被取消" if is_cancel else str(exc)
                 log.error("classified_many 失败: %s", err_msg)
-                await asyncio.shield(
-                    self._classification.failed_many([h for h, _ in pairs], err_msg)
-                )
+                # 同时回滚 pairs 与 missing_hashes（全部未落盘的 claimed_hashes）
+                await asyncio.shield(self._classification.failed_many(claimed_hashes, err_msg))
                 if is_cancel:
                     raise
+                missing_hashes = []
 
-        missing_hashes = [item.hash for i, item in enumerate(claimed_items) if i not in collected]
         if missing_hashes:
-            await self._classification.failed_many(missing_hashes, "分类器未返回结果")
+            await asyncio.shield(
+                self._classification.failed_many(missing_hashes, "分类器未返回结果")
+            )
         await self._bus.emit(Event(EventType.CLASSIFY_ALL_DONE, {}))
 
     async def _download_items(self, hashes: List[str], concurrency: int = 3):

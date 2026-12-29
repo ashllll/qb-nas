@@ -11,6 +11,7 @@ public enum StatusReport {
         let online: Bool
         let key_configured: Bool
         let key_rejected: Bool
+        let access_denied: Bool
         let key_source: String
         let queue_count: Int
         let tracked_job_count: Int
@@ -49,6 +50,7 @@ public enum StatusReport {
             online: snapshot.online,
             key_configured: snapshot.keyConfigured,
             key_rejected: snapshot.keyRejected,
+            access_denied: snapshot.accessDenied,
             key_source: snapshot.keySourceDescription,
             queue_count: snapshot.queueCount,
             tracked_job_count: snapshot.trackedJobCount,

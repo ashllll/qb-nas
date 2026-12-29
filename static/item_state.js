@@ -18,9 +18,16 @@
   }
 
   function parseVersion(value) {
-    if (typeof value === "boolean" || value === null || value === "") return 0;
-    const num = Number(value);
-    return Number.isInteger(num) && num > 0 ? num : 0;
+    if (typeof value === "number") {
+      return Number.isInteger(value) && value >= 0 ? value : -1;
+    }
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return -1;
+      const num = Number(trimmed);
+      return Number.isInteger(num) && num >= 0 ? num : -1;
+    }
+    return -1;
   }
 
   const MAX_TOMBSTONES = 1000;
@@ -129,8 +136,9 @@
     }
 
     /* 服务端分页视图更新：仅替换当前页可见数据，绝不清空跨页勾选集合与版本表；
-       若在途 WS 已推送更新版本（seenAt 拒绝旧快照），保留内存中的较新条目不丢失。 */
-    setPage(items = []) {
+       若在途 WS 已推送更新版本（seenAt/seenVersion 拒绝旧快照），保留内存中的较新条目不丢失；
+       可选 preserveHashes 用于全量视图下保留在途期间 WS 新到达且尚未进入旧快照的条目。 */
+    setPage(items = [], { preserveHashes = null } = {}) {
       const prevItems = new Map(this.items);
       this.items.clear();
       this._searchText.clear();
@@ -140,6 +148,18 @@
         if (!this.upsert(item)) {
           const prev = prevItems.get(item.hash);
           if (prev && !this.removedAt.has(item.hash)) {
+            this.items.set(prev.hash, prev);
+            this._indexItem(prev);
+          }
+        }
+      }
+      if (preserveHashes) {
+        for (const hash of preserveHashes) {
+          if (!hash || this.items.has(hash) || this.removedAt.has(hash)) {
+            continue;
+          }
+          const prev = prevItems.get(hash);
+          if (prev) {
             this.items.set(prev.hash, prev);
             this._indexItem(prev);
           }
@@ -158,10 +178,10 @@
         this.removedAt.delete(key);
       }
       const incomingVer = parseVersion(item.version);
-      const prevVer = this.seenVersion.get(key) || 0;
+      const prevVer = this.seenVersion.get(key) ?? -1;
       const prevTs = this.seenAt.get(key);
 
-      if (prevVer > 0 && incomingVer > 0) {
+      if (prevVer >= 0 && incomingVer >= 0) {
         if (incomingVer < prevVer) return false;
         if (
           incomingVer === prevVer &&
@@ -183,14 +203,19 @@
       }
 
       if (Number.isFinite(incomingTs)) {
+        const versionAdvanced =
+          incomingVer >= 0 && prevVer >= 0 && incomingVer > prevVer;
         const nextTs =
-          incomingVer > prevVer || !Number.isFinite(prevTs)
+          versionAdvanced || !Number.isFinite(prevTs)
             ? incomingTs
             : Math.max(prevTs, incomingTs);
         this.seenAt.set(key, nextTs);
       }
-      if (incomingVer > 0) {
-        this.seenVersion.set(key, Math.max(prevVer, incomingVer));
+      if (incomingVer >= 0) {
+        this.seenVersion.set(
+          key,
+          prevVer >= 0 ? Math.max(prevVer, incomingVer) : incomingVer
+        );
       }
       this.items.set(key, item);
       this._indexItem(item);
@@ -211,18 +236,23 @@
       if (!msg || !msg.hash) return;
       const key = msg.hash;
       const incomingVer = parseVersion(msg.version);
-      const prevVer = this.seenVersion.get(key) || 0;
+      const prevVer = this.seenVersion.get(key) ?? -1;
       const incomingTs = this.versionOf(msg);
       const prevTs = this.seenAt.get(key);
       if (Number.isFinite(incomingTs)) {
+        const versionAdvanced =
+          incomingVer >= 0 && prevVer >= 0 && incomingVer > prevVer;
         const nextTs =
-          incomingVer > prevVer || !Number.isFinite(prevTs)
+          versionAdvanced || !Number.isFinite(prevTs)
             ? incomingTs
             : Math.max(prevTs, incomingTs);
         this.seenAt.set(key, nextTs);
       }
-      if (incomingVer > 0) {
-        this.seenVersion.set(key, Math.max(prevVer, incomingVer));
+      if (incomingVer >= 0) {
+        this.seenVersion.set(
+          key,
+          prevVer >= 0 ? Math.max(prevVer, incomingVer) : incomingVer
+        );
       }
       if (
         this.seenAt.size > MAX_SEEN_AT ||
@@ -241,15 +271,11 @@
         if (!Number.isFinite(incomingTs) || incomingTs <= removed) return true;
       }
       const incomingVer = parseVersion(msg.version);
-      const prevVer = this.seenVersion.get(key) || 0;
+      const prevVer = this.seenVersion.get(key) ?? -1;
       const prevTs = this.seenAt.get(key);
-      if (incomingVer > 0 && prevVer > 0) {
+      if (incomingVer >= 0 && prevVer >= 0) {
         if (incomingVer < prevVer) return true;
-        if (incomingVer > prevVer) {
-          this.seenVersion.set(key, incomingVer);
-          if (Number.isFinite(incomingTs)) this.seenAt.set(key, incomingTs);
-          return false;
-        }
+        if (incomingVer > prevVer) return false;
       }
       return (
         Number.isFinite(prevTs) &&

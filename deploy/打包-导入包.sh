@@ -16,7 +16,13 @@ OUT="${QB_NAS_PACK_OUT:-$SELF_DIR/导入包}"
 BIND_IP="${QB_NAS_BIND_IP:-192.168.20.193}"
 HOST_PORT="${QB_NAS_PORT:-8899}"
 PLATFORM="${QB_NAS_DOCKER_PLATFORM:-linux/amd64}"
-PYPI_INDEX="${PYPI_INDEX:-${QB_NAS_PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}}"
+if [ -n "${PYPI_INDEX+x}" ]; then
+  :
+elif [ -n "${QB_NAS_PYPI_INDEX+x}" ]; then
+  PYPI_INDEX="$QB_NAS_PYPI_INDEX"
+else
+  PYPI_INDEX="https://mirrors.aliyun.com/pypi/simple/"
+fi
 STAMP=$(date +%Y%m%d-%H%M)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/qb-nas-import.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -27,6 +33,17 @@ case "$BIND_IP" in
     exit 1
     ;;
 esac
+
+case "$HOST_PORT" in
+  ''|*[!0-9]*)
+    echo "✗ 非法的 QB_NAS_PORT：${HOST_PORT:-空}（必须为 1–65535 整数）" >&2
+    exit 1
+    ;;
+esac
+if [ "$HOST_PORT" -lt 1 ] || [ "$HOST_PORT" -gt 65535 ]; then
+  echo "✗ QB_NAS_PORT 超出范围：${HOST_PORT}（必须为 1–65535 整数）" >&2
+  exit 1
+fi
 
 B="$WORK/qb-nas"
 mkdir -p "$B/app" "$B/config" "$B/data" "$B/logs" "$B/backup" "$B/venv"
@@ -99,7 +116,10 @@ cat > "$B/导入说明.md" <<'DOC'
 
 1. 把这个目录整个放到 NAS 的 **存储空间 3**：
    `/vol3/1000/qb-nas/`（`app/`、`config/`、`data/`、`logs/`、`compose.yaml` 都在这一层）。
-2. 复制 `config/.env.template` 为 `config/.env`，`chmod 600`，属主 llll(1000:1001)；
+2. 复制 `config/.env.template` 为 `config/.env`，`chmod 600`；并修正持久目录属主与容器运行用户（`1000:1001`）一致：
+   ```bash
+   sudo chown -R 1000:1001 /vol3/1000/qb-nas/config /vol3/1000/qb-nas/data /vol3/1000/qb-nas/logs /vol3/1000/qb-nas/venv
+   ```
    把 `API_KEY=` 填成一个随机串（24 位以上），`ARIA2_SECRET=` 填 aria2bridge 的 RPC 密钥。
    **如果 `/vol3/1000/qb-nas/config/.env` 已经存在，直接用现有的，不要覆盖。**
 3. 打开 fnOS 的 Docker 管理界面：

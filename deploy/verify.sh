@@ -76,7 +76,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "$BASE_URL/" 2>/dev/n
 KEY=$(read_env_key API_KEY)
 if [ -n "$KEY" ]; then
   auth_valid=$(curl -fsS --max-time 5 -H "X-API-Key: $KEY" "$BASE_URL/api/auth" 2>/dev/null || true)
-  if printf '%s' "$auth_valid" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d.get("mode"); k=d.get("key"); ok=d.get("write") is True and ((m=="trusted" and k=="not_required") or (m=="strict" and k=="valid")); sys.exit(0 if ok else 1)' 2>/dev/null; then
+  if printf '%s' "$auth_valid" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d.get("mode"); k=d.get("key"); ok=d.get("write") is True and ((m=="trusted" and k in ("valid","not_required")) or (m=="strict" and k=="valid")); sys.exit(0 if ok else 1)' 2>/dev/null; then
     ok "GET /api/auth（带 X-API-Key）返回 write=true（mode/key 契约匹配）"
   else
     bad "GET /api/auth（带 X-API-Key）校验失败：$auth_valid"

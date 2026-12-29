@@ -89,6 +89,7 @@ class QBitSyncLoop:
         self._wake_event = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
+        self._client_gen: int = 0
         self._downloads = downloads or DownloadTransitions(store=store, bus=bus)
         self._sync_cursor: str | None = None
         self._removed_pending: set[str] = set()
@@ -121,12 +122,16 @@ class QBitSyncLoop:
             except asyncio.CancelledError:
                 pass
 
+    def _is_stale_client(self, qbit: Aria2BridgeClient, gen: int) -> bool:
+        return self._client_gen != gen or self._qbit is not qbit
+
     async def replace_qbit_client(self, new_qbit: Aria2BridgeClient) -> None:
-        """热替换客户端后重置跨端点游标与退避计数并立刻唤醒下一轮。"""
+        """热替换客户端后递增代际号、重置跨端点游标与退避计数并立刻唤醒下一轮。"""
         async with self._lock:
+            self._client_gen += 1
             self._qbit = new_qbit
             self._sync_cursor = None
-            self._removed_pending.clear()
+            self._removed_pending = set()
             self._last_active_hashes = None
             self._backoff.record_success()
             self._wake_event.set()
@@ -172,6 +177,7 @@ class QBitSyncLoop:
 
             async with self._lock:
                 qbit = self._qbit
+                gen = self._client_gen
             store = self._store
             if qbit is None:
                 log.warning("下载中心同步跳过：下载器客户端为 None（可能尚未配置）")
@@ -181,39 +187,51 @@ class QBitSyncLoop:
                 continue
 
             try:
-                await self._sync_round(qbit, store)
+                await self._sync_round(qbit, store, gen)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                if qbit is self._qbit:
+                if not self._is_stale_client(qbit, gen):
                     self._backoff.record_failure()
                 log.exception("qB 状态同步轮次失败，按指数退避继续")
             else:
-                if qbit is self._qbit:
+                if not self._is_stale_client(qbit, gen):
                     self._backoff.record_success()
 
-    async def _sync_round(self, qbit: Aria2BridgeClient, store: ItemStore) -> None:
+    async def _sync_round(
+        self, qbit: Aria2BridgeClient, store: ItemStore, gen: int | None = None
+    ) -> None:
+        round_gen = self._client_gen if gen is None else gen
+        active_hashes = self._last_active_hashes
         poll_fn = qbit.poll_torrent_snapshot_with_removed
         try:
             accepts_filter = "active_hashes" in inspect.signature(poll_fn).parameters
         except (TypeError, ValueError):
             accepts_filter = False
         if accepts_filter:
-            snapshot, removed_hashes = await poll_fn(active_hashes=self._last_active_hashes)
+            snapshot, removed_hashes = await poll_fn(active_hashes=active_hashes)
         else:
             snapshot, removed_hashes = await poll_fn()
-        self._removed_pending.update(str(hash_key).lower() for hash_key in removed_hashes)
+        if self._is_stale_client(qbit, round_gen):
+            return
+
+        removed_pending = self._removed_pending
+        removed_pending.update(str(hash_key).lower() for hash_key in removed_hashes)
+        cursor_before = self._sync_cursor
 
         tracked_items = await store.list_for_sync(
-            after_hash=self._sync_cursor,
+            after_hash=cursor_before,
             limit=_SYNC_PAGE_SIZE,
         )
+        if self._is_stale_client(qbit, round_gen):
+            return
+
         if not tracked_items:
             self._sync_cursor = None
-            self._removed_pending.clear()
+            removed_pending.clear()
             self._last_active_hashes = set()
             return
-        if self._sync_cursor is None and len(tracked_items) < _SYNC_PAGE_SIZE:
+        if cursor_before is None and len(tracked_items) < _SYNC_PAGE_SIZE:
             self._last_active_hashes = {item.hash.lower() for item in tracked_items}
         else:
             self._last_active_hashes = None
@@ -221,7 +239,14 @@ class QBitSyncLoop:
         progress = _ReconcileProgress()
         try:
             await asyncio.wait_for(
-                self._reconcile_batch(tracked_items, snapshot, self._removed_pending, progress),
+                self._reconcile_batch(
+                    tracked_items,
+                    snapshot,
+                    removed_pending,
+                    progress,
+                    qbit=qbit,
+                    gen=round_gen,
+                ),
                 timeout=60.0,
             )
         except asyncio.TimeoutError:
@@ -232,15 +257,16 @@ class QBitSyncLoop:
                 remaining,
             )
         finally:
-            page_exhausted = progress.processed >= len(tracked_items)
-            self._sync_cursor = (
-                progress.last_hash
-                if progress.last_hash is not None
-                and (not page_exhausted or len(tracked_items) >= _SYNC_PAGE_SIZE)
-                else None
-            )
-            if self._sync_cursor is None:
-                self._removed_pending.clear()
+            if not self._is_stale_client(qbit, round_gen):
+                page_exhausted = progress.processed >= len(tracked_items)
+                self._sync_cursor = (
+                    progress.last_hash
+                    if progress.last_hash is not None
+                    and (not page_exhausted or len(tracked_items) >= _SYNC_PAGE_SIZE)
+                    else None
+                )
+                if self._sync_cursor is None:
+                    removed_pending.clear()
 
     async def _reconcile_batch(
         self,
@@ -248,10 +274,15 @@ class QBitSyncLoop:
         snapshot: dict,
         removed_hashes: set[str],
         progress: _ReconcileProgress | None = None,
+        *,
+        qbit: Aria2BridgeClient | None = None,
+        gen: int | None = None,
     ):
-        """批量对账 tracked items，先在内存跳过无变化项，每次写后检查 stop 信号。"""
+        """批量对账 tracked items，每次写前后检查 stop 与客户端代际号防止旧端点串写。"""
         for item in tracked_items:
             if self._stop_event.is_set():
+                break
+            if qbit is not None and gen is not None and self._is_stale_client(qbit, gen):
                 break
 
             hash_key = item.hash
@@ -270,6 +301,9 @@ class QBitSyncLoop:
                 handled = True
             except Exception as e:
                 log.error("reconcile_download_snapshot 失败 for %s: %s", hash_key, e)
+
+            if qbit is not None and gen is not None and self._is_stale_client(qbit, gen):
+                break
             if handled and is_removed:
                 removed_hashes.discard(lower_h)
 

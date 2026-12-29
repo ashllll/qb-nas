@@ -156,7 +156,7 @@ class QBitRuntime:
 
         try:
             await asyncio.to_thread(persist, candidate)
-        except (OSError, asyncio.CancelledError):
+        except BaseException:
             await new_qbit.close()
             raise
 
@@ -170,7 +170,7 @@ class QBitRuntime:
                 try:
                     await asyncio.to_thread(persist, old_config)
                     commit(old_config)
-                except OSError:
+                except (OSError, ValueError):
                     log.exception("热替换失败后回滚下载器配置持久化失败")
             if isinstance(exc, (RuntimeError, asyncio.CancelledError)):
                 raise

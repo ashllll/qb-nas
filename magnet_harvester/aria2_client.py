@@ -9,7 +9,7 @@ import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -36,11 +36,26 @@ _MISSING_GID_CONCURRENCY = 6
 
 
 class Aria2RPCError(RuntimeError):
-    """服务器明确返回的 JSON-RPC 错误，保留 error code 以便与网络中断区分。"""
+    """服务器明确返回的 JSON-RPC 错误，保留 error code 与 HTTP 状态码以便与网络中断区分。"""
 
-    def __init__(self, message: str, *, code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.http_status = http_status
+
+
+class Aria2AuthError(RuntimeError):
+    """桥接返回 HTTP 401/403 鉴权拒绝（非 JSON-RPC 错误体），请求未执行。"""
+
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class Aria2NotSentError(RuntimeError):
@@ -48,7 +63,7 @@ class Aria2NotSentError(RuntimeError):
 
 
 def _extract_unique_btih(magnet: str) -> str | None:
-    """严格提取磁力中的唯一合法 btih（按 RFC 3986 切分 query，不静默截断）。"""
+    """严格提取磁力中的唯一合法 btih（按 RFC 3986 切分并单次 unquote，不静默截断）。"""
     if not magnet or not magnet.lower().startswith("magnet:?"):
         return None
     query = urlsplit(magnet).query
@@ -57,8 +72,14 @@ def _extract_unique_btih(magnet: str) -> str | None:
         if not part:
             continue
         k, sep, v = part.partition("=")
-        if sep and k.lower() == "xt" and v.lower().startswith("urn:btih:"):
-            hashes.add(normalize_infohash(v[9:]))
+        if not sep:
+            continue
+        key = (unquote(k) if "%" in k else k).strip().lower()
+        if key != "xt":
+            continue
+        val = (unquote(v) if "%" in v else v).strip()
+        if val.lower().startswith("urn:btih:"):
+            hashes.add(normalize_infohash(val[9:]))
     if len(hashes) != 1 or None in hashes:
         return None
     h = hashes.pop()
@@ -154,15 +175,18 @@ class Aria2BridgeClient:
                     "params": [f"token:{self.config.secret}", *(params or [])],
                 },
             )
-            response.raise_for_status()
-            payload = response.json()
+            payload: Any = None
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+
             if (
-                not isinstance(payload, dict)
-                or payload.get("jsonrpc") != "2.0"
-                or payload.get("id") != request_id
+                isinstance(payload, dict)
+                and payload.get("jsonrpc") == "2.0"
+                and payload.get("id") in (request_id, None)
+                and "error" in payload
             ):
-                raise ValueError("无效的 JSON-RPC 响应")
-            if "error" in payload:
                 error = payload["error"]
                 if isinstance(error, dict):
                     code = error.get("code")
@@ -172,8 +196,25 @@ class Aria2BridgeClient:
                     message = error
                 raise Aria2RPCError(
                     self._safe_error(message),
-                    code=int(code) if isinstance(code, int) else None,
+                    code=int(code)
+                    if isinstance(code, int) and not isinstance(code, bool)
+                    else None,
+                    http_status=response.status_code,
                 )
+
+            if response.status_code in (401, 403):
+                raise Aria2AuthError(
+                    f"fnOS 桥接鉴权失败（HTTP {response.status_code}）",
+                    status_code=response.status_code,
+                )
+
+            response.raise_for_status()
+            if (
+                not isinstance(payload, dict)
+                or payload.get("jsonrpc") != "2.0"
+                or payload.get("id") != request_id
+            ):
+                raise ValueError("无效的 JSON-RPC 响应")
             if "result" not in payload:
                 raise ValueError("JSON-RPC 响应缺少 result")
             return payload["result"]
@@ -189,10 +230,12 @@ class Aria2BridgeClient:
 
     @staticmethod
     def _is_pre_submit_auth_rejection(exc: BaseException) -> bool:
-        if isinstance(exc, Aria2NotSentError):
+        if isinstance(exc, (Aria2NotSentError, Aria2AuthError)):
             return True
         if isinstance(exc, Aria2RPCError):
-            return exc.code == _AUTH_REJECT_CODE or str(exc) == "Token 验证失败"
+            if exc.http_status in (401, 403):
+                return True
+            return exc.code == _AUTH_REJECT_CODE or str(exc) in {"Token 验证失败", "Unauthorized"}
         return False
 
     async def ping(self) -> bool:
@@ -325,13 +368,19 @@ class Aria2BridgeClient:
             relative = raw_relative
         return _resolve_relative_save_path(base, relative)
 
-    async def _try_backfill_pending_gid(self, hash_key: str) -> str | None:
-        """若桥接任务列表返回匹配 infoHash，安全回填缺失的 gid；查不到绝不自动重发。"""
+    async def _try_backfill_pending_gid(
+        self, hash_key: str, *, raise_on_error: bool = False
+    ) -> str | None:
+        """若桥接任务列表返回匹配 infoHash 的非 removed 任务，安全回填缺失的 gid；查不到绝不自动重发。"""
         try:
             tasks = await self._collect_remote_tasks(needed_gids=None)
         except Exception:
+            if raise_on_error:
+                raise
             return None
         for gid, task in tasks.items():
+            if str(task.get("status") or "").lower() == "removed":
+                continue
             info_hash = normalize_infohash(str(task.get("infoHash") or ""))
             if (
                 info_hash
@@ -361,7 +410,7 @@ class Aria2BridgeClient:
             )
             if not rows or rows[0][0] is not None:
                 return False
-            recovered_gid = await self._try_backfill_pending_gid(norm_lower)
+            recovered_gid = await self._try_backfill_pending_gid(norm_lower, raise_on_error=True)
             if recovered_gid:
                 return False
             matched = await self._write_query(

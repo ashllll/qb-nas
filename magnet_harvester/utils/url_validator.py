@@ -96,10 +96,21 @@ def _is_noncanonical_ipv4_literal(host: str) -> bool:
         return False
 
 
+_UNICODE_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
 def _validate_hostname(hostname: str | None, allow_fake_ip: bool = False) -> None:
     if not hostname:
         raise URLValidationError("URL has no hostname")
-    normalized = hostname.rstrip(".").lower()
+    stripped = hostname.translate(_UNICODE_DOTS).rstrip(".")
+    if not stripped:
+        raise URLValidationError("URL has no hostname")
+    if not stripped.isascii():
+        try:
+            stripped = stripped.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise URLValidationError("URL hostname is invalid IDNA") from exc
+    normalized = stripped.rstrip(".").lower()
     if not normalized:
         raise URLValidationError("URL has no hostname")
     if normalized == "localhost" or normalized.endswith(".localhost"):

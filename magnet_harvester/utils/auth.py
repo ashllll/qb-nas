@@ -395,7 +395,7 @@ def host_block_payload() -> dict[str, str]:
     return {
         "detail": "这个地址不在 NAS 允许访问的主机名列表里",
         "code": "untrusted_host",
-        "hint": "用 NAS 的局域网 IP（如 http://192.168.20.193:8899）打开；"
+        "hint": "用 NAS 的局域网地址（如 http://NAS:8899）打开；"
         "如果是通过域名/反向代理访问，把这个域名加进 NAS config/.env 的 TRUSTED_HOSTS。",
     }
 

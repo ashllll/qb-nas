@@ -1426,7 +1426,7 @@ svg {
     margin: 0;
     border: 0;
     border-radius: 0;
-    grid-template: 58px minmax(0, 1fr) 54px / 1fr;
+    grid-template: 58px minmax(0, 1fr) auto / 1fr;
   }
   .titlebar {
     grid-column: 1;
@@ -1491,6 +1491,7 @@ svg {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: 4px;
+    min-height: calc(54px + env(safe-area-inset-bottom));
     padding: 6px max(8px, env(safe-area-inset-right))
       calc(6px + env(safe-area-inset-bottom))
       max(8px, env(safe-area-inset-left));

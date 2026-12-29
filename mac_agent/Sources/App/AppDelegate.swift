@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 #if canImport(QBNASCore)
 import QBNASCore
@@ -127,6 +128,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func drainBeforeImmediateExit() async {
+        readyToTerminateNow = true
+        client?.invalidate()
+        store?.close()
+        await log?.shutdown()
+        instanceLock.release()
+    }
+
+    private func finishHandoffTermination() async {
+        client?.invalidate()
+        store?.close()
+        await log?.shutdown()
+        instanceLock.release()
+        readyToTerminateNow = true
+        if isDrainingTermination {
+            finishTerminationReply()
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
+
     /// 无竞态移交协议：注册 SMAppService.agent 前先停止 AgentCore（排空 SQLite 与在途任务）再释放 flock；
     /// 若注册后 status == .enabled 则立即退出交由 launchd 托管唯一实例；
     /// 否则重新加锁并按需恢复 AgentCore，在需要用户批准时打开登录项设置。
@@ -143,11 +165,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let status = try LaunchAgent.register()
             if status == .enabled {
                 log.info("登录项已启用，交由 launchd 托管唯一实例")
-                readyToTerminateNow = true
+                await drainBeforeImmediateExit()
                 exit(0)
             }
             guard await instanceLock.acquireAsync(retryFor: 1.0) else {
-                readyToTerminateNow = true
+                await drainBeforeImmediateExit()
                 exit(0)
             }
             if restartCoreIfKept, let activeCore = core {
@@ -168,7 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             log.warn("注册登录项失败：\(error.localizedDescription)")
             guard await instanceLock.acquireAsync(retryFor: 1.0) else {
-                readyToTerminateNow = true
+                await drainBeforeImmediateExit()
                 exit(0)
             }
             if restartCoreIfKept, let activeCore = core {
@@ -543,12 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             if let handoffFailure {
                                 self.log.warn("启动已安装副本失败：\(handoffFailure)")
                                 guard await self.instanceLock.acquireAsync(retryFor: 1.0) else {
-                                    self.readyToTerminateNow = true
-                                    if self.isDrainingTermination {
-                                        self.finishTerminationReply()
-                                    } else {
-                                        NSApp.terminate(nil)
-                                    }
+                                    await self.finishHandoffTermination()
                                     return
                                 }
                                 await activeCore.start()
@@ -557,12 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     message: "已安装到「应用程序」，但自动启动独立新进程失败，请手动打开。错误：\(handoffFailure)"
                                 )
                             } else {
-                                self.readyToTerminateNow = true
-                                if self.isDrainingTermination {
-                                    self.finishTerminationReply()
-                                } else {
-                                    NSApp.terminate(nil)
-                                }
+                                await self.finishHandoffTermination()
                             }
                         }
                     }
@@ -621,15 +633,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isUninstalling = true
-                await activeCore.stop()
+                signal(SIGTERM, SIG_IGN)
+                await activeCore.shutdown()
                 self.client?.invalidate()
                 self.store?.close()
                 await self.log?.shutdown()
                 self.instanceLock.release()
-                Installer.uninstallCore()
+                Installer.uninstallCore(unregisterLaunchAgent: false)
                 if shouldRecycle {
                     NSWorkspace.shared.recycle([bundleToRecycle]) { _, _ in
                         Task { @MainActor [weak self] in
+                            LaunchAgent.unregister()
                             guard let self else {
                                 NSApp.terminate(nil)
                                 return
@@ -638,6 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                     }
                 } else {
+                    LaunchAgent.unregister()
                     self.finishUninstallExit()
                 }
             }

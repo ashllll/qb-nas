@@ -316,8 +316,12 @@ step "2/8 落地代码与目录"
 chmod 700 "$PREFIX" 2>/dev/null || true
 if [ -d "$APP" ]; then
   PRE_UPGRADE_APP="$RUN/pre-upgrade-app.$$"
-  if ! cp -al "$APP" "$PRE_UPGRADE_APP" 2>/dev/null && ! cp -a "$APP" "$PRE_UPGRADE_APP" 2>/dev/null; then
-    PRE_UPGRADE_APP=""
+  if ! cp -al "$APP" "$PRE_UPGRADE_APP" 2>/dev/null; then
+    rm -rf "$PRE_UPGRADE_APP"
+    if ! cp -a "$APP" "$PRE_UPGRADE_APP" 2>/dev/null; then
+      rm -rf "$PRE_UPGRADE_APP"
+      PRE_UPGRADE_APP=""
+    fi
   fi
 fi
 mkdir -p "$APP" "$CONFIG_DIR" "$DATA" "$LOGS" "$RUN" "$PREFIX/backup" "$PREFIX/venv"
@@ -391,7 +395,7 @@ old_line() {
   local key=$1 candidate match
   for candidate in "$ENV_FILE" "$LEGACY_DATA_ENV" "$LEGACY_ENV"; do
     [ -f "$candidate" ] || continue
-    match=$(grep -E "^${key}=" "$candidate" 2>/dev/null | tail -n 1 || true)
+    match=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$candidate" 2>/dev/null | tail -n 1 || true)
     if [ -n "$match" ]; then
       printf '%s\n' "$match"
       return 0
@@ -489,16 +493,15 @@ ENV_HEAD
     EXTRA_KEYS=1
     if [ "$key" = "TRUSTED_PROXY_IPS" ]; then
       old_proxy_val=$(old_value TRUSTED_PROXY_IPS)
-      case "$old_proxy_val" in
-        '*'|'0.0.0.0/0'|'::/0'|'::ffff:0:0/96')
-          warn "旧配置 TRUSTED_PROXY_IPS=${old_proxy_val} 不安全，升级已自动清空；如需反代请改为内网 IP/网段"
-          printf 'TRUSTED_PROXY_IPS=\n'
-          continue
-          ;;
-      esac
+      sanitized_proxy_val=""
+      if ! sanitized_proxy_val=$(python3 "$SELF_DIR/lib_env.py" sanitize-trusted-proxies "$old_proxy_val"); then
+        warn "旧配置 TRUSTED_PROXY_IPS=${old_proxy_val} 包含不安全或非法条目，升级已自动清洗为：${sanitized_proxy_val:-（空）}"
+        python3 "$SELF_DIR/lib_env.py" format TRUSTED_PROXY_IPS "$sanitized_proxy_val"
+        continue
+      fi
     fi
     old_line "$key"
-  done < <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "$OLD_ENV" 2>/dev/null | tr -d '=' | awk '!seen[$0]++')
+  done < <(python3 "$SELF_DIR/lib_env.py" list-keys "$OLD_ENV" 2>/dev/null || true)
 } > "$NEW_ENV"
 umask 022
 chmod 600 "$NEW_ENV"
@@ -609,14 +612,39 @@ clear_upgrade_backups() {
   PRE_UPGRADE_KEY=""
 }
 
+compose_health_base() {
+  local compose_file=$1
+  [ -f "$compose_file" ] || return 1
+  python3 -c '
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+m = re.search(r"^\s*-\s*[\"\x27]?([0-9.]+):([0-9]+):8899[\"\x27]?\s*$", text, re.M)
+if m:
+    ip, port = m.group(1), m.group(2)
+    host = "127.0.0.1" if ip == "0.0.0.0" else ip
+    print(f"http://{host}:{port}")
+    sys.exit(0)
+m2 = re.search(r"^\s*-\s*[\"\x27]?([0-9]+):8899[\"\x27]?\s*$", text, re.M)
+if m2:
+    print(f"http://127.0.0.1:{m2.group(1)}")
+    sys.exit(0)
+sys.exit(1)
+' "$compose_file" 2>/dev/null
+}
+
 rollback_upgrade() {
   local reason=$1
+  local mode=${2:-full}
   if [ -z "$PRE_UPGRADE_APP" ] && [ -z "$PRE_UPGRADE_ENV" ] \
     && [ -z "$PRE_UPGRADE_KEY" ] && [ -z "$PRE_UPGRADE_COMPOSE" ] \
-    && [ -z "$OLD_IMAGE_ID" ]; then
+    && { [ "$mode" = "files-only" ] || [ -z "$OLD_IMAGE_ID" ]; }; then
     return 1
   fi
-  warn "${reason}：尝试成套回滚升级前的代码、配置、compose 与镜像${OLD_IMAGE_ID:+（${OLD_IMAGE_ID:7:12}）}"
+  if [ "$mode" = "files-only" ]; then
+    warn "${reason}：仅回滚升级前的代码、配置与 compose（保留仍在服务的旧容器）"
+  else
+    warn "${reason}：尝试成套回滚升级前的代码、配置、compose 与镜像${OLD_IMAGE_ID:+（${OLD_IMAGE_ID:7:12}）}"
+  fi
   if [ -n "$PRE_UPGRADE_APP" ] && [ -d "$PRE_UPGRADE_APP" ]; then
     rm -rf "$APP" 2>/dev/null || true
     mv -f "$PRE_UPGRADE_APP" "$APP" 2>/dev/null || cp -a "$PRE_UPGRADE_APP" "$APP" 2>/dev/null || true
@@ -634,13 +662,25 @@ rollback_upgrade() {
     cp -p "$PRE_UPGRADE_COMPOSE" "$COMPOSE" 2>/dev/null || true
     chmod 640 "$COMPOSE" 2>/dev/null || true
   fi
+  if [ "$mode" = "files-only" ]; then
+    info "已恢复升级前的代码、配置与 compose（旧容器未重启）"
+    return 0
+  fi
   if [ -n "$OLD_IMAGE_ID" ] && [ -f "$COMPOSE" ]; then
-    local rolled=0
+    local rolled=0 rollback_base rollback_health_url rollback_v1_url
+    rollback_base=$(compose_health_base "$COMPOSE" || true)
+    if [ -n "$rollback_base" ]; then
+      rollback_health_url="${rollback_base}/api/health"
+      rollback_v1_url="${rollback_base}/api/v1/health"
+    else
+      rollback_health_url="$HEALTH_URL"
+      rollback_v1_url="http://${URL_HOST}:${HOST_PORT}/api/v1/health"
+    fi
     if docker tag "$OLD_IMAGE_ID" "$IMAGE" >>"$RUN/rollback.log" 2>&1 \
       && docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --force-recreate >>"$RUN/rollback.log" 2>&1; then
       for _ in $(seq 1 60); do
-        if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1 \
-          || curl -fsS --max-time 3 "http://$URL_HOST:$HOST_PORT/api/v1/health" >/dev/null 2>&1; then
+        if curl -fsS --max-time 3 "$rollback_health_url" >/dev/null 2>&1 \
+          || curl -fsS --max-time 3 "$rollback_v1_url" >/dev/null 2>&1; then
           rolled=1
           break
         fi
@@ -648,7 +688,7 @@ rollback_upgrade() {
       done
     fi
     if [ "$rolled" = "1" ]; then
-      info "已成套回滚至升级前镜像与配置（${HEALTH_URL} 已恢复）"
+      info "已成套回滚至升级前镜像与配置（${rollback_health_url} 已恢复）"
       return 0
     fi
     warn "回滚也没起来。旧镜像 ID ${OLD_IMAGE_ID} 还在，手动回切：docker tag ${OLD_IMAGE_ID} ${IMAGE} && docker compose -f ${COMPOSE} --project-name ${PROJECT} up -d --force-recreate"
@@ -669,14 +709,14 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
     tail -n 6 "$BUILD_LOG" | sed 's/^/  /'
   else
     tail -n 40 "$BUILD_LOG" | sed 's/^/  /'
-    rollback_upgrade "镜像构建失败" || true
+    rollback_upgrade "镜像构建失败" "files-only" || true
     die "镜像构建失败，完整日志 $BUILD_LOG"
   fi
   if docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --remove-orphans >"$UP_LOG" 2>&1; then
     sed 's/^/  /' "$UP_LOG"
   else
     sed 's/^/  /' "$UP_LOG" >&2
-    rollback_upgrade "容器启动失败" || true
+    rollback_upgrade "容器启动失败" "full" || true
     die "容器启动失败，完整日志 $UP_LOG"
   fi
 else
@@ -699,8 +739,8 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
   if [ "$ok" != "1" ]; then
     printf '\n%s✗ 容器没起来。最近日志：%s\n' "$c_err" "$c_0" >&2
     docker logs --tail 80 "$CONTAINER" 2>&1 | sed 's/^/  /' >&2 || true
-    if rollback_upgrade "新镜像健康检查未通过" && [ -n "$OLD_IMAGE_ID" ]; then
-      die "新镜像健康检查未通过，已回滚到升级前的镜像与配置（${HEALTH_URL} 已恢复）。新版本排查：docker logs ${CONTAINER}（回滚日志 $RUN/rollback.log）"
+    if rollback_upgrade "新镜像健康检查未通过" "full" && [ -n "$OLD_IMAGE_ID" ]; then
+      die "新镜像健康检查未通过，已回滚到升级前的镜像与配置（旧服务已恢复）。新版本排查：docker logs ${CONTAINER}（回滚日志 $RUN/rollback.log）"
     fi
     die "排查：docker logs ${CONTAINER}；构建日志 $RUN/build.log"
   fi

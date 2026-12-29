@@ -42,9 +42,14 @@ _FAST_PRECHECK_RE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _EMBEDDED_QUOTE_TAIL_RE = re.compile(
-    r"""(?:&quot;|&#0*34;|&#x0*22;|&apos;|&#0*39;|&#x0*27;|\\["']).*|\\+$""",
-    re.IGNORECASE | re.DOTALL,
+    r"""(?:&quot;|&#0*34;|&#x0*22;|&apos;|&#0*39;|&#x0*27;|\\["'])(?=[,}\]>;]|$)""",
+    re.IGNORECASE,
 )
+_FOLLOWING_MAGNET_PARAM_RE = re.compile(
+    r"""(?:&(?:amp;)?|\\u0026)(?:xt|dn|tr|xl|kt|ws|as|xs|mt)=""",
+    re.IGNORECASE,
+)
+_NEW_CONTAINER_OR_MAGNET_RE = re.compile(r"""magnet:|[\}\]]""", re.IGNORECASE)
 _MAGNET_COLON_SPACE_RE = re.compile(r"^magnet\s*:\s*\?", re.IGNORECASE)
 _4K_MARKERS = ("2160p", "4k", "uhd")
 
@@ -78,7 +83,23 @@ def _decode_json_escapes(raw: str) -> str:
         .replace("\\u003D", "=")
         .replace("\\u0025", "%")
         .replace("\\/", "/")
+        .replace('\\"', '"')
+        .replace("\\'", "'")
     )
+
+
+def _strip_embedded_quote_tail(s: str) -> str:
+    """仅当引号实体/转义引号构成外层结构边界（紧跟 , } ] > ; 或行尾且后续非同条磁力参数）时截断。"""
+    for match in _EMBEDDED_QUOTE_TAIL_RE.finditer(s):
+        tail = s[match.end() :]
+        if tail:
+            param_m = _FOLLOWING_MAGNET_PARAM_RE.search(tail)
+            if param_m is not None:
+                boundary_m = _NEW_CONTAINER_OR_MAGNET_RE.search(tail, 0, param_m.start())
+                if boundary_m is None:
+                    continue
+        return s[: match.start()].rstrip("\\")
+    return s.rstrip("\\")
 
 
 def _strip_unbalanced_trailing_paren(token: str) -> str:
@@ -90,7 +111,7 @@ def _strip_unbalanced_trailing_paren(token: str) -> str:
 def _clean_raw_magnet(raw: str) -> str:
     s = raw.strip()
     if "&" in s or "\\" in s:
-        s = _EMBEDDED_QUOTE_TAIL_RE.sub("", s)
+        s = _strip_embedded_quote_tail(s)
     if "&" in s and ";" in s:
         s = html.unescape(s)
     if "\\" in s:
@@ -131,7 +152,7 @@ def parse_magnet(raw_raw: str) -> Optional[dict]:
             continue
         key = (urllib.parse.unquote(k) if "%" in k else k).strip().lower()
         if key == "dn" and not dn_raw:
-            dn_raw = urllib.parse.unquote(v) if "%" in v else v
+            dn_raw = urllib.parse.unquote_plus(v) if ("%" in v or "+" in v) else v
         elif key == "xl" and not xl_val:
             xl_val = urllib.parse.unquote(v) if "%" in v else v
         elif key == "size" and not size_val:

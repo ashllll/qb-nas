@@ -81,16 +81,24 @@ public enum Installer {
         }
     }
 
-    /// 纯 Foundation 卸载核心：注销登录项、清理遗留 plist、删除支持目录、钥匙串 Key 与偏好设置。
-    /// 调用方（Sources/App）在退出前负责将 currentBundle 移入废纸篓。
+    /// 纯 Foundation 卸载核心：先清理钥匙串、偏好设置、遗留 plist 与支持目录，最后按需注销登录项。
+    /// 若由 launchd 托管的 UI 进程执行卸载，应传 `unregisterLaunchAgent: false`，
+    /// 待 `NSWorkspace.shared.recycle` 完成后再最后调用 `LaunchAgent.unregister()`，
+    /// 避免提前注销触发 launchd 发送 SIGTERM 中断后续清理与移入废纸篓。
     public static func uninstallCore(
         paths: LaunchAgent.Paths = Installer.paths,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        unregisterLaunchAgent: Bool = true,
+        deleteKeychain: Bool = true
     ) {
-        Keychain.delete()
-        LaunchAgent.unregister()
-        LaunchAgent.cleanupLegacyUserPlist(paths: paths)
+        if deleteKeychain {
+            Keychain.delete()
+        }
         clearUserDefaults(defaults)
+        LaunchAgent.cleanupLegacyUserPlist(paths: paths)
         try? FileManager.default.removeItem(at: paths.supportDir)
+        if unregisterLaunchAgent {
+            LaunchAgent.unregister()
+        }
     }
 }

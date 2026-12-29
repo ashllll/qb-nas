@@ -394,6 +394,39 @@ class JobStore:
             )
         return self._job_from_row(row)
 
+    async def update_if_not_active(self, job_id: str, **fields) -> Optional[CrawlJob]:
+        """单 SQL 原子条件更新：仅当任务不在活跃态（queued / running）时更新，防并发重试竞态。"""
+        await self.ensure_schema()
+        if not fields:
+            return None
+        unknown = [k for k in fields if k not in _JOB_COLUMNS]
+        if unknown:
+            raise ValueError(f"未知的任务字段: {unknown}")
+        params = dict(self._coerce_fields(fields))
+        params["job_id"] = job_id
+        params["updated_at"] = _now()
+        params["active_0"] = JobStatus.queued
+        params["active_1"] = JobStatus.running
+        assignments = ", ".join(
+            f"{name} = :{name}" for name in params if name not in {"job_id", "active_0", "active_1"}
+        )
+        async with self._db.write_tx() as conn:
+            row = (
+                (
+                    await conn.execute(
+                        text(
+                            f"UPDATE crawl_jobs SET {assignments} "
+                            "WHERE job_id = :job_id AND status NOT IN (:active_0, :active_1) "
+                            "RETURNING *"
+                        ),
+                        params,
+                    )
+                )
+                .mappings()
+                .fetchone()
+            )
+        return self._job_from_row(row)
+
     async def list(self, limit: int = 20, status: Optional[str] = None) -> List[CrawlJob]:
         await self.ensure_schema()
         limit = max(0, min(int(limit), 200))

@@ -698,6 +698,52 @@ func runHotKeyRefreshAndConfigGenChecks(hexValue: String, magnetValue: String) {
 }
 runHotKeyRefreshAndConfigGenChecks(hexValue: hex, magnetValue: magnet)
 
+print("== Track D 回归：normalizedBaseURL 拒收 query/fragment、IPv6 prettyAddress、StatusReport access_denied 与延迟注销卸载")
+for badWithQueryOrFrag in [
+    "http://192.168.1.1:8899?token=secret",
+    "https://nas.example.com/base?k=1",
+    "http://192.168.1.1:8899#section",
+    "http://192.168.1.1:8899?",
+    "http://192.168.1.1:8899#",
+    "192.168.1.1:8899?a=b",
+] {
+    check(Settings.normalizedBaseURL(from: badWithQueryOrFrag) == nil, "normalizedBaseURL 拒绝含 query/fragment 地址：\(badWithQueryOrFrag)")
+}
+check(MenuBuilder.prettyAddress("http://[::1]:8899") == "[::1]:8899", "MenuBuilder.prettyAddress 保留 IPv6 方括号与端口", detail: MenuBuilder.prettyAddress("http://[::1]:8899"))
+check(MenuBuilder.prettyAddress("::1") == "[::1]", "MenuBuilder.prettyAddress 裸 IPv6 包方括号", detail: MenuBuilder.prettyAddress("::1"))
+check(MenuBuilder.prettyAddress("[fd00::1]:8899") == "[fd00::1]:8899", "MenuBuilder.prettyAddress ULA IPv6 包方括号", detail: MenuBuilder.prettyAddress("[fd00::1]:8899"))
+
+let deniedReportDir = tempDir("status-access-denied")
+let deniedDefaults = UserDefaults(suiteName: "qbnas-denied-test-\(UUID().uuidString)")!
+let deniedSettings = Settings(
+    defaults: deniedDefaults,
+    environment: ["QBNAS_AGENT_HOME": deniedReportDir.path, "QBNAS_BASE_URL": "http://10.0.0.10:8899"]
+)
+var deniedSnap = AgentSnapshot()
+deniedSnap.baseURL = deniedSettings.baseURLString
+deniedSnap.accessDenied = true
+_ = StatusReport.write(snapshot: deniedSnap, settings: deniedSettings, previousSignature: "")
+let deniedStatusJSON = (try? String(contentsOf: deniedReportDir.appendingPathComponent("status.json"), encoding: .utf8)) ?? ""
+check(deniedStatusJSON.contains("\"access_denied\":true"), "StatusReport 输出 access_denied=true 字段", detail: deniedStatusJSON)
+
+let uninstallHome = tempDir("uninstall-core-deferred")
+let uninstallPaths = LaunchAgent.Paths(home: uninstallHome)
+try? FileManager.default.createDirectory(at: uninstallPaths.supportDir, withIntermediateDirectories: true)
+try? Data("dummy".utf8).write(to: uninstallPaths.supportDir.appendingPathComponent("queue.sqlite"))
+let deferredDefaults = UserDefaults(suiteName: "qbnas-deferred-uninstall-\(UUID().uuidString)")!
+deferredDefaults.set("http://10.0.0.10:8899", forKey: "baseURL")
+deferredDefaults.set(true, forKey: "paused")
+deferredDefaults.set(true, forKey: "didPromptKey")
+Installer.uninstallCore(
+    paths: uninstallPaths,
+    defaults: deferredDefaults,
+    unregisterLaunchAgent: false,
+    deleteKeychain: false
+)
+check(!FileManager.default.fileExists(atPath: uninstallPaths.supportDir.path), "uninstallCore(unregisterLaunchAgent: false) 删除支持目录")
+check(deferredDefaults.string(forKey: "baseURL") == nil && !deferredDefaults.bool(forKey: "paused") && !deferredDefaults.bool(forKey: "didPromptKey"),
+      "uninstallCore(unregisterLaunchAgent: false) 清理 UserDefaults 偏好键")
+
 print("")
 print(failures == 0 ? "通过 \(checks) 项" : "失败 \(failures)/\(checks) 项")
 exit(failures == 0 ? 0 : 1)

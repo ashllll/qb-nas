@@ -166,6 +166,8 @@ public struct Settings: @unchecked Sendable {
               scheme == "http" || scheme == "https",
               components.user == nil,
               components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
               let host = components.host,
               !host.isEmpty else {
             return nil

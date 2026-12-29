@@ -44,7 +44,7 @@ _SYNC_PAGE_SQL = (
 )
 
 _SCHEMA_KEY = "magnet_items"
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 _ASCII_UPPER_TO_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _KNOWN_STATUS_VALUES = frozenset(st.value for st in TaskStatus)
@@ -57,10 +57,10 @@ _ADD_SQL = text(
     """INSERT OR IGNORE INTO magnet_items
     (hash, name, magnet, size, source_url, detail_url, batch_id, source_kind,
      category, save_path, status, progress, torrent_state, error_msg,
-     version, category_locked, created_at, updated_at)
+     version, category_locked, classifying_from_error, created_at, updated_at)
     VALUES (:hash, :name, :magnet, :size, :source_url, :detail_url, :batch_id,
      :source_kind, :category, :save_path, :status, :progress, :torrent_state,
-     :error_msg, :version, :category_locked, :created_at, :updated_at)"""
+     :error_msg, :version, :category_locked, :classifying_from_error, :created_at, :updated_at)"""
 )
 
 _CREATE_TABLE_SQL = """
@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS magnet_items (
     error_msg TEXT,
     version INTEGER NOT NULL DEFAULT 0,
     category_locked INTEGER NOT NULL DEFAULT 0,
+    classifying_from_error INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT '1970-01-01T00:00:00+00:00',
     updated_at TEXT DEFAULT '1970-01-01T00:00:00+00:00'
 )
@@ -133,12 +134,8 @@ def encode_items_cursor(
     if order == "newest":
         payload = {
             "o": "newest",
-            "c": created_at_raw
-            if isinstance(created_at_raw, str) and created_at_raw
-            else iso_utc(item.created_at),
-            "u": updated_at_raw
-            if isinstance(updated_at_raw, str) and updated_at_raw
-            else iso_utc(item.updated_at),
+            "c": created_at_raw if isinstance(created_at_raw, str) else iso_utc(item.created_at),
+            "u": updated_at_raw if isinstance(updated_at_raw, str) else iso_utc(item.updated_at),
             "h": item.hash,
         }
     elif order == "name":
@@ -154,8 +151,10 @@ def _encode_row_cursor(order: str, row: Mapping[str, Any]) -> str | None:
     if not raw_hash:
         return None
     if order == "newest":
-        raw_c = str(row.get("created_at") or "1970-01-01T00:00:00+00:00")
-        raw_u = str(row.get("updated_at") or raw_c)
+        c_val = row.get("created_at")
+        u_val = row.get("updated_at")
+        raw_c = c_val if isinstance(c_val, str) else ("" if c_val is None else str(c_val))
+        raw_u = u_val if isinstance(u_val, str) else ("" if u_val is None else str(u_val))
         return _encode_cursor_payload({"o": "newest", "c": raw_c, "u": raw_u, "h": raw_hash})
     if order == "name":
         raw_n = _name_nocase(str(row.get("name") or ""))
@@ -254,7 +253,7 @@ def _validated_update(item: MagnetItem, fields: dict) -> MagnetItem | None:
         or any(key not in MagnetItem.model_fields for key in fields)
     ):
         return None
-    data = item.model_dump()
+    data = {name: getattr(item, name) for name in MagnetItem.model_fields}
     data.update(fields)
     data["version"] = item.version + 1
     now = utc_now()
@@ -370,6 +369,7 @@ class SQLiteItemStore:
         ("source_kind", "TEXT DEFAULT ''"),
         ("version", "INTEGER NOT NULL DEFAULT 0"),
         ("category_locked", "INTEGER NOT NULL DEFAULT 0"),
+        ("classifying_from_error", "INTEGER NOT NULL DEFAULT 0"),
     )
 
     def __init__(
@@ -561,6 +561,7 @@ class SQLiteItemStore:
             "error_msg": item.error_msg or "",
             "version": int(item.version),
             "category_locked": 1 if item.category_locked else 0,
+            "classifying_from_error": 1 if item.classifying_from_error else 0,
             "created_at": iso_utc(item.created_at),
             "updated_at": iso_utc(item.updated_at),
         }
@@ -592,6 +593,7 @@ class SQLiteItemStore:
                 d["detail_url"] = clean_detail
             d["version"] = int(d.get("version") or 0)
             d["category_locked"] = bool(d.get("category_locked"))
+            d["classifying_from_error"] = bool(d.get("classifying_from_error"))
             for field_name in ("created_at", "updated_at"):
                 parsed = parse_iso_utc(d.get(field_name))
                 if parsed is not None:
@@ -768,13 +770,21 @@ class SQLiteItemStore:
                 return None
             if expected_version is not None and item.version != expected_version:
                 return None
-            new_item = _validated_update(item, fields)
+            effective_fields = dict(fields)
+            if (
+                item.classifying_from_error
+                and "status" in effective_fields
+                and effective_fields["status"] != TaskStatus.classifying
+                and "classifying_from_error" not in effective_fields
+            ):
+                effective_fields["classifying_from_error"] = False
+            new_item = _validated_update(item, effective_fields)
             if new_item is None:
                 return None
             built = self._build_update_sql(
                 hash_key,
                 new_item,
-                fields,
+                effective_fields,
                 expected_statuses=expected_statuses,
                 expected_version=expected_version,
             )
@@ -822,6 +832,231 @@ class SQLiteItemStore:
             exclude_category_locked=exclude_category_locked,
         )
 
+    async def _fetch_items_in_tx(self, conn: Any, hashes: Sequence[str]) -> dict[str, MagnetItem]:
+        current_map: dict[str, MagnetItem] = {}
+        for start in range(0, len(hashes), 500):
+            chunk = hashes[start : start + 500]
+            params = {f"h_{i}": h for i, h in enumerate(chunk)}
+            placeholders = ", ".join(f":h_{i}" for i in range(len(chunk)))
+            rows = (
+                (
+                    await conn.execute(
+                        text(f"SELECT * FROM magnet_items WHERE hash IN ({placeholders})"),
+                        params,
+                    )
+                )
+                .mappings()
+                .fetchall()
+            )
+            for row in rows:
+                item = self._row_to_item(row)
+                if item is not None:
+                    current_map[item.hash] = item
+        return current_map
+
+    async def _execute_plans_in_tx(
+        self,
+        conn: Any,
+        plans: Sequence[tuple[str, MagnetItem, dict[str, Any], set[TaskStatus] | None, bool]],
+    ) -> List[MagnetItem]:
+        runs: list[tuple[str, list[dict[str, Any]]]] = []
+        run_sql = ""
+        run_params: list[dict[str, Any]] = []
+        run_hashes: set[str] = set()
+        updated_items: List[MagnetItem] = []
+        for hash_key, new_item, fields, expected_statuses, exclude_locked in plans:
+            built = self._build_update_sql(
+                hash_key,
+                new_item,
+                fields,
+                expected_statuses=expected_statuses,
+                exclude_category_locked=exclude_locked,
+            )
+            if built is None:
+                continue
+            sql, params = built
+            if sql != run_sql or hash_key in run_hashes:
+                if run_params:
+                    runs.append((run_sql, run_params))
+                run_sql = sql
+                run_params = [params]
+                run_hashes = {hash_key}
+            else:
+                run_params.append(params)
+                run_hashes.add(hash_key)
+            updated_items.append(new_item)
+        if run_params:
+            runs.append((run_sql, run_params))
+        for sql, batch_params in runs:
+            await conn.execute(text(sql), batch_params)
+        return updated_items
+
+    async def start_classifying_many(
+        self,
+        hashes: Iterable[str],
+        *,
+        exclude_category_locked: bool = False,
+    ) -> List[MagnetItem]:
+        """单写事务原子进入 classifying：error 态保留进度/状态/错误并记录 classifying_from_error=1。"""
+        await self.ensure_schema()
+        unique = list(dict.fromkeys(hashes))
+        if not unique:
+            return []
+        async with self._db.write_tx() as conn:
+            current_map = await self._fetch_items_in_tx(conn, unique)
+            plans: list[tuple[str, MagnetItem, dict[str, Any], set[TaskStatus] | None, bool]] = []
+            for hash_key in unique:
+                item = current_map.get(hash_key)
+                if item is None or item.status not in {TaskStatus.pending, TaskStatus.error}:
+                    continue
+                if exclude_category_locked and item.category_locked:
+                    continue
+                if item.status == TaskStatus.error:
+                    fields: dict[str, Any] = {
+                        "status": TaskStatus.classifying,
+                        "classifying_from_error": True,
+                    }
+                else:
+                    fields = {
+                        "status": TaskStatus.classifying,
+                        "error_msg": None,
+                        "classifying_from_error": False,
+                    }
+                new_item = _validated_update(item, fields)
+                if new_item is None:
+                    continue
+                plans.append((hash_key, new_item, fields, {item.status}, exclude_category_locked))
+            return await self._execute_plans_in_tx(conn, plans)
+
+    async def finish_classifying_many(
+        self,
+        results: Sequence[tuple[str, str, str]],
+    ) -> List[MagnetItem]:
+        """单写事务原子落盘分类结果：classifying_from_error=1 恢复 error 原态并保留进度/错误。"""
+        await self.ensure_schema()
+        deduped: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        for hash_key, category, save_path in results:
+            if hash_key in seen:
+                continue
+            seen.add(hash_key)
+            deduped.append((hash_key, category, save_path))
+        if not deduped:
+            return []
+        async with self._db.write_tx() as conn:
+            current_map = await self._fetch_items_in_tx(conn, [h for h, _, _ in deduped])
+            plans: list[tuple[str, MagnetItem, dict[str, Any], set[TaskStatus] | None, bool]] = []
+            for hash_key, category, save_path in deduped:
+                item = current_map.get(hash_key)
+                if item is None or item.status != TaskStatus.classifying:
+                    continue
+                if item.classifying_from_error:
+                    fields: dict[str, Any] = {
+                        "status": TaskStatus.error,
+                        "category": category,
+                        "save_path": save_path,
+                        "category_locked": False,
+                        "classifying_from_error": False,
+                    }
+                else:
+                    fields = {
+                        "status": TaskStatus.pending,
+                        "progress": 0.0,
+                        "torrent_state": None,
+                        "error_msg": None,
+                        "category": category,
+                        "save_path": save_path,
+                        "category_locked": False,
+                        "classifying_from_error": False,
+                    }
+                new_item = _validated_update(item, fields)
+                if new_item is None:
+                    continue
+                plans.append((hash_key, new_item, fields, {TaskStatus.classifying}, False))
+            return await self._execute_plans_in_tx(conn, plans)
+
+    async def fail_classifying_many(
+        self,
+        hashes: Iterable[str],
+        error_msg: str,
+    ) -> List[MagnetItem]:
+        """单写事务原子回滚分类失败：classifying_from_error=1 恢复 error 及原进度/状态/错误。"""
+        await self.ensure_schema()
+        unique = list(dict.fromkeys(hashes))
+        if not unique:
+            return []
+        async with self._db.write_tx() as conn:
+            current_map = await self._fetch_items_in_tx(conn, unique)
+            plans: list[tuple[str, MagnetItem, dict[str, Any], set[TaskStatus] | None, bool]] = []
+            for hash_key in unique:
+                item = current_map.get(hash_key)
+                if item is None or item.status != TaskStatus.classifying:
+                    continue
+                if item.classifying_from_error:
+                    fields: dict[str, Any] = {
+                        "status": TaskStatus.error,
+                        "error_msg": item.error_msg or error_msg,
+                        "classifying_from_error": False,
+                    }
+                else:
+                    fields = {
+                        "status": TaskStatus.pending,
+                        "error_msg": error_msg,
+                        "classifying_from_error": False,
+                    }
+                new_item = _validated_update(item, fields)
+                if new_item is None:
+                    continue
+                plans.append((hash_key, new_item, fields, {TaskStatus.classifying}, False))
+            return await self._execute_plans_in_tx(conn, plans)
+
+    async def recover_interrupted_classifying(
+        self,
+        limit: int = 1000,
+    ) -> tuple[List[MagnetItem], int]:
+        """启动恢复单写事务：按 classifying_from_error 将僵尸 classifying 原子还原为 error 或 pending。"""
+        await self.ensure_schema()
+        if limit <= 0:
+            return [], 0
+        async with self._db.write_tx() as conn:
+            rows = (
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT * FROM magnet_items WHERE status = :status "
+                            "ORDER BY name COLLATE NOCASE ASC LIMIT :limit"
+                        ),
+                        {"status": TaskStatus.classifying.value, "limit": int(limit)},
+                    )
+                )
+                .mappings()
+                .fetchall()
+            )
+            if not rows:
+                return [], 0
+            plans: list[tuple[str, MagnetItem, dict[str, Any], set[TaskStatus] | None, bool]] = []
+            for row in rows:
+                item = self._row_to_item(row)
+                if item is None or item.status != TaskStatus.classifying:
+                    continue
+                if item.classifying_from_error:
+                    fields: dict[str, Any] = {
+                        "status": TaskStatus.error,
+                        "classifying_from_error": False,
+                    }
+                else:
+                    fields = {
+                        "status": TaskStatus.pending,
+                        "error_msg": None,
+                        "classifying_from_error": False,
+                    }
+                new_item = _validated_update(item, fields)
+                if new_item is None:
+                    continue
+                plans.append((item.hash, new_item, fields, {TaskStatus.classifying}, False))
+            updated = await self._execute_plans_in_tx(conn, plans)
+            return updated, len(rows)
+
     async def update_many(
         self,
         updates: Sequence[tuple[str, dict[str, Any]]],
@@ -837,35 +1072,9 @@ class SQLiteItemStore:
             return []
         known = MagnetItem.model_fields
         hashes = list(dict.fromkeys(h for h, _ in updates))
-        updated_items: List[MagnetItem] = []
         async with self._db.write_tx() as conn:
-            current_map: dict[str, MagnetItem] = {}
-            for start in range(0, len(hashes), 500):
-                chunk = hashes[start : start + 500]
-                params = {f"h_{i}": h for i, h in enumerate(chunk)}
-                placeholders = ", ".join(f":h_{i}" for i in range(len(chunk)))
-                rows = (
-                    (
-                        await conn.execute(
-                            text(f"SELECT * FROM magnet_items WHERE hash IN ({placeholders})"),
-                            params,
-                        )
-                    )
-                    .mappings()
-                    .fetchall()
-                )
-                for row in rows:
-                    item = self._row_to_item(row)
-                    if item is not None:
-                        current_map[item.hash] = item
-
-            # 按连续相同签名分段批量执行；若同批出现重复 hash 立即截断分段，保证 SQL 顺序与输入完全一致
-            runs: list[tuple[str, list[dict[str, Any]]]] = []
-            run_sig: tuple[str, ...] | None = None
-            run_sql = ""
-            run_params: list[dict[str, Any]] = []
-            run_hashes: set[str] = set()
-            pending_items: list[tuple[str, MagnetItem]] = []
+            current_map = await self._fetch_items_in_tx(conn, hashes)
+            plans: list[tuple[str, MagnetItem, dict[str, Any], set[TaskStatus] | None, bool]] = []
             for hash_key, fields in updates:
                 if any(k not in known or k in {"hash", "version"} for k in fields):
                     continue
@@ -876,39 +1085,28 @@ class SQLiteItemStore:
                     continue
                 if exclude_category_locked and item.category_locked:
                     continue
-                new_item = _validated_update(item, fields)
+                effective_fields = dict(fields)
+                if (
+                    item.classifying_from_error
+                    and "status" in effective_fields
+                    and effective_fields["status"] != TaskStatus.classifying
+                    and "classifying_from_error" not in effective_fields
+                ):
+                    effective_fields["classifying_from_error"] = False
+                new_item = _validated_update(item, effective_fields)
                 if new_item is None:
                     continue
-                built = self._build_update_sql(
-                    hash_key,
-                    new_item,
-                    fields,
-                    expected_statuses=expected_statuses,
-                    exclude_category_locked=exclude_category_locked,
-                )
-                if built is None:
-                    continue
-                sql, params = built
-                sig = tuple(dict.fromkeys([*fields, "updated_at"]))
-                if sig != run_sig or hash_key in run_hashes:
-                    if run_params:
-                        runs.append((run_sql, run_params))
-                    run_sig = sig
-                    run_sql = sql
-                    run_params = [params]
-                    run_hashes = {hash_key}
-                else:
-                    run_params.append(params)
-                    run_hashes.add(hash_key)
                 current_map[hash_key] = new_item
-                pending_items.append((hash_key, new_item))
-            if run_params:
-                runs.append((run_sql, run_params))
-
-            for sql, batch_params in runs:
-                await conn.execute(text(sql), batch_params)
-            updated_items = [item for _, item in pending_items]
-        return updated_items
+                plans.append(
+                    (
+                        hash_key,
+                        new_item,
+                        effective_fields,
+                        expected_statuses,
+                        exclude_category_locked,
+                    )
+                )
+            return await self._execute_plans_in_tx(conn, plans)
 
     async def remove(self, hash_key: str) -> bool:
         await self.ensure_schema()
@@ -1343,11 +1541,13 @@ class SQLiteItemStore:
             boundary_row = page_rows[-1]
             if paired and paired[-1][0] is boundary_row:
                 last_row, last_item = paired[-1]
+                raw_c = last_row.get("created_at")
+                raw_u = last_row.get("updated_at")
                 next_cursor = encode_items_cursor(
                     order,
                     last_item,
-                    created_at_raw=last_row.get("created_at"),
-                    updated_at_raw=last_row.get("updated_at"),
+                    created_at_raw=raw_c if isinstance(raw_c, str) else "",
+                    updated_at_raw=raw_u if isinstance(raw_u, str) else "",
                 )
             else:
                 next_cursor = _encode_row_cursor(order, boundary_row)

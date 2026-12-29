@@ -120,8 +120,9 @@ public enum MenuBuilder {
 
     public static func prettyAddress(_ raw: String) -> String {
         if let url = Settings.normalizedBaseURL(from: raw), let host = url.host, !host.isEmpty {
+            let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
             let port = url.port.map { ":\($0)" } ?? ""
-            return host + port
+            return formattedHost + port
         }
         return Redact.urlSummary(raw)
     }

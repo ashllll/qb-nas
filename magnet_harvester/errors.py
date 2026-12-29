@@ -106,9 +106,21 @@ def _format_exception_tb(exc: BaseException | None) -> Optional[str]:
 
 
 _SENSITIVE_DICT_KEY_RE = re.compile(
-    r"(?:^|[-_.])(?:api[-_]?key|secret|password|passwd|pwd|token|authorization|cookie|cookies|set[-_]?cookie)(?:$|[-_.])",
-    re.IGNORECASE,
+    r"(?:^|[-_.]|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
+    r"(?i:api[-_]?key|secret|password|passwd|pwd|token|authorization|cookie|cookies|set[-_]?cookie)"
+    r"(?:$|[-_.]|(?=[A-Z]))"
 )
+_NON_SECRET_METRIC_SUFFIX_RE = re.compile(
+    r"(?:[-_.]|(?<=[a-z0-9])(?=[A-Z]))"
+    r"(?i:count|total|len|length|size|limit|max|min|ttl|timeout|ms|sec|seconds)$"
+)
+
+
+def _is_sensitive_dict_key(key: str) -> bool:
+    stripped = key.strip()
+    if not _SENSITIVE_DICT_KEY_RE.search(stripped):
+        return False
+    return not _NON_SECRET_METRIC_SUFFIX_RE.search(stripped)
 
 
 def _redact_value(value: object) -> object:
@@ -120,7 +132,7 @@ def _redact_value(value: object) -> object:
         redacted_dict: dict[object, object] = {}
         for k, v in value.items():
             safe_k = redact_secrets(k) if isinstance(k, str) else _redact_value(k)
-            if _SENSITIVE_DICT_KEY_RE.search(str(k).strip()):
+            if _is_sensitive_dict_key(str(k)):
                 redacted_dict[safe_k] = "" if v == "" or v is None else "***"
             else:
                 redacted_dict[safe_k] = _redact_value(v)

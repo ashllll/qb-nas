@@ -17,6 +17,7 @@ from typing import Any, Callable, List
 
 from cachetools import LRUCache
 
+from magnet_harvester.classifier.fallback import classify_local_with_meta
 from magnet_harvester.classifier.limits import clip_name
 from magnet_harvester.classifier.rule import (
     ClassificationResult,
@@ -105,7 +106,12 @@ class LocalClassificationEngine:
                 pending_unknown_studio = result
                 continue
             if pending_unknown_studio is not None and result.category == "其他":
-                result = pending_unknown_studio
+                if isinstance(rule, FallbackRule):
+                    _, matched = classify_local_with_meta(safe_name)
+                    if not matched:
+                        result = pending_unknown_studio
+                else:
+                    result = pending_unknown_studio
             return {
                 "category": result.category,
                 "confidence": result.confidence,

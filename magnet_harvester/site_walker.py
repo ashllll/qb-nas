@@ -126,6 +126,7 @@ class MagnetPageWalker:
         if (
             followable
             and not level_urls
+            and root.via != "browser"
             and self._config.browser_fallback
             and bool(_SCRIPT_TAG_RE.search(root.html or ""))
         ):
@@ -170,7 +171,15 @@ class MagnetPageWalker:
             if can_rescue and failed_pages:
                 if not self._browser_all and self._detail_ok == 0:
                     rescued_urls: set[str] = set()
-                    failed_urls = [p.url for _, p in failed_pages]
+                    rescuable = [
+                        (target_url, p)
+                        for target_url, p in failed_pages
+                        if p.reason is not FailureReason.UNSAFE_URL and p.status != 410
+                    ]
+                    # 优先将非 404（如 BLOCKED/403/429/503/TIMEOUT）排在前面作为首条探针，
+                    # 避免单页 404 误杀后续反爬/Challenge 页，且统一使用原始 target_url。
+                    rescuable.sort(key=lambda pair: 1 if pair[1].status == 404 else 0)
+                    failed_urls = list(dict.fromkeys(target_url for target_url, _ in rescuable))
                     async for rescued_target, rescued in self._browser_rescue_pairs(failed_urls):
                         rescued_urls.add(rescued_target)
                         rescued_urls.add(rescued.url)
@@ -237,12 +246,26 @@ class MagnetPageWalker:
     ) -> AsyncGenerator[tuple[str, PageFetch], None]:
         if not failed:
             return
-        probe_url, rest = failed[0], failed[1:]
-        probe = await self._fetch(probe_url, force_browser=True)
+        probe_url: str | None = None
+        admitted_probe: str | None = None
+        rest_start = 0
+        for idx, candidate in enumerate(failed):
+            try:
+                admitted_probe = await self._admit(candidate)
+            except Exception as exc:
+                log.warning("浏览器救回跳过不安全 URL %s: %s", candidate, exc)
+                continue
+            probe_url = candidate
+            rest_start = idx + 1
+            break
+        if probe_url is None or admitted_probe is None:
+            return
+        probe = await self._fetch(admitted_probe, force_browser=True)
         if not probe.ok:
             return
         yield probe_url, probe
         self._browser_all = True
+        rest = failed[rest_start:]
         if not rest:
             return
         async for target_url, page in self._fetch_many_pairs(rest):
