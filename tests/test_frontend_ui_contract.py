@@ -326,6 +326,7 @@ async def test_readonly_mode_says_human_words_and_never_looks_like_qb_failure(
         auth_class = await page.locator("#authState").get_attribute("class")
         page_text = await page.locator("body").inner_text()
         cfg_host = await page.locator("#cfgHost").input_value()
+        cfg_result = await page.locator("#cfgResult").inner_text()
         await browser.close()
 
     assert "只读" in auth_text
@@ -335,8 +336,13 @@ async def test_readonly_mode_says_human_words_and_never_looks_like_qb_failure(
     assert "离线" not in qbit_text
     assert "offline" not in (qbit_dot or ""), "只读不该点红"
     assert toast_count == 0, "页面加载时的只读状态不该弹错误提示"
-    # 读开放：只读设备也能看见真实 qB 地址（不是占位符），写才被挡住。
-    assert cfg_host == "http://192.168.20.193:6800/jsonrpc"
+    # 严格只读模式下 GET /api/config 受 require_api_key 保护，前端跳过无意义 401 探测防耗尽限流配额
+    assert not any(
+        req["method"] == "GET" and req["url"].split("?")[0].endswith("/api/config")
+        for req in api.requests
+    )
+    assert cfg_host == ""
+    assert "只读" in cfg_result or "授权" in cfg_result
 
 
 @pytest.mark.asyncio

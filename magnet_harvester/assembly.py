@@ -232,10 +232,8 @@ def _build_services(
     qbit_probe=None,
 ):
     """Application services: observability, actions, sync, ingest."""
-    if "task_manager" in inspect.signature(WSBroadcaster).parameters:
-        broadcaster = WSBroadcaster(bus=bus, store=store, task_manager=bg_manager)
-    else:
-        broadcaster = WSBroadcaster(bus=bus, store=store)
+    # WSBroadcaster 拥有独立的内部任务管理器，使业务 bg_manager 先排空时不会提前掐断 ws-sender
+    broadcaster = WSBroadcaster(bus=bus, store=store)
     observability = ObservabilitySnapshot(
         store=store,
         qbit=qbit,

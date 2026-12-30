@@ -118,10 +118,16 @@ class _MemoryAsyncConn:
         sql = statement.text if hasattr(statement, "text") else str(statement)
         cur = self._conn.cursor()
         try:
-            if isinstance(parameters, (list, tuple)) and (
-                not parameters or isinstance(parameters[0], dict)
-            ):
-                cur.executemany(sql, parameters)
+            is_batch = (
+                isinstance(parameters, list) and (not parameters or isinstance(parameters[0], dict))
+            ) or (
+                isinstance(parameters, tuple)
+                and bool(parameters)
+                and isinstance(parameters[0], dict)
+            )
+            if is_batch:
+                if parameters:
+                    cur.executemany(sql, parameters)
             elif parameters is not None:
                 cur.execute(sql, parameters)
             else:
@@ -259,17 +265,23 @@ class SQLiteDatabase:
     async def write_tx(self) -> AsyncIterator[AsyncConnection | _MemoryAsyncConn]:
         """异步写事务（进程内写锁 + BEGIN IMMEDIATE），彻底消除多协程 SQLITE_BUSY 争用。"""
         if self._is_memory:
-            async with self._memory_tx("IMMEDIATE") as conn:
-                yield conn
             self.write_generation += 1
+            try:
+                async with self._memory_tx("IMMEDIATE") as conn:
+                    yield conn
+            finally:
+                self.write_generation += 1
             return
         await self.ensure_initialized()
         engine = self.get_async_engine()
         write_lock, _ = self._get_async_locks()
         async with write_lock:
-            async with engine.execution_options(sqlite_tx="IMMEDIATE").begin() as conn:
-                yield conn
             self.write_generation += 1
+            try:
+                async with engine.execution_options(sqlite_tx="IMMEDIATE").begin() as conn:
+                    yield conn
+            finally:
+                self.write_generation += 1
 
     async def dispose(self) -> None:
         """仅由引擎拥有者（如 AppRuntime.stop）调用，释放全部连接资源。"""

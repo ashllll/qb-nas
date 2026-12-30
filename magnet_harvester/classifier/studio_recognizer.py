@@ -44,23 +44,27 @@ KNOWN_STUDIOS: dict[str, str] = {
     "metflix": "Metflix",
 }
 
-# 必要条件预检：无 YY MM DD 日期段的 90%+ 标题直接跳过，消除未锚定回溯（提速 33x–57x）
-_DATE_PRECHECK_RE = re.compile(r"(?<!\d)\b\d{2}[\s.\-]\d{2}[\s.\-]\d{2}\b(?:[\s.]|$)")
+# 必要条件预检：无合法 (20)?YY MM DD 日期段的 90%+ 标题直接跳过，消除无日期回溯
+_DATE_SEGMENT_PATTERN = (
+    r"(?<![A-Za-z0-9])"
+    r"(?:20)?\d{2}[\s.\-_](?:0[1-9]|1[0-2])[\s.\-_](?:0[1-9]|[12]\d|3[01])"
+    r"(?![A-Za-z0-9])"
+)
+_DATE_PRECHECK_RE = re.compile(_DATE_SEGMENT_PATTERN + r"(?:[\s.\-_]+|$)")
 
 _STUDIO_WITH_DATE = re.compile(
-    r"(?:^\[[^\]]+\]\s*)?"
-    r"([A-Za-z0-9]{1,64}(?:[\s.\-][A-Za-z0-9]{1,64}){0,7}?)"
-    r"[\s.]"
-    r"(?<!\d)\b\d{2}[\s.\-]\d{2}[\s.\-]\d{2}\b"
-    r"(?:[\s.]|$)",
+    r"^(?:\[[^\]]+\]\s*)*"
+    r"([A-Za-z0-9]{1,64}(?:[\s.\-_]+[A-Za-z0-9]{1,64}){0,7}?)"
+    r"[\s.\-_]+" + _DATE_SEGMENT_PATTERN + r"(?:[\s.\-_]+|$)",
     re.IGNORECASE,
 )
 
 _RELEASE_MARKER_RE = re.compile(
-    r"^(?:2160p|4k|1080p|720p|480p|repack|proper|remux|blu-?ray|bdrip|"
-    r"web-?dl|webrip|hdrip|dvdrip|hdr|x26[45]|h26[45]|hevc|avc|aac|flac|mp4|mkv)\b",
+    r"^(?:2160p|4k|1080p|720p|480p|uhd|repack|proper|remux|blu-?ray|bdrip|"
+    r"web-?dl|webrip|hdrip|dvdrip|hdr|x26[45]|h26[45]|hevc|avc|aac|flac|mp4|mkv)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+_STUDIO_KEY_STRIP_RE = re.compile(r"[\s.\-_]+")
 
 
 def extract_studio(name: str) -> Optional[str]:
@@ -71,14 +75,15 @@ def extract_studio(name: str) -> Optional[str]:
     if _DATE_PRECHECK_RE.search(cleaned) is None:
         return None
 
-    m = _STUDIO_WITH_DATE.search(cleaned)
+    m = _STUDIO_WITH_DATE.match(cleaned)
     if not m:
         return None
-    raw = m.group(1).strip().rstrip(".")
+    raw = m.group(1).strip(" .-_")
     normalized = normalize_known_studio(raw)
     if normalized:
         return normalized
-    if len(raw) >= 3 and not raw.isdigit():
+    compact = _STUDIO_KEY_STRIP_RE.sub("", raw)
+    if len(raw) >= 3 and compact and not compact.isdigit():
         if _RELEASE_MARKER_RE.match(cleaned[m.end() :]):
             return None
         return normalize_studio(raw)
@@ -86,7 +91,7 @@ def extract_studio(name: str) -> Optional[str]:
 
 
 def normalize_known_studio(raw: str) -> Optional[str]:
-    key = raw.lower().replace(" ", "").replace(".", "").replace("-", "")
+    key = _STUDIO_KEY_STRIP_RE.sub("", raw.lower())
     return KNOWN_STUDIOS.get(key)
 
 
@@ -94,7 +99,7 @@ def normalize_studio(raw: str) -> str:
     raw = raw.strip(" .-_[]()")
     if not raw:
         return raw
-    key = raw.lower().replace(" ", "").replace(".", "").replace("-", "")
+    key = _STUDIO_KEY_STRIP_RE.sub("", raw.lower())
     if key in KNOWN_STUDIOS:
         return KNOWN_STUDIOS[key]
     return raw[0].upper() + raw[1:] if len(raw) > 1 else raw.upper()

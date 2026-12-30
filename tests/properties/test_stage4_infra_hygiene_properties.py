@@ -282,7 +282,8 @@ def test_stage4_ci_docker_deploy_scripts_and_repo_hygiene_invariants():
     assert "docker/dockerignore" not in install_code
     assert "lib_env.py" in install_code
     assert '[ "$ALLOW_ANY_DISK" = "1" ] || [ -d /vol3 ]' in install_code
-    assert "awk '!seen[$0]++'" in install_code
+    assert "list-keys" in install_code
+    assert "sanitize-trusted-proxies" in install_code
     assert "PRE_UPGRADE_ENV" in install_code and "PRE_UPGRADE_COMPOSE" in install_code
     assert 'if [ "$KEY_GENERATED" = "1" ]; then' in install_code
 

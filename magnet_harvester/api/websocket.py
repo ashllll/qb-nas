@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import secrets
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
@@ -18,6 +17,7 @@ from starlette.websockets import WebSocketState
 from magnet_harvester.bus import Event, MessageBus
 from magnet_harvester.store import ItemStore
 from magnet_harvester.utils.auth import (
+    _safe_compare,
     check_auth_fail_rate_limit,
     expected_api_key,
     is_auth_rate_limited,
@@ -72,7 +72,8 @@ class WSBroadcaster:
         self._store = store
         self._init_max_items = init_max_items
         self._max_connections = max(1, int(max_connections))
-        self._task_manager = task_manager
+        self._owns_task_manager = task_manager is None
+        self._task_manager = task_manager if task_manager is not None else BGTaskManager()
         self._clients: dict[WebSocket, _Client] = {}
         self._active_ws: set[WebSocket] = set()
         self._preauth_count: int = 0
@@ -131,6 +132,19 @@ class WSBroadcaster:
     async def aclose(self) -> None:
         self._bus.unsubscribe(None, self._on_event)
         clients = list(self._clients.values())
+        pending_joins = [
+            c.queue.join()
+            for c in clients
+            if c.sender is not None and not c.sender.done() and not c.queue.empty()
+        ]
+        if pending_joins:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_joins, return_exceptions=True),
+                    timeout=1.0,
+                )
+            except asyncio.TimeoutError:
+                pass
         sockets = [c.ws for c in clients]
         senders = [c.sender for c in clients if c.sender is not None]
         for ws in sockets:
@@ -142,6 +156,8 @@ class WSBroadcaster:
                 *(self._close_ws(ws, 1001, "server shutting down") for ws in sockets),
                 return_exceptions=True,
             )
+        if self._owns_task_manager:
+            await self._task_manager.shutdown()
 
     @property
     def active_count(self) -> int:
@@ -309,11 +325,14 @@ class WSBroadcaster:
         self._detach(client)
         if client.sender is not None:
             client.sender.cancel()
-        BGTaskManager.spawn(
-            self._close_ws(client.ws, _CLOSE_SLOW, reason),
-            task_manager=self._task_manager,
-            name="ws-close-slow",
-        )
+        try:
+            BGTaskManager.spawn(
+                self._close_ws(client.ws, _CLOSE_SLOW, reason),
+                task_manager=self._task_manager,
+                name="ws-close-slow",
+            )
+        except RuntimeError:
+            pass
 
     @staticmethod
     async def _close_ws(ws: WebSocket, code: int, reason: str) -> None:
@@ -443,9 +462,7 @@ class WSBroadcaster:
 
 
 def _key_matches(supplied: str, expected: str) -> bool:
-    return bool(supplied) and secrets.compare_digest(
-        supplied.encode("utf-8"), expected.encode("utf-8")
-    )
+    return bool(supplied) and bool(expected) and _safe_compare(supplied, expected)
 
 
 async def _first_frame_api_key(ws: WebSocket) -> tuple[str, str]:

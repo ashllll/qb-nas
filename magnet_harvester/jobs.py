@@ -308,6 +308,8 @@ class JobStore:
         if self._db.is_schema_initialized(_SCHEMA_KEY):
             return
         async with self._db.write_tx() as conn:
+            if self._db.is_schema_initialized(_SCHEMA_KEY):
+                return
             await conn.exec_driver_sql(_CREATE_JOBS_SQL)
             await conn.exec_driver_sql(_CREATE_EVENTS_SQL)
             rows = (await conn.exec_driver_sql("PRAGMA table_info(crawl_jobs)")).fetchall()
@@ -330,7 +332,7 @@ class JobStore:
                 "CREATE INDEX IF NOT EXISTS idx_ingest_events_created "
                 "ON ingest_events(created_at DESC)"
             )
-        self._db.mark_schema_initialized(_SCHEMA_KEY)
+            self._db.mark_schema_initialized(_SCHEMA_KEY)
 
     def _bump_prune_counter(self) -> bool:
         self._writes_since_prune += 1
@@ -343,7 +345,7 @@ class JobStore:
         await self.ensure_schema()
         now = _now()
         job.created_at = job.created_at or now
-        job.updated_at = now
+        job.updated_at = job.updated_at or job.created_at
         should_prune = self._bump_prune_counter()
         async with self._db.write_tx() as conn:
             await conn.execute(_INSERT_JOB_SQL, self._row_from_job(job))
@@ -383,6 +385,39 @@ class JobStore:
                     await conn.execute(
                         text(
                             f"UPDATE crawl_jobs SET {assignments} WHERE job_id = :job_id RETURNING *"
+                        ),
+                        params,
+                    )
+                )
+                .mappings()
+                .fetchone()
+            )
+        return self._job_from_row(row)
+
+    async def update_if_not_active(self, job_id: str, **fields) -> Optional[CrawlJob]:
+        """单 SQL 原子条件更新：仅当任务不在活跃态（queued / running）时更新，防并发重试竞态。"""
+        await self.ensure_schema()
+        if not fields:
+            return None
+        unknown = [k for k in fields if k not in _JOB_COLUMNS]
+        if unknown:
+            raise ValueError(f"未知的任务字段: {unknown}")
+        params = dict(self._coerce_fields(fields))
+        params["job_id"] = job_id
+        params["updated_at"] = _now()
+        params["active_0"] = JobStatus.queued
+        params["active_1"] = JobStatus.running
+        assignments = ", ".join(
+            f"{name} = :{name}" for name in params if name not in {"job_id", "active_0", "active_1"}
+        )
+        async with self._db.write_tx() as conn:
+            row = (
+                (
+                    await conn.execute(
+                        text(
+                            f"UPDATE crawl_jobs SET {assignments} "
+                            "WHERE job_id = :job_id AND status NOT IN (:active_0, :active_1) "
+                            "RETURNING *"
                         ),
                         params,
                     )
@@ -459,6 +494,22 @@ class JobStore:
                 if job is None:
                     continue
                 if job.status == JobStatus.queued:
+                    if job.attempts >= max_attempts:
+                        await conn.execute(
+                            text(
+                                "UPDATE crawl_jobs SET submission_unknown=1, status=:st, "
+                                "reason=:reason, message=:msg, finished_at=:now, updated_at=:now "
+                                "WHERE job_id=:job_id"
+                            ),
+                            {
+                                "st": JobStatus.error,
+                                "reason": "服务重启多次仍未完成，已停止自动重试",
+                                "msg": "需要手动重试",
+                                "now": now,
+                                "job_id": job.job_id,
+                            },
+                        )
+                        continue
                     await conn.execute(
                         text(
                             "UPDATE crawl_jobs SET message=:msg, updated_at=:now "
@@ -660,7 +711,10 @@ class JobStore:
             )
             cutoff = iso_utc(utc_now() - timedelta(days=self.QUEUED_RETENTION_DAYS))
             await conn.execute(
-                text("DELETE FROM crawl_jobs WHERE status = :st AND created_at < :cutoff"),
+                text(
+                    "DELETE FROM crawl_jobs WHERE status = :st "
+                    "AND COALESCE(NULLIF(updated_at, ''), created_at) < :cutoff"
+                ),
                 {"st": JobStatus.queued, "cutoff": cutoff},
             )
         except Exception:

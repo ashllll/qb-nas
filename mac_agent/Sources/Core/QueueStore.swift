@@ -107,6 +107,7 @@ public final class QueueStore: @unchecked Sendable {
     private let legacyJSONURL: URL
     private let lock = NSRecursiveLock()
     private var dbQueue: DatabaseQueue?
+    private var isClosed = false
 
     private var _entries: [QueueEntry] = []
     private var history: [String: Double] = [:]
@@ -359,7 +360,7 @@ public final class QueueStore: @unchecked Sendable {
 
     @discardableResult
     private func fullRewriteLocked() -> Bool {
-        guard let queue = dbQueue else {
+        guard !isClosed, let queue = dbQueue else {
             _persistenceFailed = true
             needsFullSync = true
             return false
@@ -396,7 +397,7 @@ public final class QueueStore: @unchecked Sendable {
 
     @discardableResult
     private func writeTx(markDirtyOnFailure: Bool = true, _ body: (Database) throws -> Void) -> Bool {
-        guard let queue = dbQueue else {
+        guard !isClosed, let queue = dbQueue else {
             _persistenceFailed = true
             if markDirtyOnFailure { needsFullSync = true }
             return false
@@ -528,16 +529,23 @@ public final class QueueStore: @unchecked Sendable {
     public func markSent(_ id: String, result: ResultRecord, tracking job: TrackedJob? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let previous = (_entries, _results, _jobs)
-        var addedJob: TrackedJob?
-        if let job, !_jobs.contains(where: { $0.key == job.key }) {
-            _jobs.append(job)
-            addedJob = job
+        var upsertedJob: TrackedJob?
+        if let job {
+            if let existingIndex = _jobs.firstIndex(where: { $0.key == job.key }) {
+                _jobs[existingIndex].createdAt = job.createdAt
+                _jobs[existingIndex].nextCheckAt = job.nextCheckAt
+                _jobs[existingIndex].attempts = job.attempts
+                upsertedJob = _jobs[existingIndex]
+            } else {
+                _jobs.append(job)
+                upsertedJob = job
+            }
         }
         _entries.removeAll { $0.id == id }
         let needsTrim = appendResult(result)
         guard writeTx(markDirtyOnFailure: false, { db in
             try db.execute(sql: "DELETE FROM queue_entries WHERE id = ?", arguments: [id])
-            if let addedJob { try Self.upsertJob(db, addedJob) }
+            if let upsertedJob { try Self.upsertJob(db, upsertedJob) }
             try Self.insertResult(db, result)
             if needsTrim { try Self.trimResults(db, maxResults: maxResults) }
         }) else {
@@ -584,9 +592,13 @@ public final class QueueStore: @unchecked Sendable {
     }
 
     @discardableResult
-    public func pruneExpiredJobs(now: Double, maxAge: TimeInterval) -> Int {
+    public func pruneExpiredJobs(
+        now: Double,
+        maxAge: TimeInterval,
+        excludingKeys: Set<String> = []
+    ) -> Int {
         lock.lock(); defer { lock.unlock() }
-        let expired = _jobs.filter { (now - $0.createdAt) >= maxAge }
+        let expired = _jobs.filter { !excludingKeys.contains($0.key) && (now - $0.createdAt) >= maxAge }
         guard !expired.isEmpty else { return 0 }
         let previous = (_jobs, _results)
         let expiredKeys = Set(expired.map { $0.key })
@@ -669,12 +681,23 @@ public final class QueueStore: @unchecked Sendable {
     @discardableResult
     public func save() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard dbQueue != nil else {
+        guard !isClosed, dbQueue != nil else {
             _persistenceFailed = true
             needsFullSync = true
             return false
         }
         if !_persistenceFailed && !needsFullSync { return true }
         return fullRewriteLocked()
+    }
+
+    /// 关闭底层 SQLite 连接并禁止后续写入（供退出/卸载删除 supportDir 前调用）。
+    public func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        isClosed = true
+        let queue = dbQueue
+        dbQueue = nil
+        try? queue?.close()
     }
 }

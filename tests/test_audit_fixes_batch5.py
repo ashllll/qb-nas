@@ -80,9 +80,11 @@ def test_lib_env_anchored_quotes_and_render_compose_dollar_escaping():
     """P2: 未闭合/尾随字符的引号按字面处理；render-compose 仅转义替换值里的 $ 为 $$。"""
     lib_env = _load_module("deploy_lib_env_batch5", "deploy/lib_env.py")
 
-    # 合法单/双引号与行尾注释正常剥离
+    # 合法单/双引号与行尾注释正常剥离（含无空格紧贴注释）
     assert lib_env.decode_dotenv_value("'hello' # trailing") == "hello"
     assert lib_env.decode_dotenv_value('"world"   # note') == "world"
+    assert lib_env.decode_dotenv_value("'hello'#nospace") == "hello"
+    assert lib_env.decode_dotenv_value('"world"#nospace') == "world"
     # 引号后紧跟非注释字符时绝不截断丢弃尾部
     assert lib_env.decode_dotenv_value("'bar'baz") == "'bar'baz"
     assert lib_env.decode_dotenv_value('"bar"baz') == '"bar"baz'
@@ -105,6 +107,7 @@ def test_verify_sh_accepts_both_trusted_and_strict_api_auth_payloads():
 
     for payload, expected_rc in (
         ({"mode": "trusted", "write": True, "key": "not_required"}, 0),
+        ({"mode": "trusted", "write": True, "key": "valid"}, 0),
         ({"mode": "strict", "write": True, "key": "valid"}, 0),
         ({"mode": "strict", "write": False, "key": "invalid"}, 1),
         ({"mode": "trusted", "write": False, "key": "not_required"}, 1),

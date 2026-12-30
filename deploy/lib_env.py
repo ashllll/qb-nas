@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import sys
@@ -62,8 +63,8 @@ def render_template(
     return _PLACEHOLDER_RE.sub(_replace, template_text)
 
 
-_SINGLE_QUOTED_VALUE = re.compile(r"^'((?:\\.|[^'\\])*)'(?:\s+#.*)?$", re.DOTALL)
-_DOUBLE_QUOTED_VALUE = re.compile(r'^"((?:\\.|[^"\\])*)"(?:\s+#.*)?$', re.DOTALL)
+_SINGLE_QUOTED_VALUE = re.compile(r"^'((?:\\.|[^'\\])*)'(?:\s*#.*)?$", re.DOTALL)
+_DOUBLE_QUOTED_VALUE = re.compile(r'^"((?:\\.|[^"\\])*)"(?:\s*#.*)?$', re.DOTALL)
 _SINGLE_QUOTE_ESCAPES = re.compile(r"\\([\\'])")
 _DOUBLE_QUOTE_ESCAPES = re.compile(r"\\([\\'\"abfnrtv])")
 
@@ -107,6 +108,88 @@ def parse_dotenv(text: str) -> dict[str, str]:
     return result
 
 
+def list_dotenv_keys(text: str) -> list[str]:
+    """按首次出现顺序提取 .env 键名列表（支持 export 前缀，自动去重）。"""
+    keys: list[str] = []
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[6:].lstrip()
+        if "=" not in line:
+            continue
+        key, _ = line.split("=", 1)
+        key = key.strip()
+        if not _KEY_RE.match(key) or key in seen:
+            continue
+        seen.add(key)
+        keys.append(key)
+    return keys
+
+
+def sanitize_trusted_proxy_ips(raw: str) -> tuple[str, list[str]]:
+    """按服务端 Settings 口径逐项清洗 TRUSTED_PROXY_IPS。
+
+    仅保留明确的内网/环回 IP 或网段，拦截 `*`、`/0`、未指定/组播、公网与过渡网段；
+    返回 `(合法条目 CSV, 被剔除的非法/不安全条目列表)`。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "", []
+    internal_v4 = (
+        ipaddress.ip_network("127.0.0.0/8"),
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("169.254.0.0/16"),
+        ipaddress.ip_network("100.64.0.0/10"),
+    )
+    internal_v6 = (
+        ipaddress.ip_network("::1/128"),
+        ipaddress.ip_network("fc00::/7"),
+        ipaddress.ip_network("fe80::/10"),
+    )
+    v4_mapped_v6 = ipaddress.ip_network("::ffff:0:0/96")
+    valid: list[str] = []
+    rejected: list[str] = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token == "*":
+            rejected.append(token)
+            continue
+        has_prefix = "/" in token
+        try:
+            net = ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            rejected.append(token)
+            continue
+        if net.prefixlen == 0 or net.is_unspecified or net.is_multicast:
+            rejected.append(token)
+            continue
+        if isinstance(net, ipaddress.IPv4Network):
+            is_internal = any(net.subnet_of(allowed) for allowed in internal_v4)
+        elif net.subnet_of(v4_mapped_v6):
+            if net.prefixlen <= 96:
+                is_internal = False
+            else:
+                mapped_v4_net = ipaddress.IPv4Network(
+                    (int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96),
+                    strict=False,
+                )
+                is_internal = any(mapped_v4_net.subnet_of(allowed) for allowed in internal_v4)
+        else:
+            is_internal = any(net.subnet_of(allowed) for allowed in internal_v6)
+        if is_internal:
+            valid.append(str(net) if has_prefix else str(net.network_address))
+        else:
+            rejected.append(token)
+    return ",".join(valid), rejected
+
+
 def format_dotenv_value(value: str) -> str:
     """将值安全格式化为单行单引号/双引号字面量（与 python-dotenv 兼容）。"""
     validate_no_ctrl(value, "env_value")
@@ -119,7 +202,7 @@ def format_dotenv_value(value: str) -> str:
 def _cli(argv: list[str]) -> int:
     if len(argv) < 2:
         print(
-            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|format|validate>",
+            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|list-keys|sanitize-trusted-proxies|format|validate|dump-json>",
             file=sys.stderr,
         )
         return 2
@@ -186,6 +269,23 @@ def _cli(argv: list[str]) -> int:
             return 2
         validate_no_ctrl(argv[3], argv[2])
         return 0
+
+    if cmd == "list-keys":
+        if len(argv) != 3:
+            return 2
+        env_path = Path(argv[2])
+        if not env_path.exists():
+            return 0
+        for key in list_dotenv_keys(env_path.read_text(encoding="utf-8", errors="replace")):
+            sys.stdout.write(f"{key}\n")
+        return 0
+
+    if cmd == "sanitize-trusted-proxies":
+        if len(argv) != 3:
+            return 2
+        cleaned, rejected = sanitize_trusted_proxy_ips(argv[2])
+        sys.stdout.write(cleaned)
+        return 1 if rejected else 0
 
     if cmd == "dump-json":
         if len(argv) != 3:

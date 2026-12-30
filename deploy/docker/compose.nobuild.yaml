@@ -12,6 +12,7 @@ services:
     container_name: @@CONTAINER@@
     restart: unless-stopped
     init: true
+    stop_grace_period: 20s
     read_only: true
     shm_size: "256m"
     tmpfs:
@@ -29,6 +30,7 @@ services:
       PYTHONPATH: /app
       PATH: /venv/bin:/usr/local/bin:/usr/bin:/bin
       HOME: /tmp
+      PYPI_INDEX: "@@PYPI_INDEX@@"
     working_dir: /app
     command:
       - sh
@@ -38,11 +40,15 @@ services:
         REQ_SHA=$$(sha256sum /app/requirements.txt | cut -d' ' -f1)
         if [ ! -f /venv/.deps-ready ] || [ "$$(cat /venv/.deps-ready 2>/dev/null || true)" != "$$REQ_SHA" ]; then
           echo "初始化/同步 /venv 锁定依赖（requirements.txt 指纹变化时执行）"
+          rm -rf /venv/bin /venv/lib /venv/lib64 /venv/include /venv/pyvenv.cfg /venv/.deps-ready /venv/.tmp
           mkdir -p /venv/.tmp
           export TMPDIR=/venv/.tmp
-          rm -rf /venv/bin /venv/lib /venv/include /venv/pyvenv.cfg /venv/.deps-ready
           python -m venv /venv
-          /venv/bin/pip install --no-cache-dir --index-url "$${PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}" -r requirements.txt
+          if [ -n "$${PYPI_INDEX:-}" ]; then
+            /venv/bin/pip install --no-cache-dir --index-url "$$PYPI_INDEX" -r requirements.txt
+          else
+            /venv/bin/pip install --no-cache-dir -r requirements.txt
+          fi
           /venv/bin/python -c "import magnet_harvester.main"
           rm -rf /venv/.tmp
           printf '%s\n' "$$REQ_SHA" > /venv/.deps-ready

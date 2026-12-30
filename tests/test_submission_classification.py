@@ -58,8 +58,11 @@ async def test_download_and_retry_replace_stored_category_and_save_path():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial_status", [TaskStatus.pending, TaskStatus.error])
 @pytest.mark.parametrize("failure", ["raises", "no_callback", "missing", "empty", "blank", "late"])
-async def test_classification_failure_never_submits_old_category(failure: str):
+async def test_classification_failure_never_submits_old_category(
+    initial_status: TaskStatus, failure: str
+):
     class BrokenClassifier:
         async def classify_stream_batch(self, items: list[dict], on_result=None) -> None:
             if failure == "raises":
@@ -72,7 +75,7 @@ async def test_classification_failure_never_submits_old_category(failure: str):
                 raise RuntimeError("synthetic failure after callback")
 
     store = InMemoryItemStore()
-    await store.add(make_item(status=TaskStatus.error))
+    await store.add(make_item(status=initial_status))
     downloader = FakeDownloadPhase()
     pipeline = HarvestPipeline(FakeCrawlPhase(), BrokenClassifier(), downloader, store, NullBus())
 
@@ -80,7 +83,7 @@ async def test_classification_failure_never_submits_old_category(failure: str):
 
     assert downloader.called_with == []
     current = await store.get(HASH)
-    assert current.status == TaskStatus.pending
+    assert current.status == initial_status
     assert "提交前分类失败" in current.error_msg
 
 

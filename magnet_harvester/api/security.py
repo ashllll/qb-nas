@@ -9,10 +9,14 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from magnet_harvester.config import settings
 from magnet_harvester.utils.auth import (
     SAFE_METHODS,
     cross_origin_payload,
@@ -20,6 +24,30 @@ from magnet_harvester.utils.auth import (
     host_block_payload,
     origin_allowed,
 )
+
+
+@lru_cache(maxsize=8)
+def _build_proxy_delegate(app: ASGIApp, trusted_raw: str) -> ProxyHeadersMiddleware:
+    hosts = [item.strip() for item in trusted_raw.split(",") if item.strip()]
+    return ProxyHeadersMiddleware(app, trusted_hosts=hosts)
+
+
+class TrustedProxyHeadersMiddleware:
+    """按 settings.TRUSTED_PROXY_IPS 动态启用从右向左剥离的受信反代头解析（兼容 run.py 与 uvicorn CLI）。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        raw = str(getattr(settings, "TRUSTED_PROXY_IPS", "") or "").strip()
+        if not raw or raw == "*":
+            await self.app(scope, receive, send)
+            return
+        delegate = _build_proxy_delegate(self.app, raw)
+        await delegate(scope, receive, send)
 
 
 class HostGuardMiddleware:
@@ -129,6 +157,14 @@ def install_host_guard(app) -> None:
         return
     app.add_middleware(HostGuardMiddleware)
     app.state.host_guard_installed = True
+
+
+def install_proxy_headers(app) -> None:
+    """最外层安装受控反向代理头解析中间件；未配置 TRUSTED_PROXY_IPS 时零开销透传。"""
+    if getattr(app.state, "proxy_headers_installed", False):
+        return
+    app.add_middleware(TrustedProxyHeadersMiddleware)
+    app.state.proxy_headers_installed = True
 
 
 def install_security_guard(app) -> None:
