@@ -2,15 +2,18 @@
 # ============================================================================
 # 双击安装：把 qb-nas 中心服务装到 NAS 上（Docker 容器，数据和镜像都在存储空间 3）
 #
-#   Mac 上只需要自带 ssh；需要 NAS 上 llll 能用 docker（见文末提示）。
+#   Mac 上只需要自带 ssh；需要 NAS 上登录用户能用 docker（见文末提示）。
 #   代码从当前这份工作副本 rsync 到 NAS（不再依赖 NAS 上的 git 仓库）。
 # ============================================================================
 set -uo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$DIR" || exit 1
 pause() { if [ -t 0 ]; then printf '\n按回车关闭窗口…'; read -r _; fi; }
-NAS_USER=${QB_NAS_USER:-llll}
-NAS_HOST=${QB_NAS_HOST:-192.168.20.193}
+NAS_USER=${QB_NAS_USER:-}
+NAS_HOST=${QB_NAS_HOST:-}
+if [ -z "$NAS_USER" ] && [ -t 0 ]; then read -r -p "请输入 NAS SSH 用户名: " NAS_USER; fi
+if [ -z "$NAS_HOST" ] && [ -t 0 ]; then read -r -p "请输入 NAS 局域网 IP（如 192.0.2.10）: " NAS_HOST; fi
+[ -n "$NAS_USER" ] && [ -n "$NAS_HOST" ] || { printf '请通过 QB_NAS_USER / QB_NAS_HOST 指定 NAS 连接信息\n' >&2; pause; exit 1; }
 PREFIX=${QB_NAS_PREFIX:-/vol3/1000/qb-nas}
 PORT=${QB_NAS_PORT:-8899}
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 "$NAS_USER@$NAS_HOST")
@@ -35,10 +38,10 @@ docker info >/dev/null 2>&1 && echo yes || echo no
 EOF
 )
 if [ "$DOCKER_OK" != "yes" ]; then
-  printf '\n\033[33m! llll 现在用不了 docker（NAS 的 docker 组里没有这个用户）。\033[0m\n'
+  printf '\n\033[33m! %s 现在用不了 docker（NAS 的 docker 组里没有这个用户）。\033[0m\n' "$NAS_USER"
   printf '  先做一次（二选一，之后就不用再管）：\n\n'
-  printf '  A. 在 NAS 终端执行：sudo usermod -aG docker llll   然后重连 SSH\n'
-  printf '  B. fnOS 网页 → 用户与群组 → llll → 编辑 → 用户组勾选 docker → 保存 → 重连 SSH\n\n'
+  printf '  A. 在 NAS 终端执行：sudo usermod -aG docker %s   然后重连 SSH\n' "$NAS_USER"
+  printf '  B. fnOS 网页 → 用户与群组 → %s → 编辑 → 用户组勾选 docker → 保存 → 重连 SSH\n\n' "$NAS_USER"
   printf '  不想动权限：用 deploy/打包-导入包.sh 生成导入包，在 fnOS Docker 界面导入。\n'
   pause; exit 3
 fi

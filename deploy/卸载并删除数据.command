@@ -3,8 +3,11 @@
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 pause() { if [ -t 0 ]; then printf '\n按回车关闭窗口…'; read -r _; fi; }
-NAS_USER=${QB_NAS_USER:-llll}
-NAS_HOST=${QB_NAS_HOST:-192.168.20.193}
+NAS_USER=${QB_NAS_USER:-}
+NAS_HOST=${QB_NAS_HOST:-}
+if [ -z "$NAS_USER" ] && [ -t 0 ]; then read -r -p "请输入 NAS SSH 用户名: " NAS_USER; fi
+if [ -z "$NAS_HOST" ] && [ -t 0 ]; then read -r -p "请输入 NAS 局域网 IP（如 192.0.2.10）: " NAS_HOST; fi
+[ -n "$NAS_USER" ] && [ -n "$NAS_HOST" ] || { printf '请通过 QB_NAS_USER / QB_NAS_HOST 指定 NAS 连接信息\n' >&2; pause; exit 1; }
 PREFIX=${QB_NAS_PREFIX:-/vol3/1000/qb-nas}
 PROJECT=${QB_NAS_PROJECT:-}
 CONTAINER=${QB_NAS_CONTAINER:-}

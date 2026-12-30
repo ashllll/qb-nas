@@ -310,7 +310,7 @@ async def test_readonly_mode_says_human_words_and_never_looks_like_qb_failure(
         "reason": "strict_mode",
     }
     api.payloads["config"] = {
-        "aria2_rpc_url": "http://192.168.20.193:6800/jsonrpc",
+        "aria2_rpc_url": "http://192.0.2.10:6800/jsonrpc",
         "aria2_save_path": "/vol3/1000/Download",
         "aria2_secret_configured": True,
     }

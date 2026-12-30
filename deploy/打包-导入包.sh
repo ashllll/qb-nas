@@ -2,7 +2,7 @@
 # ============================================================================
 # 生成「给 NAS Docker 界面导入」的压缩包（没有 docker 权限时的备用路径）
 #
-#   用法：QB_NAS_BIND_IP=192.168.20.193 bash deploy/打包-导入包.sh
+#   用法：QB_NAS_BIND_IP=192.0.2.10 bash deploy/打包-导入包.sh
 #   产出：deploy/导入包/qb-nas-import-<日期>.tar.gz
 #   特性（P1-23 / P1-27）：
 #     · 用 git archive HEAD 取干净源码（天然排除 291MB qb-nas/ 与私密目录）
@@ -13,7 +13,7 @@ set -Eeuo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 APP_ROOT=$(cd "$SELF_DIR/.." && pwd)
 OUT="${QB_NAS_PACK_OUT:-$SELF_DIR/导入包}"
-BIND_IP="${QB_NAS_BIND_IP:-192.168.20.193}"
+BIND_IP="${QB_NAS_BIND_IP:-}"
 HOST_PORT="${QB_NAS_PORT:-8899}"
 PLATFORM="${QB_NAS_DOCKER_PLATFORM:-linux/amd64}"
 if [ -n "${PYPI_INDEX+x}" ]; then
@@ -125,7 +125,7 @@ cat > "$B/导入说明.md" <<'DOC'
 3. 打开 fnOS 的 Docker 管理界面：
    - 有 `qb-nas-center-image.tar`：先在「镜像 → 导入」里导入它（linux/amd64 架构）；
    - 「项目 / Compose」→ 新建项目，名称 `qb-nas`，粘贴 `compose.yaml`（预构建版，无 `build:` 段）；
-   - 若只能用官方 python 镜像：先 `mkdir -p /vol3/1000/qb-nas/venv`（属主 llll），再用 `compose.nobuild.yaml`。
+   - 若只能用官方 python 镜像：先 `mkdir -p <NAS_DATA_ROOT>/qb-nas/venv`（属主 <NAS_USER>），再用 `compose.nobuild.yaml`。
 4. 启动后访问 `http://<NAS-LAN-IP>:8899/api/health`（返回 `{"healthy":true,...}`）或 `/api/v1/health`（返回 `{"ok":true,...}`）就成。
 DOC
 

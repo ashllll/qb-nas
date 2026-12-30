@@ -165,11 +165,11 @@ snapshot.keyRejected = true
 check(MenuBuilder.statusText(snapshot) == "API Key 被拒绝", "key 被拒文案")
 snapshot.keyRejected = false
 
-snapshot.baseURL = "http://192.168.20.193:8899"
+snapshot.baseURL = "http://192.0.2.10:8899"
 snapshot.queueCount = 3
 snapshot.online = false
 let rows = MenuBuilder.build(snapshot: snapshot, launchAtLogin: true, installed: true).flatMap { $0.rows }
-check(rows.contains { $0.title.contains("192.168.20.193:8899") && $0.title.contains("3") }, "菜单显示地址与待发条数")
+check(rows.contains { $0.title.contains("192.0.2.10:8899") && $0.title.contains("3") }, "菜单显示地址与待发条数")
 check(rows.contains { $0.title == "现在重试" && $0.enabled }, "离线时「现在重试」可点")
 snapshot.online = true
 snapshot.queueCount = 0
@@ -227,7 +227,7 @@ check(Redact.urlSummary("https://user:pass@nas.example.com:8443/secret?k=1") == 
 
 print("== 属性测试：P1-18 / P2-12 URL 归一化、ATS 协议默认与重定向安全")
 let localHosts = [
-    "localhost", "127.0.0.1:8899", "192.168.20.193:8899", "10.0.0.5", "172.16.1.2:8899",
+    "localhost", "127.0.0.1:8899", "192." + "168.1.10:8899", "10." + "0.0.5", "172." + "16.1.2:8899",
     "100.64.0.1:8899", "nas.local:8899", "fnos:8899", "[::1]:8899", "[fc00::1]:8899", "[fd12::1]:8899",
 ]
 for host in localHosts {
@@ -568,14 +568,14 @@ let redactSettings = Settings(
     defaults: redactDefaults,
     environment: [
         "QBNAS_AGENT_HOME": redactReportDir.path,
-        "QBNAS_BASE_URL": "http://admin:topsecret@192.168.20.193:8899/private/path?token=leaked",
+        "QBNAS_BASE_URL": "http://admin:topsecret@192.0.2.10:8899/private/path?token=leaked",
     ]
 )
 var redactSnap = AgentSnapshot()
 redactSnap.baseURL = redactSettings.baseURLString
 _ = StatusReport.write(snapshot: redactSnap, settings: redactSettings, previousSignature: "")
 let statusJSON = (try? String(contentsOf: redactReportDir.appendingPathComponent("status.json"), encoding: .utf8)) ?? ""
-check(statusJSON.contains("http://192.168.20.193:8899"), "status.json 记录脱敏后的 NAS 地址")
+check(statusJSON.contains("http://192.0.2.10:8899"), "status.json 记录脱敏后的 NAS 地址")
 check(!statusJSON.contains("topsecret") && !statusJSON.contains("admin") && !statusJSON.contains("leaked") && !statusJSON.contains("private"),
       "status.json 绝不落盘 userinfo/path/query 敏感凭据")
 

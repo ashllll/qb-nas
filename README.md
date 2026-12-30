@@ -75,13 +75,13 @@ Magnet Harvester（`qb-nas`）是一套**自托管的磁力采集 → 分类 →
 
 ```bash
 # 1) 同步源码到 /vol3 临时目录（排除虚拟环境与缓存；fnOS 的 /tmp 普通用户不可写）
-ssh llll@192.168.20.193 'mkdir -p /vol3/1000/qb-nas-bootstrap/src'
+ssh <NAS_USER>@192.0.2.10 'mkdir -p <NAS_DATA_ROOT>/qb-nas-bootstrap/src'
 rsync -a --exclude '.git/' --exclude '.venv/' --exclude 'node_modules/' \
   --exclude '__pycache__/' --exclude '.pytest_cache/' --exclude '.ruff_cache/' \
-  ./ llll@192.168.20.193:/vol3/1000/qb-nas-bootstrap/src/
+  ./ <NAS_USER>@192.0.2.10:<NAS_DATA_ROOT>/qb-nas-bootstrap/src/
 
 # 2) 在 NAS 上安装（幂等；已存在的配置与数据会保留）
-ssh llll@192.168.20.193 \
+ssh <NAS_USER>@192.0.2.10 \
   'cd /vol3/1000/qb-nas-bootstrap/src && bash deploy/install.sh --source /vol3/1000/qb-nas-bootstrap/src --commit <short-sha>'
 ```
 
@@ -111,7 +111,7 @@ Key     /vol3/1000/qb-nas/api-key.txt        # 程序通道用，浏览器不需
 安装后跑一次自检（容器、健康、Key、挂载、配置事实源、只监听局域网、kill -9 自愈）：
 
 ```bash
-ssh llll@192.168.20.193 'cd /vol3/1000/qb-nas && bash deploy/verify.sh --crash'
+ssh <NAS_USER>@192.0.2.10 'cd <NAS_DATA_ROOT>/qb-nas && bash deploy/verify.sh --crash'
 ```
 
 **升级**：重复上面的「同步 + install」即可，配置与数据库保留；**卸载**：`bash deploy/uninstall.sh`（默认保留数据，`--purge --yes` 连数据一起删）。
@@ -130,10 +130,10 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 
 在菜单栏图标 →「设置」里填：
 
-| 项       | 说明                                                         |
-| -------- | ------------------------------------------------------------ |
-| NAS 地址 | `http://192.168.20.193:8899`（局域网地址，不要写 localhost） |
-| API Key  | 从 NAS 的 `api-key.txt` 复制；只存钥匙串，不落配置文件       |
+| 项       | 说明                                                                |
+| -------- | ------------------------------------------------------------------- |
+| NAS 地址 | `http://192.0.2.10:8899`（填你的 NAS 局域网地址，不要写 localhost） |
+| API Key  | 从 NAS 的 `api-key.txt` 复制；只存钥匙串，不落配置文件              |
 
 菜单栏状态一眼可读：在线（绿）/ 离线（红，自动退避重试）/ 暂停（灰，暂停期间不读剪贴板）/ 未配置 Key（橙）/ Key 被拒绝（红）。运行数据在：
 
@@ -209,24 +209,24 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 
 配置文件只有一个：`/vol3/1000/qb-nas/config/.env`（600）。网页「保存并测试」写它、`install.sh` 幂等合并它、容器启动读它——**不要**在别处再维护第二份配置。优先级：文件 > 进程环境 > 内置默认；`SERVICE_HOST` / `SERVICE_PORT` / `STORE_DB_PATH` 由 compose 钉死。
 
-| 变量                                                                     | 说明                                                        | 默认                                      |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------- | ----------------------------------------- |
-| `ARIA2_RPC_URL` / `ARIA2_SECRET`                                         | 桥接 JSON-RPC 地址与密钥                                    | 空（先配置）                              |
-| `ARIA2_SAVE_PATH`                                                        | NAS 下载根目录；留空使用桥接默认目录                        | 空                                        |
-| `ARIA2_SYNC_INTERVAL`                                                    | 下载中心状态轮询间隔（秒）                                  | `2.0`                                     |
-| `AUTH_MODE`                                                              | `trusted`（局域网内直接读写）/ `strict`（写必须带 API Key） | `trusted`                                 |
-| `API_KEY`                                                                | 程序通道 `X-API-Key`（Mac 代理等）；浏览器不使用            | 空（strict 下必填）                       |
-| `TRUSTED_HOSTS`                                                          | 额外允许的 Host（域名/反代场景，防 DNS rebinding）          | 空                                        |
-| `TRUSTED_PROXY_IPS`                                                      | 反向代理信任 IP（逗号分隔，开启 `X-Forwarded-Proto/For`）   | 空（禁用）                                |
-| `CORS_ALLOWED_ORIGINS`                                                   | 显式允许的跨源 Origin 白名单（逗号分隔）                    | 空（仅同源）                              |
-| `SITE_COOKIES`                                                           | 需要登录站点的 Cookie 注入，JSON `{"domain": "cookie"}`     | `{}`                                      |
-| `CRAWLER_TIMEOUT` / `CRAWLER_MAX_DEPTH` / `CRAWLER_PER_HOST_CONCURRENCY` | 抓取超时 / 最大深度 / 同一站点并发                          | `30` / `2` / `4`                          |
-| `CRAWLER_ALLOWED_RESOLUTIONS`                                            | 只保留标题含这些标识的条目（默认 4K-only）                  | `2160p,4k,uhd`                            |
-| `CRAWLER_ALLOW_FAKE_IP`                                                  | 允许 mihomo/Clash fake-IP 作为抓取目标（SSRF 豁免）         | `false`                                   |
-| `CRAWLER_EGRESS_PROXY`                                                   | 可选受控 SSRF 出口代理（如 smokescreen）                    | 空（直连）                                |
-| `STORE_BACKEND` / `STORE_DB_PATH`                                        | `sqlite` 或 `memory` 及数据库路径                           | `sqlite` / `data/magnet_items.db`         |
-| `MIN_DISK_SPACE_GB`                                                      | 磁盘告警阈值                                                | `10.0`                                    |
-| `LOG_LEVEL` / `LOG_FILE`                                                 | 日志级别与文件输出（轮转）                                  | `INFO` / 控制台                           |
+| 变量                                                                     | 说明                                                        | 默认                              |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------- | --------------------------------- |
+| `ARIA2_RPC_URL` / `ARIA2_SECRET`                                         | 桥接 JSON-RPC 地址与密钥                                    | 空（先配置）                      |
+| `ARIA2_SAVE_PATH`                                                        | NAS 下载根目录；留空使用桥接默认目录                        | 空                                |
+| `ARIA2_SYNC_INTERVAL`                                                    | 下载中心状态轮询间隔（秒）                                  | `2.0`                             |
+| `AUTH_MODE`                                                              | `trusted`（局域网内直接读写）/ `strict`（写必须带 API Key） | `trusted`                         |
+| `API_KEY`                                                                | 程序通道 `X-API-Key`（Mac 代理等）；浏览器不使用            | 空（strict 下必填）               |
+| `TRUSTED_HOSTS`                                                          | 额外允许的 Host（域名/反代场景，防 DNS rebinding）          | 空                                |
+| `TRUSTED_PROXY_IPS`                                                      | 反向代理信任 IP（逗号分隔，开启 `X-Forwarded-Proto/For`）   | 空（禁用）                        |
+| `CORS_ALLOWED_ORIGINS`                                                   | 显式允许的跨源 Origin 白名单（逗号分隔）                    | 空（仅同源）                      |
+| `SITE_COOKIES`                                                           | 需要登录站点的 Cookie 注入，JSON `{"domain": "cookie"}`     | `{}`                              |
+| `CRAWLER_TIMEOUT` / `CRAWLER_MAX_DEPTH` / `CRAWLER_PER_HOST_CONCURRENCY` | 抓取超时 / 最大深度 / 同一站点并发                          | `30` / `2` / `4`                  |
+| `CRAWLER_ALLOWED_RESOLUTIONS`                                            | 只保留标题含这些标识的条目（默认 4K-only）                  | `2160p,4k,uhd`                    |
+| `CRAWLER_ALLOW_FAKE_IP`                                                  | 允许 mihomo/Clash fake-IP 作为抓取目标（SSRF 豁免）         | `false`                           |
+| `CRAWLER_EGRESS_PROXY`                                                   | 可选受控 SSRF 出口代理（如 smokescreen）                    | 空（直连）                        |
+| `STORE_BACKEND` / `STORE_DB_PATH`                                        | `sqlite` 或 `memory` 及数据库路径                           | `sqlite` / `data/magnet_items.db` |
+| `MIN_DISK_SPACE_GB`                                                      | 磁盘告警阈值                                                | `10.0`                            |
+| `LOG_LEVEL` / `LOG_FILE`                                                 | 日志级别与文件输出（轮转）                                  | `INFO` / 控制台                   |
 
 > 时间约定：数据与接口时间戳一律 **UTC-aware**（`+00:00`，来自 `utils/timeutil.utc_now()`）；前端经 `MagnetTime.parse` 按数值毫秒比较，不要写入 naive 时间戳。
 
@@ -245,10 +245,10 @@ NAS 的默认出口必须是**直连**（BT/PT 绝不能走代理），但抓取
 
 ```yaml
 rules:
-  - AND,((SRC-IP-CIDR,192.168.20.193/32),(DOMAIN-SUFFIX,github.com)),GitHub Download
-  - AND,((SRC-IP-CIDR,192.168.20.193/32),(DOMAIN-SUFFIX,pypi.org)),Package Download
-  - AND,((SRC-IP-CIDR,192.168.20.193/32),(DOMAIN-SUFFIX,huggingface.co)),Model Download
-  - SRC-IP-CIDR,192.168.20.193/32,DIRECT # NAS 其余流量（含 BT/PT）全部直连
+  - AND,((SRC-IP-CIDR,192.0.2.10/32),(DOMAIN-SUFFIX,github.com)),GitHub Download
+  - AND,((SRC-IP-CIDR,192.0.2.10/32),(DOMAIN-SUFFIX,pypi.org)),Package Download
+  - AND,((SRC-IP-CIDR,192.0.2.10/32),(DOMAIN-SUFFIX,huggingface.co)),Model Download
+  - SRC-IP-CIDR,192.0.2.10/32,DIRECT # NAS 其余流量（含 BT/PT）全部直连
 ```
 
 判断链条：抓取报 `sslerror` / 超时 → 先在 NAS 上 `curl -v https://目标站`；再看网关日志有没有把 NAS 的流量判成 `DIRECT`；最后才怀疑服务本身。若使用 fake-IP，需要把 `CRAWLER_ALLOW_FAKE_IP=true`（或让目标域名走真实 IP）。

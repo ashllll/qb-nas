@@ -189,7 +189,7 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("地址").font(.caption).foregroundStyle(.secondary)
-                TextField("http://192.168.20.193:8899", text: $model.address)
+                TextField("http://192.0.2.10:8899", text: $model.address)
                     .textFieldStyle(.roundedBorder)
             }
 

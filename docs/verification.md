@@ -39,7 +39,7 @@ ruff check magnet_harvester tests
 
 ```bash
 SMOKE_CRAWL_URL="https://example-site/page" \
-SMOKE_ARIA2_RPC_URL="http://192.168.20.193:6800/jsonrpc" \
+SMOKE_ARIA2_RPC_URL="http://192.0.2.10:6800/jsonrpc" \
 SMOKE_ARIA2_SECRET="****" \
   python scripts/smoke_production.py
 

@@ -8,7 +8,7 @@ import Security
 public typealias AgentSettings = Settings
 
 public struct Settings: @unchecked Sendable {
-    public static let defaultBaseURL = "http://192.168.20.193:8899"
+    public static let defaultBaseURL = ""
 
     public let defaults: UserDefaults
     public let environment: [String: String]

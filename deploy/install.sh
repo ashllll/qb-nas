@@ -2,7 +2,7 @@
 # ============================================================================
 # qb-nas 中心服务 · NAS 容器化安装（Docker / docker compose）
 #
-#   在 NAS 上以 llll 运行（需要能用 docker；见下面「没有 docker 权限怎么办」）。
+#   在 NAS 上以普通用户运行（需要能用 docker；见下面「没有 docker 权限怎么办」）。
 #   · 代码 → <prefix>/app（构建上下文）
 #   · 配置 → <prefix>/config/.env（600）——唯一事实源：界面写它、本脚本写它、容器读它
 #   · 数据 → <prefix>/data，日志走 docker logs；两者都在 /vol3（存储空间 3）
@@ -14,8 +14,8 @@
 #   指定 ref：    bash deploy/install.sh --git-ref stage/resident
 #
 #   没有 docker 权限怎么办（任选其一，装完即用）：
-#     sudo usermod -aG docker llll     # 然后重新登录 SSH（新会话才带新组）
-#     fnOS 网页 → 用户与群组 → llll → 编辑 → 用户组勾选 docker → 保存 → 重新登录
+#     sudo usermod -aG docker "$USER"  # 然后重新登录 SSH（新会话才带新组）
+#     fnOS 网页 → 用户与群组 → <NAS_USER> → 编辑 → 用户组勾选 docker → 保存 → 重新登录
 #   两条都不想做：把 compose.yaml + 镜像 tar 交给用户在 fnOS Docker 界面导入（见 README）。
 # ============================================================================
 set -Eeuo pipefail
@@ -84,7 +84,7 @@ usage() {
 参数：
   --prefix DIR        安装根目录（默认 /vol3/1000/qb-nas；必须在 /vol3 下）
   --port N            对外端口（默认 8899，容器内固定 8899）
-  --bind-ip ADDR      只在这个局域网地址上监听（默认自动探测，如 192.168.20.193）
+  --bind-ip ADDR      只在这个局域网地址上监听（默认自动探测，如 192.0.2.10）
   --project NAME      compose 项目名（默认 qb-nas）
   --container NAME    容器名（默认 qb-nas-center）
   --image TAG         镜像标签（默认 qb-nas-center:local）
@@ -189,7 +189,7 @@ if [ -z "$BIND_IP" ]; then
   warn "没探测到局域网 IP，退回 0.0.0.0（所有网卡）；可用 --bind-ip 指定"
 fi
 case "$BIND_IP" in
-  *[!0-9.]*) die "非法的 --bind-ip：$BIND_IP（要 IPv4 字面量，如 192.168.20.193）" ;;
+  *[!0-9.]*) die "非法的 --bind-ip：$BIND_IP（要 IPv4 字面量，如 192.0.2.10）" ;;
 esac
 # 端口只绑在局域网地址上（verify.sh 会检查），所以主机侧探活也必须走这个地址，
 # 不能用 127.0.0.1（那样自检会假失败）。
@@ -205,7 +205,7 @@ dim "项目   $PROJECT · 容器 $CONTAINER · 镜像 $IMAGE"
 
 # ── 0. 现场检查 ──────────────────────────────────────────────────────────────
 step "0/8 检查现场"
-[ "$(id -u)" -ne 0 ] || die "请用普通用户（llll）运行，不要用 root"
+[ "$(id -u)" -ne 0 ] || die "请用普通用户（如 ${SUDO_USER:-<NAS_USER>}）运行，不要用 root"
 command -v curl >/dev/null || die "没有 curl"
 case "$PREFIX" in
   /vol3/*) : ;;
@@ -227,7 +227,7 @@ if ! command -v docker >/dev/null 2>&1; then
   warn "未检测到 docker 命令（--prepare/--no-start 模式仅准备文件）"
 elif ! docker info >/dev/null 2>&1; then
   DOCKER_OK=0
-  printf '\n%s! 当前用户 llll 用不了 docker（socket 属 root:docker，660）%s\n' "$c_warn" "$c_0" >&2
+  printf '\n%s! 当前用户 %s 用不了 docker（socket 属 root:docker，660）%s\n' "$c_warn" "${USER:-current}" "$c_0" >&2
   printf '  先把代码/配置/compose 摆到 %s，容器这一步等权限或界面导入。\n' "$PREFIX" >&2
 fi
 if command -v docker >/dev/null 2>&1; then
@@ -819,7 +819,7 @@ if [ "$DOCKER_OK" != "1" ]; then
   文件都摆好了，还差容器这一步。二选一：
 
   A. 给权限后一条命令（会构建镜像并起容器）：
-       sudo usermod -aG docker llll        # 或 fnOS 网页把 llll 勾进 docker 组
+       sudo usermod -aG docker "$USER"     # 或 fnOS 网页把当前用户勾进 docker 组
        # 重新登录 SSH 后：
        bash $PREFIX/deploy/install.sh
 

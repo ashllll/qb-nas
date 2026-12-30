@@ -24,7 +24,7 @@
 
 ## 配置的唯一事实源（别绕开它）
 
-只有一份配置文件：`/vol3/1000/qb-nas/config/.env`（600，属主 llll `1000:1001`）。
+只有一份配置文件：`<NAS_DATA_ROOT>/qb-nas/config/.env`（600，属主 `<NAS_USER>` `1000:1001`）。
 
 | 谁                   | 怎么碰它                                                                                              |
 | -------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -53,15 +53,15 @@
 
 ## 装（推荐：Mac 上双击）
 
-双击 `安装.command`。它 ssh 到 `llll@192.168.20.193`，把当前这份工作副本 rsync 到 NAS 的临时目录，用 `install.sh --source` 构建，完成后把地址和 API Key 打出来。
+双击 `安装.command`。它 ssh 到 `<NAS_USER>@192.0.2.10`（通过 `QB_NAS_USER` / `QB_NAS_HOST` 指定），把当前这份工作副本 rsync 到 NAS 的临时目录，用 `install.sh --source` 构建，完成后把地址和 API Key 打出来。
 
 等价的单条命令（在 Mac 上；fnOS 的 `/tmp` 对普通用户不可写，统一落 `/vol3/1000/qb-nas-bootstrap/src`）：
 
 ```bash
-ssh llll@192.168.20.193 'mkdir -p /vol3/1000/qb-nas-bootstrap/src'
+ssh <NAS_USER>@192.0.2.10 'mkdir -p <NAS_DATA_ROOT>/qb-nas-bootstrap/src'
 rsync -a --exclude '.git/' --exclude '.venv/' --exclude 'node_modules/' --exclude '__pycache__/' \
-  ./ llll@192.168.20.193:/vol3/1000/qb-nas-bootstrap/src/
-ssh llll@192.168.20.193 \
+  ./ <NAS_USER>@192.0.2.10:<NAS_DATA_ROOT>/qb-nas-bootstrap/src/
+ssh <NAS_USER>@192.0.2.10 \
   'cd /vol3/1000/qb-nas-bootstrap/src && bash deploy/install.sh --source /vol3/1000/qb-nas-bootstrap/src --commit <short-sha>'
 ```
 
@@ -82,16 +82,16 @@ bash deploy/install.sh --test      # /vol3/1000/qb-nas-test + 18999 + qb-nas-tes
 
 ## 没有 docker 权限怎么办
 
-现场：`docker` CLI 28.5.2、compose v2.40.3 都在，dockerd 常驻，socket `/var/run/docker.sock` 是 `root:docker 660`，`llll` 不在 `docker` 组、`sudo` 要密码。三条路径：
+现场：`docker` CLI 28.5.2、compose v2.40.3 都在，dockerd 常驻，socket `/var/run/docker.sock` 是 `root:docker 660`，当前用户不在 `docker` 组、`sudo` 要密码。三条路径：
 
-1. **把 `llll` 加进 docker 组（推荐，一次动作，之后全自动）**
-   - NAS 终端：`sudo usermod -aG docker llll`，然后断开重连 SSH（新会话才带新组）；
-   - 或 fnOS 网页 → 用户与群组 → `llll` → 编辑 → 用户组勾选 `docker` → 保存 → 重连 SSH。
+1. **把当前用户加进 docker 组（推荐，一次动作，之后全自动）**
+   - NAS 终端：`sudo usermod -aG docker <NAS_USER>`，然后断开重连 SSH（新会话才带新组）；
+   - 或 fnOS 网页 → 用户与群组 → `<NAS_USER>` → 编辑 → 用户组勾选 `docker` → 保存 → 重连 SSH。
 2. **用 sudo 跑一次**：`sudo -v` 拿到票据后立刻 `sudo bash deploy/install.sh`。不推荐：`/vol3/1000/qb-nas` 会变成 root 所有，之后普通用户改配置/看库都别扭。
 3. **交给 NAS 的 Docker 界面导入**：运行 `bash deploy/打包-导入包.sh`（在能跑 docker 的机器上会顺手 `docker save` 出镜像 tar；在 NAS 上没权限时只打代码+compose），然后在 fnOS Docker 界面：
    - 「镜像」→ 导入 `qb-nas-center-*.tar`（如果有）；
    - 「项目 / Compose」→ 新建，粘 `compose.yaml`（删掉 `build:` 段，`image:` 指向导入的镜像），数据目录选 `/vol3/1000/qb-nas/data`；
-   - 端口映射 `8899:8899`（或只绑局域网 `192.168.20.193:8899:8899`），重启策略 `unless-stopped`；
+   - 端口映射 `8899:8899`（或只绑局域网 `192.0.2.10:8899:8899`），重启策略 `unless-stopped`；
      配置目录 `config/` 挂到 `/config`，`ENV_FILE=/config/.env`，**不要**加 `env_file`。
      界面不支持 compose 构建时，用导入的镜像跑，不依赖 `build`。
 
@@ -99,19 +99,19 @@ bash deploy/install.sh --test      # /vol3/1000/qb-nas-test + 18999 + qb-nas-tes
 
 ```bash
 docker ps --filter name=qb-nas-center             # Up (healthy)，restart=unless-stopped
-curl http://192.168.20.193:8899/api/health        # {"healthy":true,...}（端口只绑局域网 IP，不用 127.0.0.1）
-curl http://192.168.20.193:8899/api/v1/health     # {"ok":true,...}
+curl http://192.0.2.10:8899/api/health        # {"healthy":true,...}（端口只绑局域网 IP，不用 127.0.0.1）
+curl http://192.0.2.10:8899/api/v1/health     # {"ok":true,...}
 docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' qb-nas-center   # unless-stopped
 bash /vol3/1000/qb-nas/verify.sh --crash          # 容器内 kill 应用进程验证自动拉起（docker kill 属于手动停止，unless-stopped 故意不拉起）
-docker restart qb-nas-center && curl http://192.168.20.193:8899/api/health  # 数据还在（同一份 SQLite）
+docker restart qb-nas-center && curl http://192.0.2.10:8899/api/health  # 数据还在（同一份 SQLite）
 ss -ltn | grep 8899                                # 监听面
 docker logs --tail 50 qb-nas-center
 ```
 
 ## 坑
 
-- **只监听局域网**：默认把端口绑在 NAS 的局域网地址上（`--bind-ip`，自动探测，如 `192.168.20.193:8899`），不占 `0.0.0.0`/`[::]`；`verify.sh` 会检查绑定地址。换 IP 后重跑 install.sh 即可。
-- **IP 是 DHCP**：`192.168.20.193` 由路由器分配（`dynamic`）。Mac 代理填的是这个地址，换 IP 就要改；建议在路由器上给它固定租约。
+- **只监听局域网**：默认把端口绑在 NAS 的局域网地址上（`--bind-ip`，自动探测，如 `192.0.2.10:8899`），不占 `0.0.0.0`/`[::]`；`verify.sh` 会检查绑定地址。换 IP 后重跑 install.sh 即可。
+- **IP 是 DHCP**：`192.0.2.10`（示例地址）由路由器分配（`dynamic`）。Mac 代理填的是这个地址，换 IP 就要改；建议在路由器上给它固定租约。
 - **镜像拉取**：NAS 的 `/etc/docker/daemon.json` 已配镜像加速（`docker.fnnas.com` 等）；构建时 PyPI 自动走阿里云镜像，也可 `--pypi-index` 指定。
 - **浏览器兜底**：默认只装 HTTP 依赖（`CRAWLER_HTTP_FIRST=true`）；确实需要跑 JS 时加 `--with-browser` 重建镜像（装 Chromium，镜像大 ~400MB）。
 - **飞牛下载中心**：先在 NAS 安装 [aria2bridge FPK](https://github.com/jjsxjxj/fnos-aria2-bridge/releases/latest)（x86_64，需要 Python 3.12 应用）。桥接使用未开两步验证的专用低权限账号，主账号保留两步验证。网页连接设置填写 `http://<NAS-IP>:6800/jsonrpc`、RPC 密钥及可选 `/volN/...` 下载目录；密钥写入 `config/.env` 的 `ARIA2_SECRET`。只对可信局域网开放桥接，禁止公网映射：上游当前状态/设置页无鉴权，RPC 也接受缺省 token。
