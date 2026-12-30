@@ -709,6 +709,9 @@ for badWithQueryOrFrag in [
 ] {
     check(Settings.normalizedBaseURL(from: badWithQueryOrFrag) == nil, "normalizedBaseURL 拒绝含 query/fragment 地址：\(badWithQueryOrFrag)")
 }
+check(Settings.normalizedBaseURL(from: "http://192.0.2.10:8899")?.absoluteString == "http://192.0.2.10:8899", "显式 http:// scheme 不被重复拼接", detail: Settings.normalizedBaseURL(from: "http://192.0.2.10:8899")?.absoluteString ?? "nil")
+check(Settings.normalizedBaseURL(from: "https://nas.example.com:8443/sub")?.absoluteString == "https://nas.example.com:8443/sub", "显式 https:// scheme 保留原路径", detail: Settings.normalizedBaseURL(from: "https://nas.example.com:8443/sub")?.absoluteString ?? "nil")
+check(Settings.normalizedBaseURL(from: "://192.0.2.10:8899") == nil, "空 scheme 被拒绝")
 check(MenuBuilder.prettyAddress("http://[::1]:8899") == "[::1]:8899", "MenuBuilder.prettyAddress 保留 IPv6 方括号与端口", detail: MenuBuilder.prettyAddress("http://[::1]:8899"))
 check(MenuBuilder.prettyAddress("::1") == "[::1]", "MenuBuilder.prettyAddress 裸 IPv6 包方括号", detail: MenuBuilder.prettyAddress("::1"))
 check(MenuBuilder.prettyAddress("[fd00::1]:8899") == "[fd00::1]:8899", "MenuBuilder.prettyAddress ULA IPv6 包方括号", detail: MenuBuilder.prettyAddress("[fd00::1]:8899"))

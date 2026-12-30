@@ -124,9 +124,10 @@ public struct Settings: @unchecked Sendable {
 
         let schemePrefix: String?
         let remainder: Substring
-        let firstPathOrQuery = trimmed.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? trimmed.endIndex
-        if let schemeRange = trimmed[..<firstPathOrQuery].range(of: "://") {
+        if let schemeRange = trimmed.range(of: "://"),
+           !trimmed[..<schemeRange.lowerBound].contains(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
             let rawScheme = trimmed[..<schemeRange.lowerBound]
+            guard !rawScheme.isEmpty else { return nil }
             schemePrefix = "\(rawScheme)://"
             remainder = trimmed[schemeRange.upperBound...]
         } else {
@@ -144,7 +145,7 @@ public struct Settings: @unchecked Sendable {
             authority = "[\(encodeIPv6ZonePercent(authority))]"
         } else if authority.hasPrefix("["), let closeIdx = authority.firstIndex(of: "]") {
             let inside = String(authority[authority.index(after: authority.startIndex)..<closeIdx])
-            let afterBracket = String(authority[closeIdx...])
+            let afterBracket = String(authority[authority.index(after: closeIdx)...])
             authority = "[\(encodeIPv6ZonePercent(inside))]\(afterBracket)"
         }
 

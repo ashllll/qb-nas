@@ -62,7 +62,7 @@ public enum StatusReport {
             results: snapshot.results
         )
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let data = try? encoder.encode(payload) else { return previousSignature }
         let file = dir.appendingPathComponent("status.json")
         try? data.write(to: file, options: [.atomic])
