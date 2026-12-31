@@ -190,6 +190,89 @@ def sanitize_trusted_proxy_ips(raw: str) -> tuple[str, list[str]]:
     return ",".join(valid), rejected
 
 
+def sanitize_dns_servers(raw: str) -> tuple[list[str], list[str]]:
+    """校验并去重容器自定义 DNS 地址列表（逗号或空白分隔）。
+
+    仅接受单播 IPv4/IPv6 字面量，拦截空串、域名、CIDR、未指定地址、组播、链路本地与
+    环回地址（Docker 会剔除容器内 127.0.0.0/8 / ::1 并静默回退公网 DNS）。
+    """
+    validate_no_ctrl(str(raw or ""), "CONTAINER_DNS")
+    text = str(raw or "").strip()
+    if not text:
+        return [], []
+    valid: list[str] = []
+    rejected: list[str] = []
+    seen: set[str] = set()
+    for token in re.split(r"[\s,]+", text):
+        if not token:
+            continue
+        if "/" in token or "%" in token:
+            rejected.append(token)
+            continue
+        try:
+            addr = ipaddress.ip_address(token)
+        except ValueError:
+            rejected.append(token)
+            continue
+        check_addr: ipaddress.IPv4Address | ipaddress.IPv6Address = addr
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            check_addr = addr.ipv4_mapped
+        if (
+            check_addr.is_unspecified
+            or check_addr.is_loopback
+            or check_addr.is_multicast
+            or check_addr.is_link_local
+        ):
+            rejected.append(token)
+            continue
+        norm = str(addr)
+        if norm not in seen:
+            seen.add(norm)
+            valid.append(norm)
+    return valid, rejected
+
+
+def inject_compose_dns(rendered_yaml: str, dns_servers: list[str]) -> str:
+    """在已渲染的 Compose YAML ``services.center`` 段按需注入合法的 ``dns:`` 列表。"""
+    if not dns_servers:
+        return rendered_yaml
+    valid, rejected = sanitize_dns_servers(",".join(dns_servers))
+    if rejected or not valid:
+        bad = ", ".join(rejected) if rejected else "empty"
+        raise ValueError(f"CONTAINER_DNS 包含非法或不可用 DNS 地址: {bad}")
+    anchor = "\n    ports:\n"
+    if anchor not in rendered_yaml:
+        raise ValueError("Compose 模板缺少 services.center.ports 锚点，无法注入 dns")
+    dns_lines = "\n    dns:\n" + "".join(f'      - "{ip}"\n' for ip in valid)
+    return rendered_yaml.replace(anchor, dns_lines + "    ports:\n", 1)
+
+
+def extract_compose_dns(compose_text: str) -> list[str]:
+    """从已有 compose.yaml 提取合法的 ``dns:`` 地址列表（供幂等重装保留）。"""
+    lines = compose_text.splitlines()
+    collected: list[str] = []
+    in_dns = False
+    dns_indent = 0
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if not in_dns:
+            if stripped == "dns:":
+                in_dns = True
+                dns_indent = indent
+            continue
+        if indent <= dns_indent:
+            break
+        if stripped.startswith("-"):
+            item = stripped[1:].strip().strip("'\"")
+            if item:
+                collected.append(item)
+    valid, _ = sanitize_dns_servers(",".join(collected))
+    return valid
+
+
 def format_dotenv_value(value: str) -> str:
     """将值安全格式化为单行单引号/双引号字面量（与 python-dotenv 兼容）。"""
     validate_no_ctrl(value, "env_value")
@@ -202,7 +285,7 @@ def format_dotenv_value(value: str) -> str:
 def _cli(argv: list[str]) -> int:
     if len(argv) < 2:
         print(
-            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|list-keys|sanitize-trusted-proxies|format|validate|dump-json>",
+            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|list-keys|sanitize-trusted-proxies|sanitize-dns|extract-compose-dns|format|validate|dump-json>",
             file=sys.stderr,
         )
         return 2
@@ -220,11 +303,20 @@ def _cli(argv: list[str]) -> int:
                 return 2
             k, v = pair.split("=", 1)
             mapping[k] = v
+        raw_dns_arg = mapping.pop("CONTAINER_DNS", "") if cmd == "render-compose" else ""
+        validate_no_ctrl(raw_dns_arg, "CONTAINER_DNS")
+        raw_dns = raw_dns_arg.strip()
         rendered = render_template(
             tpl_path.read_text(encoding="utf-8"),
             mapping,
             escape_dollars=(cmd == "render-compose"),
         )
+        if raw_dns:
+            valid_dns, rejected_dns = sanitize_dns_servers(raw_dns)
+            if rejected_dns or not valid_dns:
+                bad = ", ".join(rejected_dns) if rejected_dns else raw_dns
+                raise ValueError(f"CONTAINER_DNS 包含非法或不可用 DNS 地址: {bad}")
+            rendered = inject_compose_dns(rendered, valid_dns)
         out_path.write_text(rendered, encoding="utf-8")
         return 0
 
@@ -286,6 +378,24 @@ def _cli(argv: list[str]) -> int:
         cleaned, rejected = sanitize_trusted_proxy_ips(argv[2])
         sys.stdout.write(cleaned)
         return 1 if rejected else 0
+
+    if cmd == "sanitize-dns":
+        if len(argv) != 3:
+            return 2
+        valid_dns, rejected_dns = sanitize_dns_servers(argv[2])
+        sys.stdout.write(",".join(valid_dns))
+        return 1 if rejected_dns else 0
+
+    if cmd == "extract-compose-dns":
+        if len(argv) != 3:
+            return 2
+        cp = Path(argv[2])
+        if not cp.exists():
+            return 0
+        sys.stdout.write(
+            ",".join(extract_compose_dns(cp.read_text(encoding="utf-8", errors="replace")))
+        )
+        return 0
 
     if cmd == "dump-json":
         if len(argv) != 3:

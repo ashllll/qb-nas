@@ -104,6 +104,59 @@ def test_refuses_volume_root_and_system_dirs(tmp_path: Path, prefix: str) -> Non
 
 
 @pytest.mark.skipif(BASH is None, reason="需要 bash")
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "/tmp",
+        "/private",
+        "/private/tmp",
+        "/private/etc/nginx",
+        "/private/var/folders/zz",
+        "/etc/nginx",
+        "/Users/alice",
+        "/System/Library",
+    ],
+)
+def test_refuses_macos_tmp_private_and_user_roots_even_with_allow_any_disk(
+    tmp_path: Path, prefix: str
+) -> None:
+    r = _run(prefix, "--allow-any-disk", "--purge", "--yes", tmp_base=tmp_path)
+    assert r.returncode != 0, prefix
+    assert "✗" in r.stderr, prefix
+
+
+@pytest.mark.skipif(BASH is None, reason="需要 bash")
+def test_install_rejects_invalid_dns_before_touching_prefix(tmp_path: Path) -> None:
+    assert BASH is not None
+    install_sh = ROOT / "deploy" / "install.sh"
+    target = tmp_path / "never-created-prefix"
+    env = dict(os.environ)
+    if sys.platform == "win32":
+        env["MSYS_NO_PATHCONV"] = "1"
+        env["MSYS2_ARG_CONV_EXCL"] = "*"
+    r = subprocess.run(
+        [
+            BASH,
+            _to_bash_path(install_sh),
+            "--prefix",
+            _to_bash_path(target),
+            "--allow-any-disk",
+            "--prepare",
+            "--dns",
+            "127.0.0.1",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=30,
+    )
+    assert r.returncode != 0
+    assert not target.exists()
+
+
+@pytest.mark.skipif(BASH is None, reason="需要 bash")
 def test_refuses_purge_without_managed_marker(tmp_path: Path) -> None:
     unrelated = tmp_path / "important-user-data"
     unrelated.mkdir(parents=True)

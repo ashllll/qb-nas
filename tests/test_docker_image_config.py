@@ -6,8 +6,17 @@ import re
 from pathlib import Path
 
 import yaml
+from hypothesis import given
+from hypothesis import strategies as st
+import pytest
 
-from deploy.lib_env import render_template
+from deploy.lib_env import (
+    _cli,
+    extract_compose_dns,
+    inject_compose_dns,
+    render_template,
+    sanitize_dns_servers,
+)
 from magnet_harvester.classifier.keyword_recognizer import KeywordCategoryRecognizer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,3 +102,139 @@ def test_compose_nobuild_rendered_yaml_valid_and_complete():
         "/srv/qb-nas/logs:/logs",
     ]
     assert center["environment"]["PYPI_INDEX"] == "https://pypi.example.com/simple/"
+    assert "dns" not in center
+
+
+def test_sanitize_dns_servers_filters_unsafe_and_deduplicates():
+    valid, rejected = sanitize_dns_servers(
+        "192.0.2.1, 198.51.100.53  192.0.2.1, 2001:db8::53, "
+        "127.0.0.1, ::1, ::ffff:127.0.0.1, 0.0.0.0, ::, "
+        "169.254.1.1, fe80::1, 224.0.0.1, 192.0.2.0/24, dns.example.com"
+    )
+    assert valid == ["192.0.2.1", "198.51.100.53", "2001:db8::53"]
+    assert rejected == [
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "::",
+        "169.254.1.1",
+        "fe80::1",
+        "224.0.0.1",
+        "192.0.2.0/24",
+        "dns.example.com",
+    ]
+
+
+@pytest.mark.parametrize(
+    "tpl_rel",
+    [
+        "deploy/compose.yaml.tpl",
+        "deploy/compose.prebuilt.yaml.tpl",
+        "deploy/docker/compose.nobuild.yaml",
+    ],
+)
+def test_compose_templates_optional_dns_injection_roundtrip(tpl_rel: str, tmp_path: Path):
+    tpl_path = ROOT / tpl_rel
+    out_path = tmp_path / "compose.yaml"
+    base_args = [
+        "PROJECT=qb-nas",
+        "APP=/srv/qb-nas/app",
+        "IMAGE=qb-nas-center:local",
+        "CONTAINER=qb-nas-center",
+        "CONFIG_DIR=/srv/qb-nas/config",
+        "PREFIX=/srv/qb-nas",
+        "BIND_IP=192.0.2.10",
+        "HOST_PORT=8899",
+        "DATA_DIR=/srv/qb-nas/data",
+        "LOG_DIR=/srv/qb-nas/logs",
+        "PYPI_INDEX=https://pypi.example.com/simple/",
+        "WITH_BROWSER=0",
+        "GIT_COMMIT=abcdef1",
+    ]
+    assert _cli(["lib_env.py", "render-compose", str(tpl_path), str(out_path), *base_args]) == 0
+    parsed_no_dns = yaml.safe_load(out_path.read_text(encoding="utf-8"))
+    assert "dns" not in parsed_no_dns["services"]["center"]
+
+    rc = _cli(
+        [
+            "lib_env.py",
+            "render-compose",
+            str(tpl_path),
+            str(out_path),
+            *base_args,
+            "CONTAINER_DNS=192.0.2.1,192.0.2.10",
+        ]
+    )
+    assert rc == 0
+    rendered_text = out_path.read_text(encoding="utf-8")
+    parsed_dns = yaml.safe_load(rendered_text)
+    assert parsed_dns["services"]["center"]["dns"] == ["192.0.2.1", "192.0.2.10"]
+    assert extract_compose_dns(rendered_text) == ["192.0.2.1", "192.0.2.10"]
+
+    with pytest.raises(ValueError, match="CONTAINER_DNS"):
+        _cli(
+            [
+                "lib_env.py",
+                "render-compose",
+                str(tpl_path),
+                str(out_path),
+                *base_args,
+                "CONTAINER_DNS=127.0.0.1",
+            ]
+        )
+
+    with pytest.raises(ValueError, match="CONTAINER_DNS"):
+        _cli(
+            [
+                "lib_env.py",
+                "render-compose",
+                str(tpl_path),
+                str(out_path),
+                *base_args,
+                "CONTAINER_DNS=192.0.2.1\n",
+            ]
+        )
+
+
+@given(
+    octets=st.lists(
+        st.tuples(
+            st.sampled_from([192, 198, 203]),
+            st.integers(min_value=1, max_value=254),
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+def test_property_inject_extract_compose_dns_roundtrip(octets: list[tuple[int, int]]):
+    ips = []
+    for prefix, host in octets:
+        if prefix == 192:
+            ips.append(f"192.0.2.{host}")
+        elif prefix == 198:
+            ips.append(f"198.51.100.{host}")
+        else:
+            ips.append(f"203.0.113.{host}")
+    expected = list(dict.fromkeys(ips))
+    raw = (ROOT / "deploy/docker/compose.nobuild.yaml").read_text(encoding="utf-8")
+    base = render_template(
+        raw,
+        {
+            "PROJECT": "qb-nas",
+            "CONTAINER": "qb-nas-center",
+            "PREFIX": "/srv/qb-nas",
+            "APP": "/srv/qb-nas/app",
+            "CONFIG_DIR": "/srv/qb-nas/config",
+            "DATA_DIR": "/srv/qb-nas/data",
+            "LOG_DIR": "/srv/qb-nas/logs",
+            "BIND_IP": "192.0.2.10",
+            "HOST_PORT": "8899",
+            "PYPI_INDEX": "",
+        },
+        escape_dollars=True,
+    )
+    injected = inject_compose_dns(base, ips)
+    parsed = yaml.safe_load(injected)
+    assert parsed["services"]["center"]["dns"] == expected
+    assert extract_compose_dns(injected) == expected

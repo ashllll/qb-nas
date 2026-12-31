@@ -157,3 +157,39 @@ async def test_remove_disconnects_ws():
 
     assert len(ws.sent) == 0
     broadcaster.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_handle_connection_preserves_outer_cancel_message_when_sender_active():
+    bus = MessageBus()
+    broadcaster = WSBroadcaster(bus=bus)
+    entered_recv = asyncio.Event()
+
+    class BlockingWebSocket(FakeWebSocket):
+        def __init__(self):
+            super().__init__()
+            self.accepted = False
+
+        async def accept(self):
+            self.accepted = True
+
+        async def close(self, code: int = 1000, reason: str = ""):
+            self.closed = True
+
+        async def receive_text(self) -> str:
+            entered_recv.set()
+            await asyncio.Future()
+            return ""
+
+    ws = BlockingWebSocket()
+    task = asyncio.create_task(broadcaster.handle_connection(ws))
+    await asyncio.wait_for(entered_recv.wait(), timeout=2.0)
+    assert broadcaster.active_count == 1
+
+    task.cancel("anyio-cancel-scope-token")
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await task
+
+    assert exc_info.value.args == ("anyio-cancel-scope-token",)
+    assert broadcaster.active_count == 0
+    broadcaster.shutdown()

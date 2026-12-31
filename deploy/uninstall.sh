@@ -80,12 +80,12 @@ if printf '%s\n' "$PREFIX" | grep -Eq '^/vol[0-9]+/[^/]+$'; then
   die "--prefix 不能指向存储卷用户根目录，收到：$RAW_PREFIX"
 fi
 case "$PREFIX" in
-  /tmp/*|/var/tmp/*|/private/tmp/*|/private/var/folders/*) : ;;
-  /etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/root|/root/*|/opt|/opt/*|/boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/var|/home)
+  /tmp/*|/var/tmp/*|/private/tmp/*|/private/var/tmp/*|/private/var/folders/*/*/*) : ;;
+  /tmp|/private|/private/*|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/root|/root/*|/opt|/opt/*|/boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/var|/var/*|/System|/System/*|/Library|/Library/*|/Applications|/Applications/*|/home|/Users)
     die "--prefix 不能指向系统目录：$RAW_PREFIX" ;;
-  /home/*)
-    # 拒绝 /home/<user> 主目录根，仅在至少三级且通过托管校验时放行
-    if ! printf '%s\n' "$PREFIX" | grep -Eq '^/home/[^/]+/[^/]+'; then
+  /home/*|/Users/*)
+    # 拒绝 /home/<user> 或 /Users/<user> 主目录根，仅在至少三级且通过托管校验时放行
+    if ! printf '%s\n' "$PREFIX" | grep -Eq '^/(home|Users)/[^/]+/[^/]+'; then
       die "--prefix 不能指向用户主目录根：$RAW_PREFIX"
     fi ;;
 esac

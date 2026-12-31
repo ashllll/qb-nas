@@ -46,6 +46,11 @@ ALLOW_ANY_DISK=0
 ALLOW_FAKE_IP=""
 LOG_LEVEL=INFO
 BIND_IP=""       # 空=自动探测局域网地址；--bind-ip 可覆盖
+CONTAINER_DNS="${QB_NAS_CONTAINER_DNS:-}"
+CONTAINER_DNS_SET=0
+if [ -n "${QB_NAS_CONTAINER_DNS+x}" ]; then
+  CONTAINER_DNS_SET=1
+fi
 
 c_ok=$'\033[32m'; c_warn=$'\033[33m'; c_err=$'\033[31m'; c_dim=$'\033[2m'; c_0=$'\033[0m'
 if [ ! -t 1 ]; then c_ok=""; c_warn=""; c_err=""; c_dim=""; c_0=""; fi
@@ -57,6 +62,11 @@ die()  { printf '\n%s✗ %s%s\n' "$c_err" "$*" "$c_0" >&2; exit 1; }
 trap 'die "第 $LINENO 行失败（退出码 $?）。上面的输出是原因。"' ERR
 
 lan_ip() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1; }
+default_gw() { ip -4 route show default 2>/dev/null | sed -n 's/.* via \([0-9.]*\).*/\1/p' | head -1; }
+host_resolves_fake_ip() {
+  { getent ahostsv4 example.com 2>/dev/null || getent hosts example.com 2>/dev/null; } \
+    | grep -qE '^198\.1[89]\.'
+}
 
 # 跨平台路径规范化（GNU/BSD/macOS/fnOS 通用，防止 .. 穿越绕过 /vol3 校验）
 canonical_path() {
@@ -99,6 +109,7 @@ usage() {
   --aria2-secret KEY  RPC 密钥（建议在 Web UI 填，避免进入 shell 历史）
   --aria2-path DIR    NAS 下载根目录（留空使用桥接默认目录）
   --allow-fake-ip 0|1 局域网走 mihomo/Clash fake-IP 时设 1（默认自动探测）
+  --dns ADDR[,ADDR]   显式指定容器 DNS（如 192.0.2.1,192.0.2.10；宿主机启用双栈分流 DNS 时自动补齐）
   --with-browser      镜像内装 Chromium（HTTP 优先，通常不需要）
   --test              测试档：prefix=/vol3/1000/qb-nas-test，port=18999，名字都带 -test
   --allow-any-disk    允许装到 /vol3 以外（默认拒绝，用户要求数据只在存储空间 3）
@@ -127,6 +138,7 @@ while [ $# -gt 0 ]; do
     --aria2-path) ARIA2_SAVE_PATH=${2:?}; shift 2 ;;
     --aria2-secret) ARIA2_SECRET=${2:?}; shift 2 ;;
     --allow-fake-ip) ALLOW_FAKE_IP=${2:?}; shift 2 ;;
+    --dns) CONTAINER_DNS=${2?}; CONTAINER_DNS_SET=1; shift 2 ;;
     --with-browser) WITH_BROWSER=1; shift ;;
     --allow-any-disk) ALLOW_ANY_DISK=1; shift ;;
     --test) PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas-test}; HOST_PORT=18999; PROJECT=qb-nas-test; \
@@ -152,6 +164,14 @@ reject_ctrl_chars "--aria2-url" "$ARIA2_RPC_URL"
 reject_ctrl_chars "--aria2-path" "$ARIA2_SAVE_PATH"
 reject_ctrl_chars "--aria2-secret" "$ARIA2_SECRET"
 reject_ctrl_chars "--bind-ip" "$BIND_IP"
+reject_ctrl_chars "--dns" "$CONTAINER_DNS"
+if [ "$CONTAINER_DNS_SET" = "1" ] && [ -n "$CONTAINER_DNS" ]; then
+  SANITIZED_DNS=""
+  SANITIZED_DNS=$(python3 "$SELF_DIR/lib_env.py" sanitize-dns "$CONTAINER_DNS") \
+    || die "--dns / QB_NAS_CONTAINER_DNS 包含非法或不可用 DNS 地址（禁止域名、CIDR、127.0.0.1 与 0.0.0.0）：$CONTAINER_DNS"
+  [ -n "$SANITIZED_DNS" ] || die "--dns / QB_NAS_CONTAINER_DNS 解析后为空：$CONTAINER_DNS"
+  CONTAINER_DNS=$SANITIZED_DNS
+fi
 case "$HOST_PORT" in
   ''|*[!0-9]*) die "非法的 --port：$HOST_PORT" ;;
 esac
@@ -435,7 +455,7 @@ fi
 # 否则所有公开网址都会被判「不安全」。显式 > 旧值 > 现场探测。
 if [ -z "$ALLOW_FAKE_IP" ]; then ALLOW_FAKE_IP=$(old_value CRAWLER_ALLOW_FAKE_IP); fi
 if [ -z "$ALLOW_FAKE_IP" ]; then
-  if getent hosts example.com 2>/dev/null | grep -qE '^198\.1[89]\.'; then
+  if host_resolves_fake_ip; then
     ALLOW_FAKE_IP=1
     info "探测到 fake-IP（example.com → 198.18.0.0/15）：CRAWLER_ALLOW_FAKE_IP=1"
   else
@@ -565,6 +585,20 @@ if [ "$PYPI_INDEX_SET" = "0" ]; then
   [ -n "${PYPI_INDEX:-}" ] || PYPI_INDEX=${QB_NAS_PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}
 fi
 [ -n "$PYPI_INDEX" ] && dim "构建源 $PYPI_INDEX" || dim "构建源 PyPI 官方直连（PYPI_INDEX 为空）"
+# 容器 DNS 优先级：显式 --dns / QB_NAS_CONTAINER_DNS（前置已校验，含显式空串清空）> 上次 compose 已钉死的 dns >
+# 宿主机启用分流 DNS（宿主机自身 IPv4 解析不返回 fake-IP，但 CRAWLER_ALLOW_FAKE_IP=1 期望走透明网关 fake-IP）时自动探测默认网关。
+if [ "$CONTAINER_DNS_SET" = "0" ]; then
+  if [ -f "$COMPOSE" ]; then
+    CONTAINER_DNS=$(python3 "$SELF_DIR/lib_env.py" extract-compose-dns "$COMPOSE" 2>/dev/null || true)
+  fi
+  if [ -z "$CONTAINER_DNS" ] && [ "$ALLOW_FAKE_IP" = "1" ] && ! host_resolves_fake_ip; then
+    GW_IP=$(default_gw || true)
+    if [ -n "$GW_IP" ]; then
+      CONTAINER_DNS=$(python3 "$SELF_DIR/lib_env.py" sanitize-dns "$GW_IP" 2>/dev/null || true)
+    fi
+  fi
+fi
+[ -n "$CONTAINER_DNS" ] && dim "容器 DNS $CONTAINER_DNS"
 python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/compose.yaml.tpl" "$COMPOSE" \
   "PROJECT=$PROJECT" \
   "APP=$APP" \
@@ -578,7 +612,8 @@ python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/compose.yaml.tpl" "$COM
   "LOG_DIR=$LOGS" \
   "PYPI_INDEX=$PYPI_INDEX" \
   "WITH_BROWSER=$WITH_BROWSER" \
-  "GIT_COMMIT=$COMMIT"
+  "GIT_COMMIT=$COMMIT" \
+  "CONTAINER_DNS=$CONTAINER_DNS"
 chmod 640 "$COMPOSE"
 # 备用 compose（界面不能构建时用）：官方镜像 + 首次启动装依赖
 python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.yaml" "$PREFIX/compose.nobuild.yaml" \
@@ -591,7 +626,8 @@ python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.
   "HOST_PORT=$HOST_PORT" \
   "PROJECT=$PROJECT" \
   "CONTAINER=$CONTAINER" \
-  "PYPI_INDEX=$PYPI_INDEX"
+  "PYPI_INDEX=$PYPI_INDEX" \
+  "CONTAINER_DNS=$CONTAINER_DNS"
 chmod 640 "$PREFIX/compose.nobuild.yaml"
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   docker compose -f "$COMPOSE" --project-name "$PROJECT" config >/dev/null \

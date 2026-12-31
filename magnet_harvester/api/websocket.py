@@ -385,15 +385,14 @@ class WSBroadcaster:
             client = self._clients.pop(ws, None)
             self._active_ws.discard(ws)
             if client is not None and client.sender is not None:
-                client.sender.cancel()
-                current = asyncio.current_task()
-                try:
-                    await client.sender
-                except asyncio.CancelledError:
-                    if current is not None and current.cancelling():
-                        raise
-                except Exception:
-                    log.debug("WebSocket sender 任务退出时发生异常", exc_info=True)
+                if not client.sender.done():
+                    client.sender.cancel()
+                await asyncio.wait([client.sender])
+                if not client.sender.cancelled() and client.sender.exception() is not None:
+                    log.debug(
+                        "WebSocket sender 任务退出时发生异常",
+                        exc_info=client.sender.exception(),
+                    )
 
     async def handle_client_message(self, ws: WebSocket, raw: str) -> None:
         try:

@@ -68,6 +68,7 @@ find "$B/app" -type f -exec chmod 644 {} +
 find "$B/app" -type f \( -name '*.sh' -o -name '*.command' \) -exec chmod 755 {} +
 
 DEPLOY_PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas}
+CONTAINER_DNS=${QB_NAS_CONTAINER_DNS:-}
 echo "▶ 生成预构建 compose（绑定局域网 ${BIND_IP}:${HOST_PORT}）"
 python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/compose.prebuilt.yaml.tpl" "$B/compose.yaml" \
   "PROJECT=qb-nas" \
@@ -77,7 +78,8 @@ python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/compose.prebuilt.yaml.t
   "DATA_DIR=${DEPLOY_PREFIX}/data" \
   "LOG_DIR=${DEPLOY_PREFIX}/logs" \
   "BIND_IP=$BIND_IP" \
-  "HOST_PORT=$HOST_PORT"
+  "HOST_PORT=$HOST_PORT" \
+  "CONTAINER_DNS=$CONTAINER_DNS"
 
 python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.yaml" "$B/compose.nobuild.yaml" \
   "PREFIX=${DEPLOY_PREFIX}" \
@@ -89,7 +91,8 @@ python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.
   "HOST_PORT=$HOST_PORT" \
   "PROJECT=qb-nas" \
   "CONTAINER=qb-nas-center" \
-  "PYPI_INDEX=$PYPI_INDEX"
+  "PYPI_INDEX=$PYPI_INDEX" \
+  "CONTAINER_DNS=$CONTAINER_DNS"
 
 cat > "$B/config/.env.template" <<ENVT
 # 配置唯一事实源：${DEPLOY_PREFIX}/config/.env（600）
