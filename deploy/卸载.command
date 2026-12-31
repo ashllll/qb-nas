@@ -2,6 +2,7 @@
 # 双击卸载：停容器、删镜像和程序；数据/日志/API Key 保留（位置参数安全传参）
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
+. ./remote_args.sh || exit 1
 pause() { if [ -t 0 ]; then printf '\n按回车关闭窗口…'; read -r _; fi; }
 NAS_USER=${QB_NAS_USER:-}
 NAS_HOST=${QB_NAS_HOST:-}
@@ -13,8 +14,8 @@ PROJECT=${QB_NAS_PROJECT:-}
 CONTAINER=${QB_NAS_CONTAINER:-}
 IMAGE=${QB_NAS_IMAGE:-}
 printf '\n== 卸载 qb-nas 中心服务（保留数据）==\n'
-ssh -o BatchMode=yes -o ConnectTimeout=8 "$NAS_USER@$NAS_HOST" \
-  bash -s -- "$PREFIX" "$PROJECT" "$CONTAINER" "$IMAGE" <<'EOF' 2>&1 \
+ssh -o BatchMode=yes -o ConnectTimeout=8 -- "$NAS_USER@$NAS_HOST" \
+  "$(remote_bash "$PREFIX" "$PROJECT" "$CONTAINER" "$IMAGE")" <<'EOF' 2>&1 \
   || { printf '\n\033[31m✗ 卸载失败：NAS 连不上，或 %s/uninstall.sh 不存在\033[0m\n' "$PREFIX" >&2; pause; exit 1; }
 set -euo pipefail
 prefix=$1

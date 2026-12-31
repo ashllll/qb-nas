@@ -65,7 +65,7 @@ lan_ip() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/
 default_gw() { ip -4 route show default 2>/dev/null | sed -n 's/.* via \([0-9.]*\).*/\1/p' | head -1; }
 host_resolves_fake_ip() {
   { getent ahostsv4 example.com 2>/dev/null || getent hosts example.com 2>/dev/null; } \
-    | grep -qE '^198\.1[89]\.'
+    | grep -E '^198\.1[89]\.' >/dev/null
 }
 
 # 跨平台路径规范化（GNU/BSD/macOS/fnOS 通用，防止 .. 穿越绕过 /vol3 校验）
@@ -146,7 +146,7 @@ while [ $# -gt 0 ]; do
     --no-start) START=0; shift ;;
     --prepare) START=0; shift ;;   # 只摆文件，不构建/不起容器
     -h|--help) usage; exit 0 ;;
-    *) die "不认识的参数：$1（--help 看用法）" ;;
+    *) die "不认识的参数：${1}（--help 看用法）" ;;
   esac
 done
 
@@ -177,7 +177,16 @@ case "$HOST_PORT" in
 esac
 [ "$HOST_PORT" -ge 1 ] && [ "$HOST_PORT" -le 65535 ] || die "--port 超出范围：$HOST_PORT"
 
+while [ "$PREFIX" != "/" ]; do
+  case "$PREFIX" in
+    */) PREFIX=${PREFIX%/} ;;
+    */.) PREFIX=${PREFIX%/.} ;;
+    *) break ;;
+  esac
+done
+[ ! -L "$PREFIX" ] || die "安装目录不能是链接"
 PREFIX=$(canonical_path "$PREFIX")
+[ -n "$PREFIX" ] && [ "$PREFIX" != / ] || die "需要独立安装目录"
 
 APP="$PREFIX/app"
 DATA="$PREFIX/data"
@@ -191,17 +200,102 @@ CONTAINER_GID=1001
 STAGE=""
 OLD_ENV=""
 NEW_ENV=""
-PRE_UPGRADE_APP=""
-PRE_UPGRADE_ENV=""
-PRE_UPGRADE_COMPOSE=""
-PRE_UPGRADE_KEY=""
+LIVE=("$APP" "$PREFIX/deploy" "$ENV_FILE" "$PREFIX/api-key.txt" "$COMPOSE"
+      "$PREFIX/compose.nobuild.yaml" "$PREFIX/verify.sh" "$PREFIX/uninstall.sh" "$PREFIX/.qb-nas-managed")
+NAMES=(app deploy env key compose nobuild verify uninstall marker)
+SAVED=()
+PRE_UPGRADE_ROOT=""
+CHECK_HELPER=""
+RESTORE_ON_ERROR=0
+BUSINESS_PENDING=0
+
+snapshot_files() {
+  local i src
+  for i in "${!LIVE[@]}"; do
+    src=${LIVE[$i]}
+    SAVED[i]=""
+    [ -e "$src" ] || continue
+    if [ -z "$PRE_UPGRADE_ROOT" ]; then
+      PRE_UPGRADE_ROOT=$(mktemp -d "$RUN/pre-upgrade.XXXXXX")
+    fi
+    SAVED[i]="$PRE_UPGRADE_ROOT/${NAMES[$i]}"
+    cp -a "$src" "${SAVED[$i]}" || die "备份未完成，停止升级 $src"
+    case "${NAMES[$i]}" in
+      env|key|compose|nobuild) chmod 600 "${SAVED[$i]}" ;;
+    esac
+  done
+}
+
+restore_files() {
+  [ -n "$PRE_UPGRADE_ROOT" ] || return 1
+  local restore i j src dst failed=-1
+  # 先检查整个清单，避免缺件时在安装目录遗留私密副本。
+  for i in "${!LIVE[@]}"; do
+    src=${SAVED[$i]}
+    [ -n "$src" ] || continue
+    case "${NAMES[$i]}" in
+      app|deploy) [ -d "$src" ] || return 1 ;;
+      *) [ -f "$src" ] || return 1 ;;
+    esac
+    [ ! -L "$src" ] || return 1
+  done
+  restore=$(mktemp -d "$PREFIX/.restore.XXXXXX") || return 1
+  for i in "${!LIVE[@]}"; do
+    src=${SAVED[$i]}
+    [ -n "$src" ] || continue
+    if ! cp -a "$src" "$restore/ready-$i"; then
+      rm -rf -- "$restore"
+      return 1
+    fi
+  done
+  for i in "${!LIVE[@]}"; do
+    dst=${LIVE[$i]}
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+      mv "$dst" "$restore/current-$i" || { failed=$i; break; }
+    fi
+    # 升级前不存在的文件只移出，不生成替代品。
+    [ -n "${SAVED[$i]}" ] || continue
+    mv "$restore/ready-$i" "$dst" || { failed=$i; break; }
+  done
+  if [ "$failed" -ge 0 ]; then
+    for ((j=failed; j>=0; j--)); do
+      dst=${LIVE[$j]}
+      if [ -n "${SAVED[$j]}" ] && [ ! -e "$restore/ready-$j" ]; then
+        mv "$dst" "$restore/ready-$j" || { warn "无法撤销 $dst"; continue; }
+      fi
+      if [ -e "$restore/current-$j" ] || [ -L "$restore/current-$j" ]; then
+        mv "$restore/current-$j" "$dst" || warn "无法恢复 $dst"
+      fi
+    done
+    warn "回退未完成，保留暂存目录 $restore"
+    return 1
+  fi
+  rm -rf -- "$restore" || warn "未清理回退暂存目录 $restore"
+}
+
 cleanup() {
-  rm -rf ${STAGE:+"$STAGE"} ${OLD_ENV:+"$OLD_ENV"} ${NEW_ENV:+"$NEW_ENV"} \
-    ${PRE_UPGRADE_APP:+"$PRE_UPGRADE_APP"} \
-    ${PRE_UPGRADE_ENV:+"$PRE_UPGRADE_ENV"} ${PRE_UPGRADE_COMPOSE:+"$PRE_UPGRADE_COMPOSE"} \
-    ${PRE_UPGRADE_KEY:+"$PRE_UPGRADE_KEY"}
+  local status=$?
+  if [ "$status" -ne 0 ] && [ "$RESTORE_ON_ERROR" = 1 ] && [ -n "$PRE_UPGRADE_ROOT" ]; then
+    restore_files || warn "未能确认升级前文件恢复完整"
+  fi
+  rm -rf -- ${STAGE:+"$STAGE"}
+  rm -f -- ${OLD_ENV:+"$OLD_ENV"} ${NEW_ENV:+"$NEW_ENV"} ${CHECK_HELPER:+"$CHECK_HELPER"}
+  if [ -n "$PRE_UPGRADE_ROOT" ] && [ -d "$PRE_UPGRADE_ROOT" ]; then
+    warn "升级前文件保留在 ${PRE_UPGRADE_ROOT}，含私密配置，请勿对外分享"
+  fi
 }
 trap cleanup EXIT
+
+for target in "$RUN" "$DATA" "$LOGS" "$CONFIG_DIR" "$PREFIX/backup" "$PREFIX/venv" "${LIVE[@]:0:2}"; do
+  if [ -L "$target" ] || { [ -e "$target" ] && [ ! -d "$target" ]; }; then
+    die "目录为链接或类型异常，停止安装 $target"
+  fi
+done
+for target in "${LIVE[@]:2}" "$DATA/.env" "$PREFIX/.env" "$RUN"/{build,up,rollback}.log "$PREFIX/部署信息.txt"; do
+  if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+    die "文件为链接或类型异常，停止安装 $target"
+  fi
+done
 
 if [ -z "$BIND_IP" ]; then BIND_IP=$(lan_ip || true); fi
 if [ -z "$BIND_IP" ]; then
@@ -209,7 +303,7 @@ if [ -z "$BIND_IP" ]; then
   warn "没探测到局域网 IP，退回 0.0.0.0（所有网卡）；可用 --bind-ip 指定"
 fi
 case "$BIND_IP" in
-  *[!0-9.]*) die "非法的 --bind-ip：$BIND_IP（要 IPv4 字面量，如 192.0.2.10）" ;;
+  *[!0-9.]*) die "非法的 --bind-ip：${BIND_IP}（要 IPv4 字面量，如 192.0.2.10）" ;;
 esac
 # 端口只绑在局域网地址上（verify.sh 会检查），所以主机侧探活也必须走这个地址，
 # 不能用 127.0.0.1（那样自检会假失败）。
@@ -264,10 +358,10 @@ if command -v docker >/dev/null 2>&1; then
 fi
 
 # 端口占用（同端口被别的容器/进程占了先停；严格锚定容器名与端口映射，避免前缀误判）
-if [ "$START" = "1" ] && ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$HOST_PORT\$"; then
+if [ "$START" = "1" ] && ss -ltn 2>/dev/null | awk '{print $4}' | grep -E "[:.]$HOST_PORT\$" >/dev/null; then
   if [ "$DOCKER_OK" = "1" ] \
     && docker ps --filter "name=^/${CONTAINER}\$" --format '{{.Ports}}' 2>/dev/null \
-      | grep -qE "[:.]${HOST_PORT}->"; then
+      | grep -E "[:.]${HOST_PORT}->" >/dev/null; then
     info "端口 $HOST_PORT 由本服务旧容器占用，稍后会重建"
   else
     die "端口 $HOST_PORT 已被占用：$(ss -ltnp 2>/dev/null | grep -E "[:.]$HOST_PORT\b" || true)"
@@ -324,26 +418,22 @@ find "$STAGE" -type f -name '*.sh' -exec chmod 755 {} +
 
 # --source 默认记 local；要给镜像留下可追溯的 commit 就显式 --commit（或用 --git-ref 自动取）
 if [ -n "$GIT_COMMIT_ARG" ]; then
-  printf '%s' "$GIT_COMMIT_ARG" | grep -Eq '^[0-9a-f]{7,40}$' \
+  [[ "$GIT_COMMIT_ARG" =~ ^[0-9a-f]{7,40}$ ]] \
     || die "--commit 需要 7–40 位十六进制 commit SHA，收到：$GIT_COMMIT_ARG"
   COMMIT=$GIT_COMMIT_ARG
 fi
+rm -f -- "$STAGE/COMMIT"
 printf '%s\n' "$COMMIT" > "$STAGE/COMMIT"
 
 # ── 2. 落地目录与代码 ────────────────────────────────────────────────────────
 step "2/8 落地代码与目录"
 # fnOS 上有些目录 stat 出来是 000（实际可写）：先把根目录放开，再往下建
-chmod 700 "$PREFIX" 2>/dev/null || true
-if [ -d "$APP" ]; then
-  PRE_UPGRADE_APP="$RUN/pre-upgrade-app.$$"
-  if ! cp -al "$APP" "$PRE_UPGRADE_APP" 2>/dev/null; then
-    rm -rf "$PRE_UPGRADE_APP"
-    if ! cp -a "$APP" "$PRE_UPGRADE_APP" 2>/dev/null; then
-      rm -rf "$PRE_UPGRADE_APP"
-      PRE_UPGRADE_APP=""
-    fi
-  fi
-fi
+chmod 700 "$PREFIX" "$RUN"
+# 从受管目录运行安装器时，回退会同时换回旧版检查工具。
+CHECK_HELPER=$(mktemp "$RUN/check-health.XXXXXX")
+cp "$SELF_DIR/lib_env.py" "$CHECK_HELPER"
+snapshot_files
+RESTORE_ON_ERROR=1
 mkdir -p "$APP" "$CONFIG_DIR" "$DATA" "$LOGS" "$RUN" "$PREFIX/backup" "$PREFIX/venv"
 # 给容器 uid1000 一个明确的 700（配置目录必须：界面保存要在里面建临时文件）
 chmod 700 "$PREFIX" "$PREFIX/venv" "$CONFIG_DIR" "$PREFIX/data" "$PREFIX/logs" "$PREFIX/run" 2>/dev/null || true
@@ -360,7 +450,7 @@ for helper in uninstall.sh verify.sh; do
   [ -f "$SELF_DIR/$helper" ] && install -m 0755 "$SELF_DIR/$helper" "$PREFIX/$helper"
 done
 # 仓库根 .dockerignore 随代码直达 $APP/.dockerignore，不再单独复制已删除的 deploy/docker/dockerignore
-rsync -a --delete --exclude 'Dockerfile' \
+rsync -a --delete --exclude '.git/' --exclude '.venv/' --exclude 'Dockerfile' \
   --exclude 'data/' --exclude 'logs/' --exclude '.env' "$STAGE/" "$APP/"
 info "构建上下文 ${APP}（${COMMIT}）"
 
@@ -377,33 +467,16 @@ chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 # 最后把两处旧文件归档，避免再出现第二个事实源。
 LEGACY_ENV="$PREFIX/.env"
 LEGACY_DATA_ENV="$DATA/.env"
-OLD_ENV="$CONFIG_DIR/.env.old.$$"
+OLD_ENV=$(mktemp "$CONFIG_DIR/.env.old.XXXXXX")
 {
   if [ -f "$ENV_FILE" ]; then cat "$ENV_FILE"; printf '\n'; fi
   if [ -f "$LEGACY_DATA_ENV" ]; then cat "$LEGACY_DATA_ENV"; printf '\n'; fi
   if [ -f "$LEGACY_ENV" ]; then cat "$LEGACY_ENV"; printf '\n'; fi
-} > "$OLD_ENV" || true
+} > "$OLD_ENV"
 chmod 600 "$OLD_ENV"
 [ -s "$OLD_ENV" ] || : > "$OLD_ENV"
 if [ -f "$LEGACY_DATA_ENV" ] || [ -f "$LEGACY_ENV" ]; then
-  info "迁移旧配置：$([ -f "$LEGACY_DATA_ENV" ] && echo "$LEGACY_DATA_ENV ") $([ -f "$LEGACY_ENV" ] && echo "$LEGACY_ENV ")→ $ENV_FILE（值原样保留）"
-fi
-
-# 升级前完整备份已存在的 .env / api-key.txt / compose.yaml（必须在首次创建占位 .env 之前执行），
-# 健康检查失败时随旧镜像一并回滚。
-if [ -f "$ENV_FILE" ]; then
-  PRE_UPGRADE_ENV="$RUN/pre-upgrade-env.$$"
-  cp -p "$ENV_FILE" "$PRE_UPGRADE_ENV" 2>/dev/null || PRE_UPGRADE_ENV=""
-  [ -n "$PRE_UPGRADE_ENV" ] && chmod 600 "$PRE_UPGRADE_ENV" 2>/dev/null || true
-fi
-if [ -f "$PREFIX/api-key.txt" ]; then
-  PRE_UPGRADE_KEY="$RUN/pre-upgrade-api-key.$$"
-  cp -p "$PREFIX/api-key.txt" "$PRE_UPGRADE_KEY" 2>/dev/null || PRE_UPGRADE_KEY=""
-  [ -n "$PRE_UPGRADE_KEY" ] && chmod 600 "$PRE_UPGRADE_KEY" 2>/dev/null || true
-fi
-if [ -f "$COMPOSE" ]; then
-  PRE_UPGRADE_COMPOSE="$RUN/pre-upgrade-compose.$$"
-  cp -p "$COMPOSE" "$PRE_UPGRADE_COMPOSE" 2>/dev/null || PRE_UPGRADE_COMPOSE=""
+  info "迁移旧配置：$([ -f "$LEGACY_DATA_ENV" ] && echo "$LEGACY_DATA_ENV ") $([ -f "$LEGACY_ENV" ] && echo "$LEGACY_ENV ")→ ${ENV_FILE}（值原样保留）"
 fi
 
 [ -f "$ENV_FILE" ] || : > "$ENV_FILE"
@@ -463,7 +536,7 @@ if [ -z "$ALLOW_FAKE_IP" ]; then
   fi
 fi
 
-NEW_ENV="$CONFIG_DIR/.env.new.$$"
+NEW_ENV=$(mktemp "$CONFIG_DIR/.env.new.XXXXXX")
 umask 077
 {
   cat <<ENV_HEAD
@@ -530,32 +603,41 @@ if cmp -s "$NEW_ENV" "$ENV_FILE"; then
   info "配置未变：$ENV_FILE"
   rm -f "$NEW_ENV"
 else
-  cp -p "$ENV_FILE" "$PREFIX/backup/env-$(date +%Y%m%d-%H%M%S).bak" 2>/dev/null || true
-  chmod 600 "$PREFIX/backup"/env-*.bak 2>/dev/null || true
-  ls -1t "$PREFIX/backup"/env-*.bak 2>/dev/null | tail -n +4 | xargs -r rm -f || true
-  # 与界面保存同一套落盘方式：同目录临时文件 + rename（单文件 bind mount 会 EBUSY，
-  # 所以挂的是目录）。这一步同时证明这块盘上这套机制可行。
+  # 只轮换自动备份，保留迁移归档。路径中的空格不可拆分。
+  python3 - "$ENV_FILE" "$PREFIX/backup" <<'PY'
+import shutil, sys, tempfile, time
+from pathlib import Path
+
+folder = Path(sys.argv[2])
+with tempfile.NamedTemporaryFile(dir=folder, prefix=time.strftime("env-%Y%m%d-%H%M%S-"), suffix=".bak", delete=False) as out:
+    with open(sys.argv[1], "rb") as current:
+        shutil.copyfileobj(current, out)
+archives = sorted(p for p in folder.glob("env-[0-9]*.bak") if not p.is_symlink() and p.is_file())
+for old in archives[:-3]:
+    old.unlink()
+PY
   mv -f "$NEW_ENV" "$ENV_FILE"
   info "配置已更新：$ENV_FILE"
 fi
 rm -f "$OLD_ENV"
 
 # 落盘自检：用容器运行用户的身份，在这块盘上做一次 tmp + rename
-PROBE="$CONFIG_DIR/.write-probe.$$"
-if : > "$PROBE" 2>/dev/null && mv -f "$PROBE" "$CONFIG_DIR/.write-probe.done" 2>/dev/null; then
-  rm -f "$CONFIG_DIR/.write-probe.done"
-  info "落盘自检：config/ 可写（同目录临时文件 + rename；界面保存走同一条路）"
+PROBE=$(mktemp -d "$CONFIG_DIR/.write-probe.XXXXXX")
+if : > "$PROBE/start" && mv "$PROBE/start" "$PROBE/done"; then
+  info "落盘自检：config/ 可写"
 else
-  rm -f "$PROBE" "$CONFIG_DIR/.write-probe.done"
-  die "config/ 目录不可写，界面保存会失败：$(ls -ldn "$CONFIG_DIR" 2>/dev/null)"
+  rm -rf -- "$PROBE"
+  die "config/ 目录不可写"
 fi
-
+rm -rf -- "$PROBE"
+umask 077
 printf '%s\n' "$API_KEY" > "$PREFIX/api-key.txt"; chmod 600 "$PREFIX/api-key.txt"
+umask 022
 
 # 权限/属主：容器以 1000:1001 写这个目录，对不上就是当初那条 Permission denied
 CFG_MODE=$(stat -c %a "$ENV_FILE"); CFG_UID=$(stat -c %u "$ENV_FILE"); CFG_GID=$(stat -c %g "$ENV_FILE")
 DIR_MODE=$(stat -c %a "$CONFIG_DIR")
-[ "$CFG_MODE" = "600" ] || die "配置文件权限 $CFG_MODE，必须是 600（里面有 API Key 与 RPC 密钥）"
+[ "$CFG_MODE" = "600" ] || die "配置文件权限 ${CFG_MODE}，必须是 600（里面有 API Key 与 RPC 密钥）"
 if [ "$CFG_UID" != "$CONTAINER_UID" ] || [ "$CFG_GID" != "$CONTAINER_GID" ]; then
   warn "配置属主 ${CFG_UID}:${CFG_GID}，容器运行用户 ${CONTAINER_UID}:${CONTAINER_GID}：界面保存会 Permission denied"
   warn "修：sudo chown -R ${CONTAINER_UID}:${CONTAINER_GID} ${CONFIG_DIR}"
@@ -569,7 +651,7 @@ archive_legacy_envs() {
     archive="$PREFIX/backup/env-legacy-$(basename "$(dirname "$legacy")")-$(date +%Y%m%d-%H%M%S).bak"
     mv -f "$legacy" "$archive" 2>/dev/null || continue
     chmod 600 "$archive" 2>/dev/null || true
-    info "旧配置已归档：$legacy → $archive（不再参与运行）"
+    info "旧配置已归档：$legacy → ${archive}（不再参与运行）"
   done
 }
 
@@ -638,14 +720,10 @@ fi
 info "$COMPOSE"
 
 clear_upgrade_backups() {
-  rm -rf ${PRE_UPGRADE_APP:+"$PRE_UPGRADE_APP"} \
-    ${PRE_UPGRADE_ENV:+"$PRE_UPGRADE_ENV"} \
-    ${PRE_UPGRADE_COMPOSE:+"$PRE_UPGRADE_COMPOSE"} \
-    ${PRE_UPGRADE_KEY:+"$PRE_UPGRADE_KEY"}
-  PRE_UPGRADE_APP=""
-  PRE_UPGRADE_ENV=""
-  PRE_UPGRADE_COMPOSE=""
-  PRE_UPGRADE_KEY=""
+  if [ -n "$PRE_UPGRADE_ROOT" ]; then
+    rm -rf -- "$PRE_UPGRADE_ROOT"
+    PRE_UPGRADE_ROOT=""
+  fi
 }
 
 compose_health_base() {
@@ -668,73 +746,62 @@ sys.exit(1)
 ' "$compose_file" 2>/dev/null
 }
 
+wait_for_business() {
+  local url="$1" limit="$2" deadline=$((SECONDS + $2)) i remaining
+  for ((i=0; i<limit; i++)); do
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || break
+    if curl -fsS --max-time "$((remaining < 3 ? remaining : 3))" -w '\n%{http_code}' "$url" 2>/dev/null \
+        | python3 "${CHECK_HELPER:-$SELF_DIR/lib_env.py}" check-health; then
+      return 0
+    fi
+    (( i+1 < limit && SECONDS < deadline )) || break
+    sleep 1
+  done
+  return 1
+}
+
 rollback_upgrade() {
   local reason=$1
   local mode=${2:-full}
-  if [ -z "$PRE_UPGRADE_APP" ] && [ -z "$PRE_UPGRADE_ENV" ] \
-    && [ -z "$PRE_UPGRADE_KEY" ] && [ -z "$PRE_UPGRADE_COMPOSE" ] \
-    && { [ "$mode" = "files-only" ] || [ -z "$OLD_IMAGE_ID" ]; }; then
-    return 1
-  fi
+  [ -n "$PRE_UPGRADE_ROOT" ] || return 1
   if [ "$mode" = "files-only" ]; then
     warn "${reason}：仅回滚升级前的代码、配置与 compose（保留仍在服务的旧容器）"
   else
     warn "${reason}：尝试成套回滚升级前的代码、配置、compose 与镜像${OLD_IMAGE_ID:+（${OLD_IMAGE_ID:7:12}）}"
   fi
-  if [ -n "$PRE_UPGRADE_APP" ] && [ -d "$PRE_UPGRADE_APP" ]; then
-    rm -rf "$APP" 2>/dev/null || true
-    mv -f "$PRE_UPGRADE_APP" "$APP" 2>/dev/null || cp -a "$PRE_UPGRADE_APP" "$APP" 2>/dev/null || true
-    PRE_UPGRADE_APP=""
-  fi
-  if [ -n "$PRE_UPGRADE_ENV" ] && [ -f "$PRE_UPGRADE_ENV" ]; then
-    cp -p "$PRE_UPGRADE_ENV" "$ENV_FILE" 2>/dev/null || true
-    chmod 600 "$ENV_FILE" 2>/dev/null || true
-  fi
-  if [ -n "$PRE_UPGRADE_KEY" ] && [ -f "$PRE_UPGRADE_KEY" ]; then
-    cp -p "$PRE_UPGRADE_KEY" "$PREFIX/api-key.txt" 2>/dev/null || true
-    chmod 600 "$PREFIX/api-key.txt" 2>/dev/null || true
-  fi
-  if [ -n "$PRE_UPGRADE_COMPOSE" ] && [ -f "$PRE_UPGRADE_COMPOSE" ]; then
-    cp -p "$PRE_UPGRADE_COMPOSE" "$COMPOSE" 2>/dev/null || true
-    chmod 640 "$COMPOSE" 2>/dev/null || true
-  fi
+  restore_files || return 1
   if [ "$mode" = "files-only" ]; then
     info "已恢复升级前的代码、配置与 compose（旧容器未重启）"
     return 0
   fi
   if [ -n "$OLD_IMAGE_ID" ] && [ -f "$COMPOSE" ]; then
-    local rolled=0 rollback_base rollback_health_url rollback_v1_url
+    local rolled=0 rollback_base rollback_health_url
     rollback_base=$(compose_health_base "$COMPOSE" || true)
     if [ -n "$rollback_base" ]; then
       rollback_health_url="${rollback_base}/api/health"
-      rollback_v1_url="${rollback_base}/api/v1/health"
     else
       rollback_health_url="$HEALTH_URL"
-      rollback_v1_url="http://${URL_HOST}:${HOST_PORT}/api/v1/health"
     fi
     if docker tag "$OLD_IMAGE_ID" "$IMAGE" >>"$RUN/rollback.log" 2>&1 \
       && docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --force-recreate >>"$RUN/rollback.log" 2>&1; then
-      for _ in $(seq 1 60); do
-        if curl -fsS --max-time 3 "$rollback_health_url" >/dev/null 2>&1 \
-          || curl -fsS --max-time 3 "$rollback_v1_url" >/dev/null 2>&1; then
-          rolled=1
-          break
-        fi
-        sleep 1
-      done
+      if wait_for_business "$rollback_health_url" 60; then
+        rolled=1
+      fi
     fi
     if [ "$rolled" = "1" ]; then
       info "已成套回滚至升级前镜像与配置（${rollback_health_url} 已恢复）"
       return 0
     fi
-    warn "回滚也没起来。旧镜像 ID ${OLD_IMAGE_ID} 还在，手动回切：docker tag ${OLD_IMAGE_ID} ${IMAGE} && docker compose -f ${COMPOSE} --project-name ${PROJECT} up -d --force-recreate"
+    warn "回滚后未确认业务就绪。旧镜像 ID ${OLD_IMAGE_ID} 还在，手动回切：docker tag ${OLD_IMAGE_ID} ${IMAGE} && docker compose -f ${COMPOSE} --project-name ${PROJECT} up -d --force-recreate"
     return 1
   fi
-  return 0
+  return 1
 }
 
 # ── 5. 构建 + 启动 ──────────────────────────────────────────────────────────
 step "5/8 构建镜像并启动（首次 3–8 分钟，取决于拉基础镜像）"
+RESTORE_ON_ERROR=0
 OLD_IMAGE_ID=""
 if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
   BUILD_LOG="$RUN/build.log"
@@ -745,14 +812,14 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
     tail -n 6 "$BUILD_LOG" | sed 's/^/  /'
   else
     tail -n 40 "$BUILD_LOG" | sed 's/^/  /'
-    rollback_upgrade "镜像构建失败" "files-only" || true
+    rollback_upgrade "镜像构建失败" "files-only" || warn "未能确认升级前文件恢复完整"
     die "镜像构建失败，完整日志 $BUILD_LOG"
   fi
   if docker compose -f "$COMPOSE" --project-name "$PROJECT" up -d --remove-orphans >"$UP_LOG" 2>&1; then
     sed 's/^/  /' "$UP_LOG"
   else
     sed 's/^/  /' "$UP_LOG" >&2
-    rollback_upgrade "容器启动失败" "full" || true
+    rollback_upgrade "容器启动失败" "full" || warn "未能确认原服务恢复"
     die "容器启动失败，完整日志 $UP_LOG"
   fi
 else
@@ -780,13 +847,17 @@ if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then
     fi
     die "排查：docker logs ${CONTAINER}；构建日志 $RUN/build.log"
   fi
-  clear_upgrade_backups
-  info "健康检查通过：$HEALTH_URL"
+  if wait_for_business "$HEALTH_URL" 15; then
+    clear_upgrade_backups
+    info "服务、下载中心和分类器均已就绪"
+  else
+    BUSINESS_PENDING=1
+    warn "服务已响应，未确认下载中心和分类器就绪，请复查 $HEALTH_URL"
+  fi
   HC=$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null || echo unknown)
   info "容器 $CONTAINER · $(docker inspect -f '{{.State.Status}}' "$CONTAINER") · health=$HC"
   archive_legacy_envs
 else
-  clear_upgrade_backups
   info "跳过健康检查（构建/启动未执行）"
   archive_legacy_envs
 fi
@@ -804,6 +875,7 @@ else
   IS_LIVE='未启动（没有 docker 权限）'; RESTART_POLICY='unless-stopped（配置已写好）'
 fi
 DB_SIZE=$(du -h "$DATA/magnet_items.db" 2>/dev/null | cut -f1 || true)
+umask 077
 cat > "$PREFIX/部署信息.txt" <<INFO_EOF
 qb-nas 中心服务 · 部署信息（$MODE_NAME · $(date '+%Y-%m-%d %H:%M:%S')）
 ------------------------------------------------------------
@@ -829,6 +901,11 @@ compose   $COMPOSE
 以后更新代码：重跑 $PREFIX/deploy/install.sh（幂等，保留 Key 和数据）
 INFO_EOF
 chmod 600 "$PREFIX/部署信息.txt"
+umask 022
+if [ "$BUSINESS_PENDING" = "1" ]; then
+  warn "部署尚未通过业务校验，保留当前容器供排查"
+  exit 4
+fi
 
 printf '\n%s┌────────────────────────────────────────────────────────────┐%s\n' "$c_ok" "$c_0"
 if [ "$START" = "1" ] && [ "$DOCKER_OK" = "1" ]; then

@@ -285,11 +285,23 @@ def format_dotenv_value(value: str) -> str:
 def _cli(argv: list[str]) -> int:
     if len(argv) < 2:
         print(
-            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|list-keys|sanitize-trusted-proxies|sanitize-dns|extract-compose-dns|format|validate|dump-json>",
+            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|list-keys|sanitize-trusted-proxies|sanitize-dns|extract-compose-dns|format|validate|dump-json|check-health>",
             file=sys.stderr,
         )
         return 2
     cmd = argv[1]
+    if cmd == "check-health":
+        # curl appends the final HTTP status on a separate line.
+        raw = sys.stdin.buffer.read(65537)
+        body, _, status = raw.rpartition(b"\n")
+        if len(raw) > 65536 or status != b"200":
+            return 1
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            return 1
+        fields = ("healthy", "qbittorrent", "classifier")
+        return 0 if isinstance(data, dict) and all(data.get(k) is True for k in fields) else 1
     if cmd in {"render", "render-compose"}:
         if len(argv) < 4:
             print(f"usage: lib_env.py {cmd} <template> <output> [KEY=VAL ...]", file=sys.stderr)

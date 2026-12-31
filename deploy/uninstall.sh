@@ -15,7 +15,6 @@ CONTAINER=qb-nas-center
 IMAGE=qb-nas-center:local
 PURGE=0
 YES=0
-ALLOW_ANY_DISK=0
 c_ok=$'\033[32m'; c_warn=$'\033[33m'; c_err=$'\033[31m'; c_0=$'\033[0m'
 [ -t 1 ] || { c_ok=""; c_warn=""; c_err=""; c_0=""; }
 step() { printf '\n%s▶ %s%s\n' "$c_ok" "$*" "$c_0"; }
@@ -36,15 +35,14 @@ canonical_path() {
     python -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$raw"
     return
   fi
-  # 无 realpath -m 且无 python 时用纯字符串折叠多重斜杠与尾斜杠
-  local collapsed="$raw"
-  while [[ "$collapsed" == *"//"* ]]; do collapsed="${collapsed//\/\//\/}"; done
-  [ "$collapsed" != "/" ] && collapsed="${collapsed%/}"
-  printf '%s\n' "$collapsed"
+  die "无法规范化安装目录，请先安装 realpath 或 Python"
 }
 is_managed_dir() {
-  local dir="$1"
-  [ -f "$dir/.qb-nas-managed" ] || [ -f "$dir/compose.yaml" ] || [ -f "$dir/data/magnet_items.db" ]
+  local dir="$1" marker="$1/.qb-nas-managed"
+  if [ -f "$marker" ] && [ ! -L "$marker" ]; then
+    grep -Eq '^managed-by=qb-nas-(install|import)$' "$marker" && return 0
+  fi
+  [ -f "$dir/data/magnet_items.db" ] && [ ! -L "$dir/data" ] && [ ! -L "$dir/data/magnet_items.db" ]
 }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,7 +52,7 @@ while [ $# -gt 0 ]; do
     --image) IMAGE=${2:?}; shift 2 ;;
     --purge) PURGE=1; shift ;;
     --yes) YES=1; shift ;;
-    --allow-any-disk) ALLOW_ANY_DISK=1; shift ;;
+    --allow-any-disk) shift ;;  # 兼容旧参数，保留托管校验
     --test) PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas-test}; PROJECT=qb-nas-test; CONTAINER=qb-nas-center-test; IMAGE=qb-nas-center:test; shift ;;
     -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "不认识的参数：$1" ;;
@@ -72,11 +70,11 @@ case "$RAW_PREFIX" in
 esac
 PREFIX=$(canonical_path "$RAW_PREFIX")
 # 必须规范化后仍为至少两级非空路径段（拦截 /、//、///、/vol3 等）
-if ! printf '%s\n' "$PREFIX" | grep -Eq '^/[^/]+/[^/]+'; then
+if ! grep -Eq '^/[^/]+/[^/]+' <<< "$PREFIX"; then
   die "--prefix 要指向具体安装目录（至少两级绝对路径，如 /vol3/1000/qb-nas），收到：$RAW_PREFIX"
 fi
 # 拦截 /volN/<uid> 卷根以及系统根/一级关键系统目录（放行测试临时根 /tmp/*、/var/tmp/*、/private/tmp/*、/private/var/folders/*）
-if printf '%s\n' "$PREFIX" | grep -Eq '^/vol[0-9]+/[^/]+$'; then
+if grep -Eq '^/vol[0-9]+/[^/]+$' <<< "$PREFIX"; then
   die "--prefix 不能指向存储卷用户根目录，收到：$RAW_PREFIX"
 fi
 case "$PREFIX" in
@@ -85,18 +83,14 @@ case "$PREFIX" in
     die "--prefix 不能指向系统目录：$RAW_PREFIX" ;;
   /home/*|/Users/*)
     # 拒绝 /home/<user> 或 /Users/<user> 主目录根，仅在至少三级且通过托管校验时放行
-    if ! printf '%s\n' "$PREFIX" | grep -Eq '^/(home|Users)/[^/]+/[^/]+'; then
+    if ! grep -Eq '^/(home|Users)/[^/]+/[^/]+' <<< "$PREFIX"; then
       die "--prefix 不能指向用户主目录根：$RAW_PREFIX"
     fi ;;
 esac
-if ! printf '%s\n' "$PREFIX" | grep -Eq '^/vol[0-9]+/[^/]+/[^/]+'; then
-  if [ "$ALLOW_ANY_DISK" != "1" ] && ! is_managed_dir "$PREFIX"; then
-    die "--prefix 不在 /volN/<uid>/<dir> 下且缺少托管标记（.qb-nas-managed），请确认路径或加 --allow-any-disk：$RAW_PREFIX"
-  fi
+if ! is_managed_dir "$PREFIX"; then
+  die "未确认目标属于本项目，拒绝卸载 $RAW_PREFIX"
 fi
-if [ "$PURGE" = "1" ] && [ -d "$PREFIX" ] && ! is_managed_dir "$PREFIX"; then
-  die "目标目录缺少 qb-nas 托管标记（.qb-nas-managed / compose.yaml / data/magnet_items.db），拒绝 --purge：$RAW_PREFIX"
-fi
+[ ! -L "$PREFIX/compose.yaml" ] || die "编排文件不能是链接"
 COMPOSE="$PREFIX/compose.yaml"
 printf 'qb-nas 中心服务 · 卸载\n  根目录 %s\n  容器   %s\n' "$PREFIX" "$CONTAINER"
 if [ "$PURGE" = "1" ]; then
@@ -124,7 +118,13 @@ else
   warn "跳过 docker 操作（当前用户用不了 docker）"
 fi
 step "3/4 删程序"
-rm -rf "$PREFIX/app" "$PREFIX/run"
+rm -rf -- "${PREFIX:?}/app"
+snapshots=("$PREFIX/run"/pre-upgrade.*/)
+if [ ! -L "$PREFIX/run" ] && [ -d "${snapshots[0]}" ]; then
+  warn "保留含升级前快照的运行目录 $PREFIX/run"
+else
+  rm -rf -- "${PREFIX:?}/run"
+fi
 rm -f "$COMPOSE" "$PREFIX/compose.nobuild.yaml"
 info "已删 $PREFIX/app、compose.yaml、compose.nobuild.yaml"
 step "4/4 结果"

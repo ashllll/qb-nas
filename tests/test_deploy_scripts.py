@@ -196,3 +196,31 @@ def test_purge_succeeds_with_managed_marker_and_allow_any_disk(tmp_path: Path) -
     r = _run(_to_bash_path(prefix), "--allow-any-disk", "--purge", "--yes", tmp_base=tmp_path)
     assert r.returncode == 0, r.stderr
     assert not prefix.exists()
+
+
+@pytest.mark.skipif(BASH is None, reason="需要 bash")
+@pytest.mark.parametrize("purge", [False, True])
+def test_unrelated_compose_is_not_an_ownership_marker(tmp_path: Path, purge: bool) -> None:
+    prefix = tmp_path / "unrelated"
+    (prefix / "app").mkdir(parents=True)
+    (prefix / "compose.yaml").write_text("services: {}\n")
+    (prefix / "app" / "keep").write_text("keep")
+    args = ["--allow-any-disk", "--yes"]
+    if purge:
+        args.append("--purge")
+    r = _run(_to_bash_path(prefix), *args, tmp_base=tmp_path)
+    assert r.returncode != 0
+    assert (prefix / "app" / "keep").read_text() == "keep"
+
+
+@pytest.mark.skipif(BASH is None, reason="需要 bash")
+def test_uninstall_keeps_recovery_files(tmp_path: Path) -> None:
+    prefix = tmp_path / "managed"
+    snapshot = prefix / "run" / "pre-upgrade.example"
+    snapshot.mkdir(parents=True)
+    (snapshot / "env").write_text("keep")
+    (snapshot.parent / "pre-upgrade.000").write_text("unrelated")
+    (prefix / ".qb-nas-managed").write_text("managed-by=qb-nas-import\n")
+    r = _run(_to_bash_path(prefix), tmp_base=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert (snapshot / "env").read_text() == "keep"

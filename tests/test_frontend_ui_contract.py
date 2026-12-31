@@ -138,7 +138,10 @@ async def _open(
     mock = api or ApiMock()
     await page.route("**/api/**", mock.handle)
     await page.goto(static_server_url, wait_until="domcontentloaded")
-    await page.wait_for_timeout(350)  # 让首屏请求落地，避免与用例里的 handleMsg 抢状态
+    await page.wait_for_function(
+        "() => statusRequestSeq > 0 && !statusInFlight && itemsRequestSeq > 0 && !itemsLoading",
+        timeout=5000,
+    )
     return browser, page, mock
 
 

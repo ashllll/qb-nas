@@ -8,6 +8,7 @@
 set -uo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$DIR" || exit 1
+. ./remote_args.sh || exit 1
 pause() { if [ -t 0 ]; then printf '\n按回车关闭窗口…'; read -r _; fi; }
 NAS_USER=${QB_NAS_USER:-}
 NAS_HOST=${QB_NAS_HOST:-}
@@ -16,7 +17,7 @@ if [ -z "$NAS_HOST" ] && [ -t 0 ]; then read -r -p "请输入 NAS 局域网 IP�
 [ -n "$NAS_USER" ] && [ -n "$NAS_HOST" ] || { printf '请通过 QB_NAS_USER / QB_NAS_HOST 指定 NAS 连接信息\n' >&2; pause; exit 1; }
 PREFIX=${QB_NAS_PREFIX:-/vol3/1000/qb-nas}
 PORT=${QB_NAS_PORT:-8899}
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 "$NAS_USER@$NAS_HOST")
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 -- "$NAS_USER@$NAS_HOST")
 banner() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 fail() { printf '\n\033[31m✗ %s\033[0m\n' "$*" >&2; pause; exit 1; }
 
@@ -57,7 +58,7 @@ RSYNC=(rsync -a --delete --exclude '.git/' --exclude '.venv/' --exclude 'node_mo
   --exclude '.agents/' --exclude '.planning/' --exclude '.reasonix/' --exclude 'qb-nas/' --exclude '.codegraph/' --exclude '.context/' --exclude '.codebase-memory/' --exclude 'deploy/导入包/' --exclude 'research/' --exclude 'scripts/factory/')
 "${RSYNC[@]}" "$SRC/" "$NAS_USER@$NAS_HOST:/vol3/1000/qb-nas-bootstrap/src/" || fail "传代码失败"
 rsync -a --exclude '导入包/' "./" "$NAS_USER@$NAS_HOST:/vol3/1000/qb-nas-bootstrap/src/deploy/" || fail "传安装脚本失败"
-"${SSH[@]}" bash -s -- "$COMMIT" "$PREFIX" "$PORT" <<'EOF' 2>&1
+"${SSH[@]}" "$(remote_bash "$COMMIT" "$PREFIX" "$PORT")" <<'EOF' 2>&1
 set -euo pipefail
 commit=$1
 prefix=$2
@@ -73,6 +74,11 @@ fi
 bash /vol3/1000/qb-nas-bootstrap/src/deploy/install.sh "${install_args[@]}"
 EOF
 rc=$?
+if [ "$rc" = 4 ]; then
+  printf '应用已响应，下载中心或分类器仍未就绪。请先检查服务状态和升级前快照。\n' >&2
+  pause
+  exit 4
+fi
 [ "${rc:-1}" -eq 0 ] || fail "安装没成功，上面是要排查的输出（NAS 上：docker logs 查看容器日志；构建日志 $PREFIX/run/build.log）"
 
 "${SSH[@]}" bash -s <<'EOF' >/dev/null 2>&1 || true

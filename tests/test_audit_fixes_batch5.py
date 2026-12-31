@@ -154,7 +154,8 @@ def test_ci_docker_nobuild_and_deploy_hardening_invariants():
     install_sh = (ROOT / "deploy/install.sh").read_text(encoding="utf-8")
     assert "PYPI_INDEX_SET=1" in install_sh
     assert "archive_legacy_envs" in install_sh
-    assert "PRE_UPGRADE_KEY" in install_sh
+    assert '"$PREFIX/api-key.txt"' in install_sh.split("LIVE=(", 1)[1].split(")", 1)[0]
+    assert "key" in install_sh.split("NAMES=(", 1)[1].split(")", 1)[0].split()
     assert "^198\\.1[89]\\." in install_sh
     assert 'lib_env.py" render-compose' in install_sh
 

@@ -65,8 +65,13 @@ policy=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$CONTAINER" 2>/
 # 3. 健康与镜像内静态资源/元数据校验
 hc=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CONTAINER" 2>/dev/null || echo none)
 [ "$hc" = "healthy" ] && ok "docker healthcheck=healthy" || note "healthcheck=${hc}（刚起时 starting 属正常）"
-body=$(curl -fsS --max-time 6 "$BASE_URL/api/health" 2>/dev/null || true)
-[ -n "$body" ] && ok "HTTP /api/health 200：$body" || bad "HTTP /api/health 无响应"
+check_ready() {
+  local helper="$SELF_DIR/lib_env.py"
+  [ -f "$helper" ] || helper="$PREFIX/deploy/lib_env.py"
+  curl -fsS --max-time "$1" -w '\n%{http_code}' "$BASE_URL/api/health" 2>/dev/null \
+    | python3 "$helper" check-health
+}
+check_ready 6 && ok "服务、下载中心和分类器均已就绪" || bad "业务就绪检查未通过，请核对 /api/health"
 
 # 4. Web UI
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "$BASE_URL/" 2>/dev/null || echo 000)
@@ -98,9 +103,9 @@ if [ -n "$mounts" ] && [ -z "$non_vol3" ]; then
 else
   bad "存在非 /vol3 挂载：${non_vol3:-（无挂载）}"
 fi
-printf '%s\n' "$mounts" | grep -qE "^${CONFIG_DIR} -> /config$" && ok "配置目录已挂载：${CONFIG_DIR} → /config" || bad "缺 /config 挂载"
-printf '%s\n' "$mounts" | grep -qE "^${PREFIX}/data -> /data$" && ok "数据目录已挂载：${PREFIX}/data → /data" || bad "缺 /data 挂载"
-printf '%s\n' "$mounts" | grep -qE "^${PREFIX}/logs -> /logs$" && ok "日志目录已挂载：${PREFIX}/logs → /logs" || bad "缺 /logs 挂载"
+grep -Fxq "${CONFIG_DIR} -> /config" <<< "$mounts" && ok "配置目录已挂载：${CONFIG_DIR} → /config" || bad "缺 /config 挂载"
+grep -Fxq "${PREFIX}/data -> /data" <<< "$mounts" && ok "数据目录已挂载：${PREFIX}/data → /data" || bad "缺 /data 挂载"
+grep -Fxq "${PREFIX}/logs -> /logs" <<< "$mounts" && ok "日志目录已挂载：${PREFIX}/logs → /logs" || bad "缺 /logs 挂载"
 root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
 case "$root" in /vol3/*) ok "docker 根在 ${root}（镜像/容器层在存储空间 3）" ;; *) bad "docker 根在 $root" ;; esac
 db="$PREFIX/data/magnet_items.db"
@@ -201,7 +206,7 @@ for p in os.listdir("/proc"):
   for _ in $(seq 1 60); do
     st=$(docker inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null)
     now=$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null)
-    if [ "$st" = "running" ] && [ "$now" != "$before" ] && curl -fsS --max-time 2 "$BASE_URL/api/health" >/dev/null 2>&1; then
+    if [ "$st" = "running" ] && [ "$now" != "$before" ] && check_ready 2; then
       back=1; break
     fi
     sleep 1

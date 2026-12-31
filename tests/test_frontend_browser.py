@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 
 
 @pytest.fixture(scope="module")
@@ -538,7 +538,7 @@ async def test_frontend_tracker_panel_loads_and_refreshes_in_real_browser(static
 
         await page.route("**/api/**", handle_api)
         await page.goto(static_server_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(350)
+        await expect(page.locator("#trackerStatus")).to_contain_text("缓存 42 条")
 
         tracker_status = await page.locator("#trackerStatus").inner_text()
         tracker_disabled = await page.locator("#trackerEnabled").is_disabled()
@@ -547,8 +547,8 @@ async def test_frontend_tracker_panel_loads_and_refreshes_in_real_browser(static
         )
         refresh_disabled = await page.locator("#refreshTrackersBtn").is_disabled()
 
-        await page.locator("#refreshTrackersBtn").click()
-        await page.wait_for_timeout(150)
+        async with page.expect_response("**/api/trackers/refresh", timeout=5000):
+            await page.locator("#refreshTrackersBtn").click()
         await browser.close()
 
     assert "缓存 42 条" in tracker_status
@@ -632,19 +632,15 @@ async def test_frontend_server_paged_filter_and_clear_recovers_full_library(stat
 
         await page.route("**/api/**", handle_api)
         await page.goto(static_server_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(350)
-
-        assert await page.locator("#tbody tr").count() == 200
+        await expect(page.locator("#tbody tr")).to_have_count(200)
         assert await page.locator("#totalCount").inner_text() == "250"
 
         await page.locator("#searchInput").fill("Matrix")
-        await page.wait_for_timeout(350)
-        assert await page.locator("#tbody tr").count() == 1
+        await expect(page.locator("#tbody tr")).to_have_count(1)
         assert await page.locator("#totalCount").inner_text() == "250"
 
         await page.locator("#searchInput").fill("")
-        await page.wait_for_timeout(350)
-        assert await page.locator("#tbody tr").count() == 200
+        await expect(page.locator("#tbody tr")).to_have_count(200)
         assert await page.locator("#totalCount").inner_text() == "250"
         await browser.close()
 
@@ -695,7 +691,7 @@ async def test_frontend_watch_ws_no_livelock_and_seen_at_prune_preserves_server_
 
         await page.route("**/api/**", handle_api)
         await page.goto(static_server_url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(300)
+        await page.wait_for_function("() => statusRequestSeq > 0 && !statusInFlight", timeout=5000)
 
         result = await page.evaluate(
             """

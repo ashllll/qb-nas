@@ -284,7 +284,13 @@ def test_stage4_ci_docker_deploy_scripts_and_repo_hygiene_invariants():
     assert '[ "$ALLOW_ANY_DISK" = "1" ] || [ -d /vol3 ]' in install_code
     assert "list-keys" in install_code
     assert "sanitize-trusted-proxies" in install_code
-    assert "PRE_UPGRADE_ENV" in install_code and "PRE_UPGRADE_COMPOSE" in install_code
+    managed = install_code.split("LIVE=(", 1)[1].split(")", 1)[0].split()
+    names = install_code.split("NAMES=(", 1)[1].split(")", 1)[0].split()
+    files = dict(zip(names, managed, strict=True))
+    assert files["env"] == '"$ENV_FILE"'
+    assert files["compose"] == '"$COMPOSE"'
+    assert files["nobuild"] == '"$PREFIX/compose.nobuild.yaml"'
+    assert files["key"] == '"$PREFIX/api-key.txt"'
     assert 'if [ "$KEY_GENERATED" = "1" ]; then' in install_code
 
     # 5) 打包-导入包.sh 切 git archive、docker buildx linux/amd64、拒绝 0.0.0.0、用 compose.prebuilt.yaml.tpl
@@ -298,10 +304,12 @@ def test_stage4_ci_docker_deploy_scripts_and_repo_hygiene_invariants():
     assert "docker/dockerignore" not in pack_code
     assert "awk" not in pack_code
 
-    # 6) 全部 deploy/*.command 使用位置参数 bash -s -- 杜绝 SSH 单引号注入
+    # 6) 所有入口统一引用保留空值与空格的远端参数编码器。
+    helper = (ROOT / "deploy/remote_args.sh").read_text(encoding="utf-8")
+    assert "bash -s --" in helper
     for cmd_file in (ROOT / "deploy").glob("*.command"):
         content = cmd_file.read_text(encoding="utf-8")
-        assert "bash -s --" in content, f"{cmd_file.name} 必须使用 bash -s -- 位置参数传参"
+        assert ". ./remote_args.sh" in content and '"$(remote_bash ' in content, cmd_file.name
 
     # 7) factory/run_once.py 动态 origin、--body-file 与容器沙箱门禁
     factory = (ROOT / "scripts/factory/run_once.py").read_text(encoding="utf-8")
