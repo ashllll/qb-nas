@@ -701,8 +701,20 @@ def test_p1_5_property_redacts_json_dict_headers_and_url_userinfo(secret):
         exc=RuntimeError(f"Bearer {secret}"),
     )
     assert err_id
-    dumped = json.dumps([e.to_dict() for e in eh.get_recent_errors()], ensure_ascii=False)
-    assert secret not in dumped
+    records = [e.to_dict() for e in eh.get_recent_errors()]
+
+    def _iter_str_values(obj):
+        if isinstance(obj, str):
+            yield obj
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                yield from _iter_str_values(v)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                yield from _iter_str_values(item)
+
+    for value in _iter_str_values(records):
+        assert secret not in value
 
 
 def test_p1_6_bounded_limiter_evicts_expired_and_caps_keys(monkeypatch):

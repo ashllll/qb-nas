@@ -559,6 +559,8 @@ check(Settings.normalizedBaseURL(from: "fd00::1")?.absoluteString == "http://[fd
 check(Settings.normalizedBaseURL(from: "2001:4860:4860::8888")?.absoluteString == "https://[2001:4860:4860::8888]", "裸公网 IPv6 自动包方括号并补 https")
 check(Settings.normalizedBaseURL(from: "[fe80::1%en0]:8899")?.absoluteString == "http://[fe80::1%25en0]:8899", "方括号内裸 %en0 编码为 %25en0")
 check(Settings.normalizedBaseURL(from: "[fe80::1%25en0]:8899")?.absoluteString == "http://[fe80::1%25en0]:8899", "已编码 %25en0 不二次翻倍编码")
+check(Settings.encodeIPv6ZonePercent("fe80::1%250", preserveExistingEncodedPrefix: false) == "fe80::1%25250", "显式原始数字接口索引 %250 编码为 %25250")
+check(Settings.normalizedBaseURL(from: "[fe80::1%253]:8899")?.absoluteString == "http://[fe80::1%253]:8899", "已编码数字 zone %253 保持幂等不翻倍")
 check(Settings.normalizedBaseURL(from: "fe80::1%en0")?.absoluteString == "http://[fe80::1%25en0]", "裸 IPv6 含 zone ID 自动包方括号并编码 %25")
 check(Redact.urlSummary("http://[::1]:8899/secret?token=1") == "http://[::1]:8899", "Redact.urlSummary 保留 IPv6 方括号并剥离路径参数")
 

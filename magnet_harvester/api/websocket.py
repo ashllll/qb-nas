@@ -393,7 +393,7 @@ class WSBroadcaster:
                     if current is not None and current.cancelling():
                         raise
                 except Exception:
-                    pass
+                    log.debug("WebSocket sender 任务退出时发生异常", exc_info=True)
 
     async def handle_client_message(self, ws: WebSocket, raw: str) -> None:
         try:
@@ -410,6 +410,12 @@ class WSBroadcaster:
 
         message_type = str(payload.get("type", "")).lower()
         if message_type == "auth":
+            required_key = expected_api_key()
+            if required_key:
+                provided = str(payload.get("token") or payload.get("api_key") or "").strip()
+                if not provided or not _safe_compare(provided, required_key):
+                    await self._send_control(ws, {"type": "error", "message": "unauthorized"})
+                    return
             await self._send_control(ws, {"type": "auth_ok"})
         elif message_type == "ping":
             await self._send_control(ws, {"type": "pong"})

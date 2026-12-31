@@ -40,6 +40,7 @@ from magnet_harvester.utils.url_validator import (
     URLValidationError,
     sanitize_detail_url,
     validate_crawl_url,
+    validate_httpx_response_peer,
 )
 
 if TYPE_CHECKING:
@@ -305,6 +306,9 @@ class IngestService:
                             current,
                             headers={"Accept-Encoding": "identity"},
                         ) as response:
+                            validate_httpx_response_peer(
+                                response, admission, using_proxy=bool(proxy)
+                            )
                             if response.status_code in {301, 302, 303, 307, 308}:
                                 location = response.headers.get("location")
                                 if not location or hop == 5:

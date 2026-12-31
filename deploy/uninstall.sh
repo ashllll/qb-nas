@@ -9,7 +9,7 @@
 #   Mac： 双击 deploy/卸载.command / 卸载并删除数据.command
 # ============================================================================
 set -Eeuo pipefail
-PREFIX=/vol3/1000/qb-nas
+PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas}
 PROJECT=qb-nas
 CONTAINER=qb-nas-center
 IMAGE=qb-nas-center:local
@@ -55,7 +55,7 @@ while [ $# -gt 0 ]; do
     --purge) PURGE=1; shift ;;
     --yes) YES=1; shift ;;
     --allow-any-disk) ALLOW_ANY_DISK=1; shift ;;
-    --test) PREFIX=/vol3/1000/qb-nas-test; PROJECT=qb-nas-test; CONTAINER=qb-nas-center-test; IMAGE=qb-nas-center:test; shift ;;
+    --test) PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas-test}; PROJECT=qb-nas-test; CONTAINER=qb-nas-center-test; IMAGE=qb-nas-center:test; shift ;;
     -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "不认识的参数：$1" ;;
   esac

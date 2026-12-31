@@ -9,13 +9,13 @@
 # ============================================================================
 set -uo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-PREFIX=${QB_NAS_PREFIX:-/vol3/1000/qb-nas}
+PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas}
 CONTAINER=qb-nas-center
 HOST_PORT=8899
 CRASH=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --test) PREFIX=/vol3/1000/qb-nas-test; CONTAINER=qb-nas-center-test; HOST_PORT=18999; shift ;;
+    --test) PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas-test}; CONTAINER=qb-nas-center-test; HOST_PORT=18999; shift ;;
     --crash) CRASH=1; shift ;;
     *) echo "不认识的参数：$1" >&2; exit 2 ;;
   esac

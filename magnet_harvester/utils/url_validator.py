@@ -190,7 +190,13 @@ class CrawlTargetAdmission:
         self._resolver = resolver or _resolve_host
         self._allow_fake_ip = allow_fake_ip
 
-    async def admit(self, url: str) -> str:
+    def validate_peer_ip(self, peer_ip: str) -> None:
+        """Re-check the actual connected peer IP to defeat DNS-rebinding TOCTOU."""
+        if not peer_ip or _is_unsafe_address(peer_ip, allow_fake_ip=self._allow_fake_ip):
+            raise URLValidationError("URL resolves to a private address")
+
+    async def admit_with_ips(self, url: str) -> tuple[str, list[str]]:
+        """Validate URL and return both the normalized URL and resolved allowed IPs."""
         candidate = url.strip()
         validate_crawl_url(candidate, allow_fake_ip=self._allow_fake_ip)
         parsed = urlparse(candidate)
@@ -205,4 +211,33 @@ class CrawlTargetAdmission:
             _is_unsafe_address(address, allow_fake_ip=self._allow_fake_ip) for address in addresses
         ):
             raise URLValidationError("URL resolves to a private address")
+        return candidate, addresses
+
+    async def admit(self, url: str) -> str:
+        candidate, _ = await self.admit_with_ips(url)
         return candidate
+
+
+def validate_httpx_response_peer(
+    response: object,
+    admission: CrawlTargetAdmission,
+    *,
+    using_proxy: bool = False,
+) -> None:
+    """Validate the actual connected peer IP on an HTTP response to prevent DNS-rebinding TOCTOU."""
+    if using_proxy:
+        return
+    extensions = getattr(response, "extensions", None)
+    if not isinstance(extensions, dict):
+        return
+    stream = extensions.get("network_stream")
+    if stream is None:
+        return
+    get_extra = getattr(stream, "get_extra_info", None)
+    if not callable(get_extra):
+        return
+    server_addr = get_extra("server_addr")
+    if isinstance(server_addr, (tuple, list)) and server_addr:
+        peer_ip = str(server_addr[0] or "").strip()
+        if peer_ip:
+            admission.validate_peer_ip(peer_ip)

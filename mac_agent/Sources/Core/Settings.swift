@@ -49,13 +49,24 @@ public struct Settings: @unchecked Sendable {
     }
 
     /// 将 IPv6 字面量中未转义的裸 zone ID 分隔符 `%`（非 `%25`）编码为 `%25`（RFC 6874），兼容 URLComponents。
-    public static func encodeIPv6ZonePercent(_ literal: String) -> String {
+    public static func encodeIPv6ZonePercent(
+        _ literal: String,
+        preserveExistingEncodedPrefix: Bool = true
+    ) -> String {
         guard let pctIndex = literal.firstIndex(of: "%") else { return literal }
         let prefix = literal[..<pctIndex]
         let afterPct = literal[literal.index(after: pctIndex)...]
         guard !afterPct.isEmpty else { return literal }
-        if afterPct.hasPrefix("25") && afterPct.count > 2 {
-            return literal
+        if preserveExistingEncodedPrefix,
+           afterPct.hasPrefix("25"),
+           afterPct.count > 2 {
+            let zoneTail = afterPct[afterPct.index(afterPct.startIndex, offsetBy: 2)...]
+            let validZoneChars = zoneTail.allSatisfy {
+                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-")
+            }
+            if validZoneChars && !zoneTail.contains("%") {
+                return literal
+            }
         }
         return "\(prefix)%25\(afterPct)"
     }

@@ -537,8 +537,8 @@ async def get_categories(ctx: AppContext = Depends(get_context)):
                 for name in (await ctx.core.store.stats()).by_category
                 if name and name != "未分类"
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("获取动态分类失败，回退至静态分类列表: %s", exc)
     return {"categories": sorted(VALID_CATEGORIES | extra)}
 
 

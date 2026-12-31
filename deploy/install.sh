@@ -23,7 +23,7 @@ set -Eeuo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # ── 默认值（生产）────────────────────────────────────────────────────────────
-PREFIX=/vol3/1000/qb-nas
+PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas}
 HOST_PORT=8899
 PROJECT=qb-nas
 CONTAINER=qb-nas-center
@@ -32,7 +32,7 @@ MODE_NAME=production
 SOURCE=""
 GIT_REF=""
 GIT_COMMIT_ARG=""
-GIT_REPO=/vol1/1000/github/qb-nas
+GIT_REPO=${QB_NAS_REPO_DIR:-/opt/qb-nas-src}
 API_KEY=""
 ROTATE_KEY=0
 START=1
@@ -129,7 +129,7 @@ while [ $# -gt 0 ]; do
     --allow-fake-ip) ALLOW_FAKE_IP=${2:?}; shift 2 ;;
     --with-browser) WITH_BROWSER=1; shift ;;
     --allow-any-disk) ALLOW_ANY_DISK=1; shift ;;
-    --test) PREFIX=/vol3/1000/qb-nas-test; HOST_PORT=18999; PROJECT=qb-nas-test; \
+    --test) PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas-test}; HOST_PORT=18999; PROJECT=qb-nas-test; \
             CONTAINER=qb-nas-center-test; IMAGE=qb-nas-center:test; MODE_NAME="test"; shift ;;
     --no-start) START=0; shift ;;
     --prepare) START=0; shift ;;   # 只摆文件，不构建/不起容器

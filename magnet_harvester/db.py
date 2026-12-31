@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -41,11 +43,97 @@ def _sqlite_async_url(db_path: str | Path) -> tuple[str, bool]:
     return f"sqlite+aiosqlite:///{posix_path}", False
 
 
-def _attach_sqlite_listeners(sync_engine: Engine) -> None:
+def _stop_aiosqlite_connection_sync(aio_conn: Any) -> None:
+    """Best-effort synchronous shutdown for an aiosqlite Connection whose loop died.
+
+    Never calls raw_conn.close() from the caller thread while the worker thread is alive;
+    instead enqueues close() inside the worker thread and waits up to 2.0s for clean exit.
+    """
+    thread = getattr(aio_conn, "_thread", None)
+    tx = getattr(aio_conn, "_tx", None)
+    raw_conn = getattr(aio_conn, "_connection", None)
+    if raw_conn is None and (thread is None or not thread.is_alive()):
+        return
+
+    if hasattr(aio_conn, "_running"):
+        aio_conn._running = False
+
+    def _close_and_stop() -> Any:
+        from aiosqlite.core import _STOP_RUNNING_SENTINEL  # type: ignore[attr-defined]
+
+        conn_in_worker = getattr(aio_conn, "_connection", None)
+        if conn_in_worker is not None:
+            try:
+                conn_in_worker.close()
+            except Exception:
+                pass
+            try:
+                aio_conn._connection = None
+            except Exception:
+                pass
+        return _STOP_RUNNING_SENTINEL
+
+    if tx is not None and thread is not None and thread.is_alive():
+        try:
+            tx.put_nowait((None, _close_and_stop))
+        except Exception:
+            pass
+        thread.join(timeout=2.0)
+
+    if thread is None or not thread.is_alive():
+        leftover = getattr(aio_conn, "_connection", None)
+        if leftover is not None:
+            try:
+                leftover.close()
+            except Exception:
+                pass
+            try:
+                aio_conn._connection = None
+            except Exception:
+                pass
+
+
+def _cleanup_aiosqlite_set(live_conns: set[Any], lock: threading.Lock) -> None:
+    """Finalize callback: close any aiosqlite connections left open when SQLiteDatabase is GC'd."""
+    with lock:
+        pending = list(live_conns)
+        live_conns.clear()
+    for aio_conn in pending:
+        try:
+            _stop_aiosqlite_connection_sync(aio_conn)
+        except Exception:
+            pass
+
+
+def _attach_sqlite_listeners(
+    sync_engine: Engine,
+    live_conns: set[Any] | None = None,
+    lock: threading.Lock | None = None,
+) -> None:
     """挂载官方 connect + begin 钩子：关闭隐式事务、下发高性能 PRAGMA、控制 BEGIN 模式。"""
+
+    def _discard(dbapi_connection: Any) -> None:
+        if live_conns is None or dbapi_connection is None:
+            return
+        raw_aio = getattr(dbapi_connection, "_connection", None)
+        if raw_aio is None:
+            return
+        if lock is not None:
+            with lock:
+                live_conns.discard(raw_aio)
+        else:
+            live_conns.discard(raw_aio)
 
     @event.listens_for(sync_engine, "connect")
     def _on_connect(dbapi_connection: Any, _connection_record: Any) -> None:
+        if live_conns is not None:
+            raw_aio = getattr(dbapi_connection, "_connection", None)
+            if raw_aio is not None:
+                if lock is not None:
+                    with lock:
+                        live_conns.add(raw_aio)
+                else:
+                    live_conns.add(raw_aio)
         dbapi_connection.isolation_level = None
         cursor = dbapi_connection.cursor()
         try:
@@ -57,6 +145,33 @@ def _attach_sqlite_listeners(sync_engine: Engine) -> None:
             cursor.execute("PRAGMA mmap_size=268435456")
         finally:
             cursor.close()
+
+    @event.listens_for(sync_engine, "close")
+    def _on_close(dbapi_connection: Any, _connection_record: Any) -> None:
+        _discard(dbapi_connection)
+
+    @event.listens_for(sync_engine, "close_detached")
+    def _on_close_detached(dbapi_connection: Any) -> None:
+        _discard(dbapi_connection)
+
+    @event.listens_for(sync_engine, "invalidate")
+    def _on_invalidate(dbapi_connection: Any, _connection_record: Any, _exception: Any) -> None:
+        _discard(dbapi_connection)
+
+    @event.listens_for(sync_engine, "soft_invalidate")
+    def _on_soft_invalidate(
+        dbapi_connection: Any, _connection_record: Any, _exception: Any
+    ) -> None:
+        _discard(dbapi_connection)
+
+    @event.listens_for(sync_engine, "handle_error")
+    def _on_handle_error(exception_context: Any) -> None:
+        if getattr(exception_context, "is_disconnect", False):
+            sa_conn = getattr(exception_context, "connection", None)
+            dbapi_conn = getattr(
+                getattr(sa_conn, "_dbapi_connection", None), "dbapi_connection", None
+            )
+            _discard(dbapi_conn if dbapi_conn is not None else sa_conn)
 
     @event.listens_for(sync_engine, "begin")
     def _on_begin(conn: Any) -> None:
@@ -150,6 +265,11 @@ class SQLiteDatabase:
         self._async_engine: AsyncEngine | None = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
         self._mem_conn: sqlite3.Connection | None = None
+        self._live_conns_lock = threading.Lock()
+        self._live_aiosqlite_conns: set[Any] = set()
+        self._finalizer = weakref.finalize(
+            self, _cleanup_aiosqlite_set, self._live_aiosqlite_conns, self._live_conns_lock
+        )
 
         self._async_write_lock: asyncio.Lock | None = None
         self._async_init_lock: asyncio.Lock | None = None
@@ -174,15 +294,23 @@ class SQLiteDatabase:
         loop = asyncio.get_running_loop()
         if self._async_loop is not loop:
             old_engine = self._async_engine
+            with self._live_conns_lock:
+                old_conns = list(self._live_aiosqlite_conns)
+                self._live_aiosqlite_conns.clear()
             self._async_engine = None
             self._async_loop = loop
             self._async_write_lock = asyncio.Lock()
             self._async_init_lock = asyncio.Lock()
             if old_engine is not None:
+                for aio_conn in old_conns:
+                    try:
+                        _stop_aiosqlite_connection_sync(aio_conn)
+                    except Exception:
+                        log.debug("关闭跨事件循环遗留 aiosqlite 连接失败", exc_info=True)
                 try:
                     old_engine.sync_engine.dispose()
                 except Exception:
-                    pass
+                    log.debug("释放跨事件循环旧 SQLite 引擎失败", exc_info=True)
         assert self._async_write_lock is not None
         assert self._async_init_lock is not None
         return self._async_write_lock, self._async_init_lock
@@ -197,7 +325,9 @@ class SQLiteDatabase:
                 max_overflow=4,
                 connect_args={"timeout": 30},
             )
-            _attach_sqlite_listeners(engine.sync_engine)
+            _attach_sqlite_listeners(
+                engine.sync_engine, self._live_aiosqlite_conns, self._live_conns_lock
+            )
             self._async_engine = engine
         return self._async_engine
 
@@ -293,6 +423,14 @@ class SQLiteDatabase:
         self.write_generation += 1
         if engine is not None:
             await engine.dispose()
+        with self._live_conns_lock:
+            leftover_conns = list(self._live_aiosqlite_conns)
+            self._live_aiosqlite_conns.clear()
+        for aio_conn in leftover_conns:
+            try:
+                _stop_aiosqlite_connection_sync(aio_conn)
+            except Exception:
+                log.debug("dispose 后兜底关闭 aiosqlite 连接失败", exc_info=True)
         if self._mem_conn is not None:
             self._mem_conn.close()
             self._mem_conn = None

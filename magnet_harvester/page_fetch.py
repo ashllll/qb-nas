@@ -782,6 +782,7 @@ class PageFetcher:
             if req_headers:
                 stream_kwargs["headers"] = req_headers
             async with stream_fn("GET", url, **stream_kwargs) as resp:
+                self._validate_response_peer_ip(resp)
                 status = int(getattr(resp, "status_code", getattr(resp, "status", 0)) or 0)
                 headers = dict(getattr(resp, "headers", None) or {})
                 final_url = str(getattr(resp, "url", url) or url)
@@ -819,12 +820,33 @@ class PageFetcher:
         if req_headers and accepts_headers:
             get_kwargs["headers"] = req_headers
         response = await session.get(url, **get_kwargs)
+        self._validate_response_peer_ip(response)
         headers = getattr(response, "headers", None) or {}
         if _is_binary_content_type(_header_get(headers, "content-type")):
             raise _BinaryContentError("非文本响应类型")
         if _content_length_exceeds(headers, _MAX_PAGE_BYTES):
             raise _ResponseTooLargeError(f"响应体超过上限 {_MAX_PAGE_BYTES} 字节")
         return response
+
+    def _validate_response_peer_ip(self, response: Any) -> None:
+        """Validate connected peer IP for curl_cffi (`primary_ip`) or httpx (`network_stream`)."""
+        if self._target_admission is None:
+            return
+        if bool(getattr(self._config, "egress_proxy", "")):
+            return
+        raw_peer = getattr(response, "primary_ip", None)
+        if isinstance(raw_peer, bytes):
+            peer_ip = raw_peer.decode("ascii", errors="ignore").strip()
+        elif isinstance(raw_peer, str):
+            peer_ip = raw_peer.strip()
+        else:
+            peer_ip = ""
+        if peer_ip:
+            self._target_admission.validate_peer_ip(peer_ip)
+            return
+        from magnet_harvester.utils.url_validator import validate_httpx_response_peer
+
+        validate_httpx_response_peer(response, self._target_admission, using_proxy=False)
 
     async def _http_fetch_chain(self, url: str, started: float) -> tuple[PageFetch, float | None]:
         """逐跳取页：每一跳都先准入再发请求，最多跟随 _MAX_REDIRECTS 次；返回 (PageFetch, retry_after)。"""

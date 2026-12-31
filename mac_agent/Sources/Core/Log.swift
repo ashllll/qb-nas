@@ -82,13 +82,17 @@ private final class LogWriteGate: @unchecked Sendable {
         }
     }
 
+    private func beginShutdown() -> Task<Void, Never>? {
+        lock.withLock {
+            stopped = true
+            let pending = tailTask
+            tailTask = nil
+            return pending
+        }
+    }
+
     func shutdown(_ store: AgentLogStore) async {
-        let pending: Task<Void, Never>?
-        lock.lock()
-        stopped = true
-        pending = tailTask
-        tailTask = nil
-        lock.unlock()
+        let pending = beginShutdown()
         _ = await pending?.value
         await store.shutdown()
     }

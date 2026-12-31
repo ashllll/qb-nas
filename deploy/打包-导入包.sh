@@ -67,23 +67,24 @@ find "$B/app" -type d -exec chmod 755 {} +
 find "$B/app" -type f -exec chmod 644 {} +
 find "$B/app" -type f \( -name '*.sh' -o -name '*.command' \) -exec chmod 755 {} +
 
+DEPLOY_PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas}
 echo "▶ 生成预构建 compose（绑定局域网 ${BIND_IP}:${HOST_PORT}）"
 python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/compose.prebuilt.yaml.tpl" "$B/compose.yaml" \
   "PROJECT=qb-nas" \
   "IMAGE=qb-nas-center:local" \
   "CONTAINER=qb-nas-center" \
-  "CONFIG_DIR=/vol3/1000/qb-nas/config" \
-  "DATA_DIR=/vol3/1000/qb-nas/data" \
-  "LOG_DIR=/vol3/1000/qb-nas/logs" \
+  "CONFIG_DIR=${DEPLOY_PREFIX}/config" \
+  "DATA_DIR=${DEPLOY_PREFIX}/data" \
+  "LOG_DIR=${DEPLOY_PREFIX}/logs" \
   "BIND_IP=$BIND_IP" \
   "HOST_PORT=$HOST_PORT"
 
 python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.yaml" "$B/compose.nobuild.yaml" \
-  "PREFIX=/vol3/1000/qb-nas" \
-  "APP=/vol3/1000/qb-nas/app" \
-  "CONFIG_DIR=/vol3/1000/qb-nas/config" \
-  "DATA_DIR=/vol3/1000/qb-nas/data" \
-  "LOG_DIR=/vol3/1000/qb-nas/logs" \
+  "PREFIX=${DEPLOY_PREFIX}" \
+  "APP=${DEPLOY_PREFIX}/app" \
+  "CONFIG_DIR=${DEPLOY_PREFIX}/config" \
+  "DATA_DIR=${DEPLOY_PREFIX}/data" \
+  "LOG_DIR=${DEPLOY_PREFIX}/logs" \
   "BIND_IP=$BIND_IP" \
   "HOST_PORT=$HOST_PORT" \
   "PROJECT=qb-nas" \
@@ -91,7 +92,7 @@ python3 "$SELF_DIR/lib_env.py" render-compose "$SELF_DIR/docker/compose.nobuild.
   "PYPI_INDEX=$PYPI_INDEX"
 
 cat > "$B/config/.env.template" <<ENVT
-# 配置唯一事实源：/vol3/1000/qb-nas/config/.env（600）
+# 配置唯一事实源：${DEPLOY_PREFIX}/config/.env（600）
 # 界面写它、容器读它；SERVICE_HOST/SERVICE_PORT/STORE_DB_PATH 由 compose 钉死，不在这里。
 API_KEY=在这里填一个随机串（至少 24 位，例如 openssl rand -hex 24 的结果）
 STORE_BACKEND=sqlite
@@ -114,14 +115,14 @@ ENVT
 cat > "$B/导入说明.md" <<'DOC'
 # 在 NAS 的 Docker 界面导入（无 SSH/docker 权限时）
 
-1. 把这个目录整个放到 NAS 的 **存储空间 3**：
-   `/vol3/1000/qb-nas/`（`app/`、`config/`、`data/`、`logs/`、`compose.yaml` 都在这一层）。
+1. 把这个目录整个放到 NAS 的数据目录（环境变量 `QB_NAS_PREFIX`，默认 `/opt/qb-nas`）：
+   `<QB_NAS_PREFIX>/`（`app/`、`config/`、`data/`、`logs/`、`compose.yaml` 都在这一层）。
 2. 复制 `config/.env.template` 为 `config/.env`，`chmod 600`；并修正持久目录属主与容器运行用户（`1000:1001`）一致：
    ```bash
-   sudo chown -R 1000:1001 /vol3/1000/qb-nas/config /vol3/1000/qb-nas/data /vol3/1000/qb-nas/logs /vol3/1000/qb-nas/venv
+   sudo chown -R 1000:1001 <QB_NAS_PREFIX>/config <QB_NAS_PREFIX>/data <QB_NAS_PREFIX>/logs <QB_NAS_PREFIX>/venv
    ```
    把 `API_KEY=` 填成一个随机串（24 位以上），`ARIA2_SECRET=` 填 aria2bridge 的 RPC 密钥。
-   **如果 `/vol3/1000/qb-nas/config/.env` 已经存在，直接用现有的，不要覆盖。**
+   **如果 `<QB_NAS_PREFIX>/config/.env` 已经存在，直接用现有的，不要覆盖。**
 3. 打开 fnOS 的 Docker 管理界面：
    - 有 `qb-nas-center-image.tar`：先在「镜像 → 导入」里导入它（linux/amd64 架构）；
    - 「项目 / Compose」→ 新建项目，名称 `qb-nas`，粘贴 `compose.yaml`（预构建版，无 `build:` 段）；
