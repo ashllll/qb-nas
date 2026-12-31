@@ -71,19 +71,16 @@ Magnet Harvester（`qb-nas`）是一套**自托管的磁力采集 → 分类 →
 
 服务以单个容器运行（默认 `WITH_BROWSER=0` 纯 HTTP 抓取；如需浏览器兜底，安装时加 `--with-browser` 或构建时传 `WITH_BROWSER=1` 安装 Chromium），配置、数据库、日志都在 bind mount 上，重建不丢。
 
-在 Mac 的仓库目录里把源码同步到 NAS，再执行安装脚本：
+在 Mac 的仓库根目录运行以下命令。先把占位符替换成 NAS 上的账号、主机和独立安装目录。后续升级和卸载使用同一目录。
 
 ```bash
-# 1) 同步源码到 /vol3 临时目录（排除虚拟环境与缓存；fnOS 的 /tmp 普通用户不可写）
-ssh <NAS_USER>@192.0.2.10 'mkdir -p <NAS_DATA_ROOT>/qb-nas-bootstrap/src'
-rsync -a --exclude '.git/' --exclude '.venv/' --exclude 'node_modules/' \
-  --exclude '__pycache__/' --exclude '.pytest_cache/' --exclude '.ruff_cache/' \
-  ./ <NAS_USER>@192.0.2.10:<NAS_DATA_ROOT>/qb-nas-bootstrap/src/
-
-# 2) 在 NAS 上安装（幂等；已存在的配置与数据会保留）
-ssh <NAS_USER>@192.0.2.10 \
-  'cd /vol3/1000/qb-nas-bootstrap/src && bash deploy/install.sh --source /vol3/1000/qb-nas-bootstrap/src --commit <short-sha>'
+export QB_NAS_USER='<NAS_USER>'
+export QB_NAS_HOST='nas.example.com'
+export QB_NAS_PREFIX='<NAS_DATA_ROOT>/qb-nas'
+bash deploy/安装.command
 ```
+
+安装器会通过 SSH 上传代码。每次上传都在目标目录旁创建私有临时目录。默认安装位置受存储空间限制，使用其他存储空间时需明确追加 `--allow-any-disk`。在 NAS 上直接安装时，可以在源码目录执行 `bash deploy/install.sh --prefix "$QB_NAS_PREFIX"`。
 
 `--commit` 会把本次构建对应的 commit 写进镜像标签与容器环境变量（`docker image inspect` → `org.opencontainers.image.revision`），线上镜像因此可追溯。
 
@@ -91,30 +88,26 @@ ssh <NAS_USER>@192.0.2.10 \
 
 ```text
 地址    http://<NAS-IP>:8899/
-配置    /vol3/1000/qb-nas/config/.env        # 唯一配置事实源（600）
-数据    /vol3/1000/qb-nas/data/magnet_items.db
+配置    <prefix>/config/.env        # 唯一配置事实源（600）
+数据    <prefix>/data/magnet_items.db
 日志    docker logs -f qb-nas-center
-Key     /vol3/1000/qb-nas/api-key.txt        # 程序通道用，浏览器不需要
+Key     <prefix>/api-key.txt        # 程序通道用，浏览器不需要
 ```
 
 常用安装参数（完整列表 `bash deploy/install.sh --help`）：
 
 | 参数                           | 说明                                                               |
 | ------------------------------ | ------------------------------------------------------------------ |
-| `--prefix DIR`                 | 安装根目录，默认 `/vol3/1000/qb-nas`（必须在存储空间 3 下）        |
+| `--prefix DIR`                 | 正式安装根目录，优先于 `QB_NAS_PREFIX`，默认限制在存储空间 3 内        |
 | `--port N` / `--bind-ip ADDR`  | 对外端口（默认 8899）/ 只监听指定局域网地址                        |
 | `--aria2-url` / `--aria2-path` | 桥接 RPC 地址与 NAS 下载目录；RPC 密钥建议在网页「连接设置」里填   |
-| `--test`                       | 测试档：`/vol3/1000/qb-nas-test`、端口 18999，不碰正式目录         |
+| `--test`                       | 使用独立的同级 `-test` 目录、容器、镜像、项目和端口         |
 | `--prepare` / `--no-start`     | 两者等价：只摆文件（代码 / `.env` / `compose.yaml`），不构建不启动 |
 | `--commit SHA`                 | 记录构建来源（推 GitHub 后用 `git rev-parse --short HEAD`）        |
 
-安装后跑一次自检（容器、健康、Key、挂载、配置事实源、只监听局域网、kill -9 自愈）：
+在 NAS 上设置相同的 `QB_NAS_PREFIX`，执行 `bash "$QB_NAS_PREFIX/verify.sh"` 检查服务。跨盘安装时自检也要追加 `--allow-any-disk`。仅在隔离环境或允许中断的维护窗口中使用 `--crash` 模拟进程故障。
 
-```bash
-ssh <NAS_USER>@192.0.2.10 'cd <NAS_DATA_ROOT>/qb-nas && bash deploy/verify.sh --crash'
-```
-
-**升级**：重复上面的「同步 + install」即可，配置与数据库保留；**卸载**：`bash deploy/uninstall.sh`（默认保留数据，`--purge --yes` 连数据一起删）。
+重复运行安装入口即可升级。普通卸载保留数据，`--purge` 会删除整个安装目录。测试档的安装、检查和清理方法见[部署说明](deploy/README.md)。
 
 **资源库保留**：不自动清理，也没有 TTL。SQLite 只增不减；单条用界面删除，整库用 `DELETE /api/items?scope=all`（只删资源库，不动下载中心队列）。需要自动归档时再单独设计。
 
@@ -172,7 +165,7 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 ### 连接设置
 
 - 右侧面板读的是服务端真实配置（RPC 密钥不回显）；「保存并测试」会写 `config/.env` 并热替换桥接客户端，无需重启。
-- RPC 地址填 `http://<NAS-IP>:6800/jsonrpc`，密钥填桥接的 Secret；可选下载目录填 NAS 真实路径（如 `/vol3/1000/Download`），留空使用桥接默认目录。分类子目录会附加到该目录，无需挂载 NAS 下载盘到采集服务。
+- RPC 地址填 `http://<NAS-IP>:6800/jsonrpc`，密钥填桥接的 Secret；可选下载目录填 NAS 真实路径，留空使用桥接默认目录。分类子目录会附加到该目录，无需挂载 NAS 下载盘到采集服务。
 - 切换只影响今后的提交；已有下载任务和文件不会被迁移、删除或停止，也不会自动回退到旧下载器。**请删除废弃的旧 `QBIT_*` 与 `CRAWLER_CONCURRENCY` 环境变量**（旧配置键不再读取，升级时 `install.sh` 也会自动剔除）。
 - 本项目提交得到的 GID 与磁力哈希保存在 `STORE_DB_PATH` 的数据库中，重启继续同步；不要只迁移 `.env` 而遗漏数据库。
 - 提交超时或中断且没有收到 GID 时，会保留“结果未知”记录并阻止重复提交。当前没有页面恢复入口，需要核对 NAS 后按[人工恢复步骤](docs/verification.md#提交结果未知时的人工恢复)处理，不能直接反复点下载。
@@ -207,7 +200,7 @@ open "build/NAS 剪贴板代理.app"   # 首次打开点「安装」
 
 ## 配置参考
 
-配置文件只有一个：`/vol3/1000/qb-nas/config/.env`（600）。网页「保存并测试」写它、`install.sh` 幂等合并它、容器启动读它——**不要**在别处再维护第二份配置。优先级：文件 > 进程环境 > 内置默认；`SERVICE_HOST` / `SERVICE_PORT` / `STORE_DB_PATH` 由 compose 钉死。
+配置文件只有一个：`<prefix>/config/.env`（600）。网页「保存并测试」写它、`install.sh` 幂等合并它、容器启动读它——**不要**在别处再维护第二份配置。优先级：文件 > 进程环境 > 内置默认；`SERVICE_HOST` / `SERVICE_PORT` / `STORE_DB_PATH` 由 compose 钉死。
 
 | 变量                                                                     | 说明                                                        | 默认                              |
 | ------------------------------------------------------------------------ | ----------------------------------------------------------- | --------------------------------- |

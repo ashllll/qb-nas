@@ -5,12 +5,12 @@
 #   在 NAS 上以普通用户运行（需要能用 docker；见下面「没有 docker 权限怎么办」）。
 #   · 代码 → <prefix>/app（构建上下文）
 #   · 配置 → <prefix>/config/.env（600）——唯一事实源：界面写它、本脚本写它、容器读它
-#   · 数据 → <prefix>/data，日志走 docker logs；两者都在 /vol3（存储空间 3）
+#   · 数据 → <prefix>/data，通过 docker logs 读取容器日志
 #   · 容器 restart=unless-stopped：NAS 重启自己回来，崩了 docker 拉起
 #   · 生成 <prefix>/config/.env（600，含随机 API Key）与 <prefix>/compose.yaml
 #
 #   仓库里直接跑：bash deploy/install.sh            （源码 = 本仓库）
-#   测试档：      bash deploy/install.sh --test     （/vol3/1000/qb-nas-test + 18999）
+#   测试档使用正式目录旁边独立的同名目录，名称追加 -test。
 #   指定 ref：    bash deploy/install.sh --git-ref stage/resident
 #
 #   没有 docker 权限怎么办（任选其一，装完即用）：
@@ -92,7 +92,7 @@ usage() {
   cat <<'USAGE'
 
 参数：
-  --prefix DIR        安装根目录（默认 /vol3/1000/qb-nas；必须在 /vol3 下）
+  --prefix DIR        安装根目录，覆盖 QB_NAS_PREFIX。默认限制在存储空间 3 内。
   --port N            对外端口（默认 8899，容器内固定 8899）
   --bind-ip ADDR      只在这个局域网地址上监听（默认自动探测，如 192.0.2.10）
   --project NAME      compose 项目名（默认 qb-nas）
@@ -111,8 +111,8 @@ usage() {
   --allow-fake-ip 0|1 局域网走 mihomo/Clash fake-IP 时设 1（默认自动探测）
   --dns ADDR[,ADDR]   显式指定容器 DNS（如 192.0.2.1,192.0.2.10；宿主机启用双栈分流 DNS 时自动补齐）
   --with-browser      镜像内装 Chromium（HTTP 优先，通常不需要）
-  --test              测试档：prefix=/vol3/1000/qb-nas-test，port=18999，名字都带 -test
-  --allow-any-disk    允许装到 /vol3 以外（默认拒绝，用户要求数据只在存储空间 3）
+  --test              从正式根目录派生同级 -test 目录，使用独立端口、镜像、项目及容器名
+  --allow-any-disk    明确允许将数据安装到其他存储空间
   --no-start          只准备、不构建不启动
   --prepare           只摆文件（代码/.env/compose），不要求 docker
   -h, --help          这份说明
@@ -141,8 +141,7 @@ while [ $# -gt 0 ]; do
     --dns) CONTAINER_DNS=${2?}; CONTAINER_DNS_SET=1; shift 2 ;;
     --with-browser) WITH_BROWSER=1; shift ;;
     --allow-any-disk) ALLOW_ANY_DISK=1; shift ;;
-    --test) PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas-test}; HOST_PORT=18999; PROJECT=qb-nas-test; \
-            CONTAINER=qb-nas-center-test; IMAGE=qb-nas-center:test; MODE_NAME="test"; shift ;;
+    --test) MODE_NAME="test"; shift ;;
     --no-start) START=0; shift ;;
     --prepare) START=0; shift ;;   # 只摆文件，不构建/不起容器
     -h|--help) usage; exit 0 ;;
@@ -152,6 +151,14 @@ done
 
 command -v python3 >/dev/null || die "没有 python3"
 [ -f "$SELF_DIR/lib_env.py" ] || die "缺少部署辅助脚本：$SELF_DIR/lib_env.py"
+
+if [ "$MODE_NAME" = test ]; then
+  PREFIX=$(python3 "$SELF_DIR/lib_env.py" test-prefix "$PREFIX") || die "无法确认测试目录"
+  HOST_PORT=18999
+  PROJECT=qb-nas-test
+  CONTAINER=qb-nas-center-test
+  IMAGE=qb-nas-center:test
+fi
 
 # 前置严格字符集与路径规范化校验（阻断换行注入与 .. 路径穿越）
 reject_ctrl_chars "--prefix" "$PREFIX"
@@ -312,7 +319,7 @@ URL_HOST=$BIND_IP
 HEALTH_URL="http://$URL_HOST:$HOST_PORT/api/health"
 
 printf '%s\n' "${c_dim}qb-nas 中心服务 · 容器化安装（${MODE_NAME}）${c_0}"
-dim "根目录 ${PREFIX}（数据只在 /vol3）"
+dim "根目录 ${PREFIX}"
 dim "配置   ${ENV_FILE}（唯一事实源，600）"
 dim "端口   ${BIND_IP}:${HOST_PORT} → 容器 8899（只绑局域网）"
 dim "项目   $PROJECT · 容器 $CONTAINER · 镜像 $IMAGE"
@@ -326,11 +333,11 @@ case "$PREFIX" in
   *) [ "$ALLOW_ANY_DISK" = "1" ] || die "安装目录必须在 /vol3（存储空间 3）下；确有需要加 --allow-any-disk" ;;
 esac
 [ "$ALLOW_ANY_DISK" = "1" ] || [ -d /vol3 ] || die "没有 /vol3"
-mkdir -p "$PREFIX" 2>/dev/null || die "/vol3 下不可写：$PREFIX"
-[ -w "$PREFIX" ] || die "/vol3 下不可写：$PREFIX"
+mkdir -p "$PREFIX" 2>/dev/null || die "安装目录不可写：$PREFIX"
+[ -w "$PREFIX" ] || die "安装目录不可写：$PREFIX"
 FREE_GB=$(df -Pk "$PREFIX" | awk 'NR==2{printf "%d", $4/1048576}')
-[ "$FREE_GB" -ge 4 ] || die "存储空间 3 剩余 ${FREE_GB}GB，不够（镜像 + 数据至少 4GB）"
-info "存储空间 3 剩余 ${FREE_GB}GB · $(df -Pk "$PREFIX" | awk 'NR==2{print $6}')"
+[ "$FREE_GB" -ge 4 ] || die "目标文件系统剩余 ${FREE_GB}GB，不够（镜像 + 数据至少 4GB）"
+info "目标文件系统剩余 ${FREE_GB}GB · $(df -Pk "$PREFIX" | awk 'NR==2{print $6}')"
 
 DOCKER_OK=1
 if ! command -v docker >/dev/null 2>&1; then
@@ -370,8 +377,7 @@ fi
 
 # ── 1. 取代码（先落临时目录，验完再换）──────────────────────────────────────
 step "1/8 取代码"
-mkdir -p "$RUN"   # 这一步就要用 run/（临时目录必须落 /vol3）
-# 临时目录放在 /vol3 的 run/ 下：这台 NAS（fnOS）的 /tmp 对普通用户不可用
+mkdir -p "$RUN"   # 临时文件与安装目录使用同一文件系统。
 # （mktemp 建得出来，但 rsync 往里写会 Permission denied），run/ 是 700 且同盘，
 # 构建上下文也不跨文件系统。
 STAGE=$(mktemp -d "$RUN/qb-nas-stage.XXXXXX")
@@ -439,7 +445,7 @@ mkdir -p "$APP" "$CONFIG_DIR" "$DATA" "$LOGS" "$RUN" "$PREFIX/backup" "$PREFIX/v
 chmod 700 "$PREFIX" "$PREFIX/venv" "$CONFIG_DIR" "$PREFIX/data" "$PREFIX/logs" "$PREFIX/run" 2>/dev/null || true
 chmod 700 "$DATA" "$RUN"; chmod 750 "$LOGS"
 # 写入托管标记供 uninstall.sh 校验，防止误删非本服务目录
-printf 'managed-by=qb-nas-install\n' > "$PREFIX/.qb-nas-managed"
+printf 'managed-by=qb-nas-install\nprofile=%s\n' "$MODE_NAME" > "$PREFIX/.qb-nas-managed"
 chmod 644 "$PREFIX/.qb-nas-managed" 2>/dev/null || true
 rm -f "$APP/Dockerfile"
 cp -p "$SELF_DIR/docker/Dockerfile" "$APP/Dockerfile"
@@ -552,7 +558,7 @@ umask 077
 ENV_HEAD
   printf '\n# 鉴权（Mac 代理用；不轮换）\n'
   python3 "$SELF_DIR/lib_env.py" format API_KEY "$API_KEY"
-  printf '\n# 存储：容器内 /data ← %s（/vol3，持久）\n' "$DATA"
+  printf '\n# 存储：容器内 /data ← %s（持久）\n' "$DATA"
   keep_or STORE_BACKEND 'STORE_BACKEND=sqlite'
   printf '\n# 取页：公开页 HTTP 优先；只收 4K（2160p/4K/UHD）；旧空值由代码回落到 4K\n'
   keep_or CRAWLER_HTTP_FIRST 'CRAWLER_HTTP_FIRST=true'
@@ -882,11 +888,11 @@ qb-nas 中心服务 · 部署信息（$MODE_NAME · $(date '+%Y-%m-%d %H:%M:%S')
 Web UI    http://$DISPLAY_HOST:$HOST_PORT/
 健康      http://$DISPLAY_HOST:$HOST_PORT/api/health
 API Key   见 $PREFIX/api-key.txt（600），Mac 代理第一次配置时粘贴
-根目录    ${PREFIX}（存储空间 3 /vol3）
+根目录    ${PREFIX}
 配置      ${ENV_FILE}（600 · 唯一事实源：界面写/脚本写/容器读都是这一份）
 代码      ${APP}（${COMMIT}）
 数据      $DATA/magnet_items.db（容器内 /data）
-镜像      ${IMAGE}（层在 /vol3/docker）
+镜像      ${IMAGE}
 容器      ${CONTAINER}（restart=${RESTART_POLICY}）
 日志      docker logs -f ${CONTAINER}（20MB×5 轮转）
 compose   $COMPOSE

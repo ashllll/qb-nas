@@ -313,6 +313,8 @@ curl() {
 def test_remote_args_preserve_empty_and_quoted_values(launcher):
     values = {
         "COMMIT": "",
+        "UPLOAD": "sample dir/O'Brien/.upload",
+        "DISK": "",
         "PREFIX": "sample dir/O'Brien",
         "PORT": "42",
         "PROJECT": "project name",
@@ -323,7 +325,9 @@ def test_remote_args_preserve_empty_and_quoted_values(launcher):
     command = next(
         line.strip().split("<<", 1)[0].removeprefix('"${SSH[@]}" ')
         for line in launcher.read_text().splitlines()
-        if "<<" in line and ("bash -s --" in line or "remote_bash" in line)
+        if "<<" in line
+        and ("bash -s --" in line or "remote_bash" in line)
+        and ("$COMMIT" in line or launcher.name != "安装.command")
     )
     fields = re.findall(r'"\$([A-Z]+)"', command)
     assert fields
@@ -336,3 +340,160 @@ def test_remote_args_preserve_empty_and_quoted_values(launcher):
     )
     passed = subprocess.check_output(["sh", "-c", serialized], input=b"printf '%s\\0' \"$@\"\n")
     assert passed.split(b"\x00") == [values[k].encode() for k in fields] + [b""]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher")
+@pytest.mark.parametrize("result", [0, 4, 1, "transfer"])
+def test_install_uses_its_own_upload(tmp_path: Path, result: int | str) -> None:
+    client = tmp_path / "client"
+    client.mkdir()
+    deploy = client / "deploy"
+    deploy.mkdir()
+    old = tmp_path / "qb-nas-bootstrap"
+    old.mkdir()
+    marker = old / "existing"
+    marker.write_text("keep")
+    script = (DEPLOY / "安装.command").read_text()
+    assert "qb-nas-bootstrap" not in script
+    launcher = deploy / "安装.command"
+    launcher.write_text(script)
+    shutil.copy(DEPLOY / "remote_args.sh", deploy)
+    (client / "magnet_harvester").mkdir()
+    (client / "magnet_harvester" / "main.py").touch()
+    (client / "api-key.txt").touch()
+    (client / ".env.local").touch()
+    (deploy / ".env").touch()
+    (deploy / "install.sh").write_text(
+        "set -eu\n"
+        'test -f "$2/magnet_harvester/main.py" || exit 7\n'
+        'test ! -e "$2/deploy/.env" && test ! -e "$2/api-key.txt" && test ! -e "$2/.env.local" || exit 9\n'
+        'test "${7:-}" = "$DISK_ARGUMENT" || exit 6\n'
+        'test "$4" = "$QB_NAS_PREFIX" || exit 8\n'
+        'printf "%s" "$2" > "$RECORD"\n'
+        'exit "$INSTALL_RESULT"\n'
+    )
+    # Run the remote shell in this fixture without contacting a host.
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'while [ "$#" -gt 0 ]; do case "$1" in example.invalid|*@example.invalid) '
+        'shift; exec sh -c "$*";; esac; shift; done\nexit 97\n'
+    )
+    ssh.chmod(0o700)
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\ntest "$1" = info\n')
+    docker.chmod(0o700)
+    parent = tmp_path / "O'Brien storage"
+    parent.mkdir()
+    record = tmp_path / "record"
+    if result == "transfer":
+        tar = tmp_path / "tar"
+        tar.write_text("#!/bin/sh\nexit 2\n")
+        tar.chmod(0o700)
+    args = ["--allow-any-disk"] if result == 4 else []
+    env = {
+        "DISK_ARGUMENT": "".join(args),
+        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "INSTALL_RESULT": str(result),
+        "RECORD": str(record),
+        "QB_NAS_PREFIX": str(parent / "center"),
+        "QB_NAS_SRC": str(client),
+        "QB_NAS_USER": "tester",
+        "QB_NAS_HOST": "example.invalid",
+    }
+    run = subprocess.run(
+        ["bash", str(launcher), *args],
+        env=env,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=20,
+    )
+    assert marker.read_text() == "keep"
+    assert not list(parent.iterdir())
+    if result == "transfer":
+        assert run.returncode and not record.exists()
+    else:
+        assert run.returncode == result, run.stderr.decode()
+        uploaded = Path(record.read_text())
+        assert uploaded.is_relative_to(parent) and not uploaded.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="NAS shell test")
+@pytest.mark.parametrize("name", ["install.sh", "verify.sh"])
+def test_test_profile_selects_separate_location(tmp_path: Path, name: str) -> None:
+    script = DEPLOY / name
+    src = script.read_text()
+    limit = "# ── 0." if name == "install.sh" else "LAN_IP=$("
+    head = src[: src.index(limit)]
+    live = tmp_path / "production"
+    live.mkdir()
+    env = {**os.environ, "QB_NAS_PREFIX": str(live) + "/"}
+    probe = '\nprintf "%s\\n" "$PREFIX" "$CONTAINER"\n'
+    sample = tmp_path / name
+    sample.write_text(head + probe)
+    shutil.copy(DEPLOY / "lib_env.py", tmp_path)
+    args = ["--bind-ip", "192.0.2.1"] if name == "install.sh" else []
+    run = subprocess.run(
+        ["bash", str(sample), "--test", *args],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=6,
+        check=True,
+    )
+    assert run.stdout.splitlines()[-2:] == [str(live) + "-test", "qb-nas-center-test"]
+    assert not list(live.iterdir())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="NAS shell test")
+def test_failed_checks_block_crash_probe(tmp_path: Path) -> None:
+    src = (DEPLOY / "verify.sh").read_text()
+    block = src[src.index("# 13.") :]
+    setup = """
+set -uo pipefail
+PASS=0 FAIL=1 CRASH=1 CONTAINER=fixture ENV_FILE=missing
+docker() { touch invoked; exit 1; }
+sleep(){ :; }
+note(){ :; }
+bad(){ FAIL=$((FAIL+1)); }
+"""
+    result = subprocess.run(
+        ["bash", "-c", setup + block], cwd=tmp_path, capture_output=True, timeout=6
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "invoked").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="NAS shell test")
+@pytest.mark.parametrize(
+    "opt_in,extra,ok", [(True, False, True), (False, False, False), (True, True, False)]
+)
+def test_storage_policy_still_requires_expected_mounts(
+    tmp_path: Path, opt_in: bool, extra: bool, ok: bool
+) -> None:
+    src = (DEPLOY / "verify.sh").read_text()
+    block = src[src.index("# 6.") : src.index('db="$PREFIX/data/')]
+    mock = """
+set -uo pipefail
+FAIL=0 CONTAINER=fixture CONFIG_DIR="$PREFIX/config"
+ok(){ :; }
+bad(){ FAIL=$((FAIL+1)); }
+docker(){
+    if [ "$1" = info ]; then echo "$PREFIX/engine"; return; fi
+    for target in config data logs; do echo "$PREFIX/$target -> /$target"; done
+    if [ "$EXTRA" = 1 ]; then echo "$PREFIX-other/db -> /extra"; fi
+}
+"""
+    run = subprocess.run(
+        ["bash", "-c", mock + block + '\ntest "$FAIL" -eq 0'],
+        env={
+            **os.environ,
+            "PREFIX": str(tmp_path),
+            "EXTRA": str(int(extra)),
+            "ALLOW_ANY_DISK": str(int(opt_in)),
+        },
+        capture_output=True,
+        timeout=5,
+    )
+    assert (run.returncode == 0) is ok

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================================
-# 装完自检（在 NAS 上跑）：容器活着、健康、配置落在 /vol3 的唯一文件上、
+# 在 NAS 上检查容器状态、业务就绪、配置来源和挂载路径，
 # 没有进程环境在抢配置、只监听局域网、崩了会自己回来、Key 与 /api/auth 生效。
-#   bash /vol3/1000/qb-nas/verify.sh                # 正式
-#   bash /vol3/1000/qb-nas-test/verify.sh --test    # 测试档
+#   用 QB_NAS_PREFIX 指定正式目录，测试档追加 --test。
 #   --crash  额外做一次 kill -9 自愈测试（会短暂中断服务）
 # 全部 PASS 才算立住；任何 FAIL 退出码非 0。
 # ============================================================================
@@ -12,14 +11,25 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas}
 CONTAINER=qb-nas-center
 HOST_PORT=8899
+ALLOW_ANY_DISK=0
+TEST_PROFILE=0
 CRASH=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --test) PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas-test}; CONTAINER=qb-nas-center-test; HOST_PORT=18999; shift ;;
+    --test) TEST_PROFILE=1; shift ;;
     --crash) CRASH=1; shift ;;
+    --allow-any-disk) ALLOW_ANY_DISK=1; shift ;;
     *) echo "不认识的参数：$1" >&2; exit 2 ;;
   esac
 done
+if [ "$TEST_PROFILE" = 1 ]; then
+  helper="$SELF_DIR/lib_env.py"
+  [ -f "$helper" ] || helper="$SELF_DIR/deploy/lib_env.py"
+  PREFIX=$(python3 "$helper" test-prefix "$PREFIX") || exit 1
+  CONTAINER=qb-nas-center-test
+  HOST_PORT=18999
+fi
+PREFIX=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$PREFIX") || exit 1
 CONFIG_DIR="$PREFIX/config"
 ENV_FILE="$CONFIG_DIR/.env"
 PASS=0; FAIL=0
@@ -95,10 +105,14 @@ else
   bad "读不到 $ENV_FILE 里的 API_KEY"
 fi
 
-# 6. 挂载：全量逐条检查均落在 /vol3 下，且 /config、/data、/logs 齐全
+# 6. 用户明确指定其他存储时，仍须核对全部挂载来源。
 mounts=$(docker inspect -f '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}' "$CONTAINER" 2>/dev/null | sed '/^$/d')
 non_vol3=$(printf '%s\n' "$mounts" | grep -v '^/vol3/' || true)
-if [ -n "$mounts" ] && [ -z "$non_vol3" ]; then
+if [ "$ALLOW_ANY_DISK" = 1 ]; then
+  while IFS= read -r mount; do
+    [[ "$mount" == "$PREFIX/"* ]] || bad "存在安装目录以外的挂载"
+  done <<< "$mounts"
+elif [ -n "$mounts" ] && [ -z "$non_vol3" ]; then
   ok "全部挂载均在 /vol3 下：$(printf '%s' "$mounts" | tr '\n' ' ')"
 else
   bad "存在非 /vol3 挂载：${non_vol3:-（无挂载）}"
@@ -107,7 +121,11 @@ grep -Fxq "${CONFIG_DIR} -> /config" <<< "$mounts" && ok "配置目录已挂载�
 grep -Fxq "${PREFIX}/data -> /data" <<< "$mounts" && ok "数据目录已挂载：${PREFIX}/data → /data" || bad "缺 /data 挂载"
 grep -Fxq "${PREFIX}/logs -> /logs" <<< "$mounts" && ok "日志目录已挂载：${PREFIX}/logs → /logs" || bad "缺 /logs 挂载"
 root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+if [ "$ALLOW_ANY_DISK" = 1 ]; then
+  [[ "$root" == /* ]] && ok "已确认 Docker 数据目录" || bad "无法读取 Docker 数据目录"
+else
 case "$root" in /vol3/*) ok "docker 根在 ${root}（镜像/容器层在存储空间 3）" ;; *) bad "docker 根在 $root" ;; esac
+fi
 db="$PREFIX/data/magnet_items.db"
 if [ -f "$db" ]; then ok "SQLite 存在：${db}（$(du -h "$db" | cut -f1)）"; else note "还没有 ${db}（还没收到第一条数据时属正常）"; fi
 # 镜像内必须带分类关键词规则、静态目录与版本元数据
@@ -122,7 +140,7 @@ fi
 ro=$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$CONTAINER" 2>/dev/null || echo false)
 [ "$ro" = "true" ] && ok "容器根文件系统只读（配置只能写进 /config 卷）" || note "容器根文件系统可写（read_only 未开，仍建议 /config 挂载）"
 
-# 8. 运行身份：容器 uid/gid 必须和 /vol3 上的属主一致
+# 8. 检查容器身份与配置的属主。
 img_user=$(docker inspect -f '{{.Config.User}}' "$CONTAINER" 2>/dev/null || echo '?')
 in_id=$(docker exec "$CONTAINER" id 2>/dev/null | head -1 || true)
 [ -n "$in_id" ] && ok "容器内身份：${in_id}（镜像 User=${img_user}）" || note "读不到容器内 id"
@@ -186,7 +204,9 @@ n=$(docker logs --tail 5 "$CONTAINER" 2>&1 | wc -l)
 [ "$n" -gt 0 ] && ok "docker logs 可看（最近 $n 行）" || bad "docker logs 空的"
 
 # 13. 崩了会自己回来（--crash）
-if [ "$CRASH" = "1" ]; then
+if [ "$CRASH" = "1" ] && [ "$FAIL" -ne 0 ]; then
+  note "自检未通过，跳过故障模拟"
+elif [ "$CRASH" = "1" ]; then
   before=$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER")
   t0=$(date +%s)
   docker exec "$CONTAINER" python -c '

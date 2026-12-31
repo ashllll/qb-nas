@@ -282,14 +282,46 @@ def format_dotenv_value(value: str) -> str:
     return f'"{escaped}"'
 
 
+def isolated_test_prefix(value: str) -> Path:
+    """Derive a sibling of the production directory. Never adopt ambiguous data."""
+    base = Path(validate_no_ctrl(value, "prefix"))
+    if not base.is_absolute() or len(base.parts) < 3 or ".." in base.parts or base.is_symlink():
+        raise ValueError("Expected an absolute, non-symlink installation path")
+    base = base.resolve()
+    target = base.with_name(base.name + "-test")
+    if target.is_symlink() or (target.exists() and base.exists() and target.samefile(base)):
+        raise ValueError("Test installation must have its own directory")
+    if not target.exists() or (target.is_dir() and not any(target.iterdir())):
+        return target
+    marker = target / ".qb-nas-managed"
+    if marker.is_file() and not marker.is_symlink():
+        lines = marker.read_text(encoding="utf-8").splitlines()
+        if "managed-by=qb-nas-install" in lines:
+            profiles = [line for line in lines if line.startswith("profile=")]
+            if profiles == ["profile=test"]:
+                return target
+            # Older installers named the project and container only in Compose.
+            compose = target / "compose.yaml"
+            if not profiles and compose.is_file() and not compose.is_symlink():
+                spec = compose.read_text(encoding="utf-8").splitlines()
+                if "name: qb-nas-test" in spec and "    container_name: qb-nas-center-test" in spec:
+                    return target
+    raise ValueError("Unrecognized test installation; leaving existing files untouched")
+
+
 def _cli(argv: list[str]) -> int:
     if len(argv) < 2:
         print(
-            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|list-keys|sanitize-trusted-proxies|sanitize-dns|extract-compose-dns|format|validate|dump-json|check-health>",
+            "usage: lib_env.py <render|render-compose|get|get-first-nonempty|list-keys|sanitize-trusted-proxies|sanitize-dns|extract-compose-dns|format|validate|dump-json|test-prefix|check-health>",
             file=sys.stderr,
         )
         return 2
     cmd = argv[1]
+    if cmd == "test-prefix":
+        if len(argv) != 3:
+            return 2
+        print(isolated_test_prefix(argv[2]))
+        return 0
     if cmd == "check-health":
         # curl appends the final HTTP status on a separate line.
         raw = sys.stdin.buffer.read(65537)

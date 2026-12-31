@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,7 +102,8 @@ def test_lib_env_anchored_quotes_and_render_compose_dollar_escaping():
 def test_verify_sh_accepts_both_trusted_and_strict_api_auth_payloads():
     """P1: verify.sh 的 /api/auth 断言兼容默认 trusted (not_required) 与 strict (valid)。"""
     verify_sh = (ROOT / "deploy/verify.sh").read_text(encoding="utf-8")
-    match = re.search(r"python3 -c '([^']+)'", verify_sh)
+    contract = next(line for line in verify_sh.splitlines() if '"$auth_valid" |' in line)
+    match = re.search(r"python3 -c '([^']+)'", contract)
     assert match is not None
     snippet = match.group(1)
 
@@ -113,23 +115,12 @@ def test_verify_sh_accepts_both_trusted_and_strict_api_auth_payloads():
         ({"mode": "trusted", "write": False, "key": "not_required"}, 1),
     ):
         proc = subprocess.run(
-            ["python", "-c", snippet],
+            [sys.executable, "-c", snippet],
             input=json.dumps(payload),
             text=True,
             capture_output=True,
             check=False,
         )
-        # 在未设系统 python 时回退当前解释器
-        if proc.returncode not in (0, 1):
-            import sys
-
-            proc = subprocess.run(
-                [sys.executable, "-c", snippet],
-                input=json.dumps(payload),
-                text=True,
-                capture_output=True,
-                check=False,
-            )
         assert proc.returncode == expected_rc, f"payload={payload}, rc={proc.returncode}"
 
 

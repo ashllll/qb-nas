@@ -224,3 +224,31 @@ def test_uninstall_keeps_recovery_files(tmp_path: Path) -> None:
     r = _run(_to_bash_path(prefix), tmp_base=tmp_path)
     assert r.returncode == 0, r.stderr
     assert (snapshot / "env").read_text() == "keep"
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="NAS shell test")
+@pytest.mark.parametrize("profile", ["test", "production", "link", "legacy", "unmarked"])
+def test_purge_test_profile_never_removes_live_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+) -> None:
+    live = tmp_path / "live"
+    live.mkdir()
+    marker = "managed-by=qb-nas-install\n"
+    (live / ".qb-nas-managed").write_text(marker)
+    (live / "library").write_text("keep")
+    monkeypatch.setenv("QB_NAS_PREFIX", str(live) + "/")
+    target = tmp_path / "live-test"
+    if profile == "link":
+        target.symlink_to(live)
+    else:
+        target.mkdir()
+        body = marker + (f"profile={profile}\n" if profile in ("test", "production") else "")
+        (target / ".qb-nas-managed").write_text(body)
+        if profile == "legacy":
+            (target / "compose.yaml").write_text(
+                "name: qb-nas-test\nservices:\n  center:\n    container_name: qb-nas-center-test\n"
+            )
+    proc = _run(str(live), "--test", "--purge", "--yes", tmp_base=tmp_path)
+    assert (live / "library").read_text() == "keep"
+    assert (proc.returncode == 0) == (profile in ("test", "legacy"))
+    assert target.exists() == (profile not in ("test", "legacy"))

@@ -3,9 +3,9 @@
 # qb-nas 中心服务 · 容器化卸载
 #
 #   默认：停容器、删 compose 项目与镜像、删程序；保留 数据/日志/API Key。
-#   --purge --yes：连 /vol3/1000/qb-nas 整个目录一起删。
+#   --purge --yes 会删除整个已确认的安装目录。
 #
-#   NAS： bash /vol3/1000/qb-nas/uninstall.sh [--purge --yes]
+#   NAS 上指定正式目录后运行 bash deploy/uninstall.sh [--test] [--purge --yes]。
 #   Mac： 双击 deploy/卸载.command / 卸载并删除数据.command
 # ============================================================================
 set -Eeuo pipefail
@@ -13,6 +13,7 @@ PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas}
 PROJECT=qb-nas
 CONTAINER=qb-nas-center
 IMAGE=qb-nas-center:local
+TEST_PROFILE=0
 PURGE=0
 YES=0
 c_ok=$'\033[32m'; c_warn=$'\033[33m'; c_err=$'\033[31m'; c_0=$'\033[0m'
@@ -53,11 +54,20 @@ while [ $# -gt 0 ]; do
     --purge) PURGE=1; shift ;;
     --yes) YES=1; shift ;;
     --allow-any-disk) shift ;;  # 兼容旧参数，保留托管校验
-    --test) PREFIX=${QB_NAS_PREFIX:-/opt/qb-nas-test}; PROJECT=qb-nas-test; CONTAINER=qb-nas-center-test; IMAGE=qb-nas-center:test; shift ;;
+    --test) TEST_PROFILE=1; shift ;;
     -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "不认识的参数：$1" ;;
   esac
 done
+if [ "$TEST_PROFILE" = 1 ]; then
+  SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  helper="$SELF_DIR/lib_env.py"
+  [ -f "$helper" ] || helper="$SELF_DIR/deploy/lib_env.py"
+  PREFIX=$(python3 "$helper" test-prefix "$PREFIX") || exit 1
+  CONTAINER=qb-nas-center-test
+  PROJECT=qb-nas-test
+  IMAGE=qb-nas-center:test
+fi
 # 删除前先规范化并校验根目录：下面会 rm -rf "$PREFIX/app" 和（--purge 时）整个 "$PREFIX"，
 # --prefix /、//、///、/vol3、/vol3/1000、/etc/nginx 或带 .. 的路径都必须在任何 rm 之前拦下。
 RAW_PREFIX="$PREFIX"
