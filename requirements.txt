@@ -36,7 +36,7 @@ deprecated==3.0.1 ; python_full_version >= '3.12'
     # via limits
 fastapi==0.139.0
     # via magnet-harvester
-greenlet==3.5.3
+greenlet==3.5.6
     # via sqlalchemy
 h11==0.16.0
     # via
