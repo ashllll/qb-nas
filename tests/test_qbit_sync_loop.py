@@ -243,17 +243,59 @@ async def test_sync_detects_removed_torrent():
 
 @pytest.mark.asyncio
 async def test_no_tracked_items_skips_poll():
-    qbit = FakeQbitClient()
+    class CountingQbitClient(FakeQbitClient):
+        def __init__(self):
+            super().__init__()
+            self.poll_calls = 0
+
+        async def poll_torrent_snapshot_with_removed(self):
+            self.poll_calls += 1
+            return await super().poll_torrent_snapshot_with_removed()
+
+    qbit = CountingQbitClient()
     store = FakeStore()
     bus = MessageBus()
 
-    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.05)
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.03)
     await loop.start()
-    await asyncio.sleep(0.15)
-    await loop.stop()
+    await asyncio.sleep(0.12)
+    assert qbit.poll_calls == 0, "空队列时必须跳过 poll_torrent_snapshot_with_removed"
+    assert not loop._task.done(), "空队列休眠期间同步循环必须保持存活"
 
-    # No crash, no changes to empty store
-    assert await store.count() == 0
+    # 新任务入队后通过 wake() 立即唤醒拉取
+    await store.add(
+        MagnetItem(
+            hash="WAKE1",
+            name="WakeTask",
+            magnet="magnet:?xt=urn:btih:WAKE1",
+            status=TaskStatus.queued,
+        )
+    )
+    qbit._snapshot = {"wake1": {"state": "downloading", "progress": 0.5}}
+    loop.wake()
+    for _ in range(50):
+        if qbit.poll_calls >= 1 and (await store.get("WAKE1")).status == TaskStatus.downloading:
+            break
+        await asyncio.sleep(0.01)
+    assert qbit.poll_calls >= 1
+    assert (await store.get("WAKE1")).status == TaskStatus.downloading
+
+    # 非空 -> 空切换时清理旧活跃哈希缓存并再次停止轮询
+    qbit._snapshot = {"wake1": {"state": "uploading", "progress": 1.0}}
+    loop.wake()
+    for _ in range(50):
+        if (await store.get("WAKE1")).status == TaskStatus.success:
+            break
+        await asyncio.sleep(0.01)
+    assert (await store.get("WAKE1")).status == TaskStatus.success
+
+    calls_before_idle = qbit.poll_calls
+    loop.wake()
+    await asyncio.sleep(0.10)
+    assert qbit.poll_calls == calls_before_idle, "任务全部终态变为空队列后应恢复零轮询"
+    assert loop._last_active_hashes == set()
+    assert loop._removed_pending == set()
+    await loop.stop()
 
 
 @pytest.mark.asyncio
@@ -283,7 +325,8 @@ async def test_sync_failure_backs_off_without_scanning_store():
     await loop.stop()
 
     assert qbit.poll_calls >= 1
-    assert store.list_calls == 0
+    assert loop._backoff.failures >= 1
+    assert store.list_calls == qbit.poll_calls
 
 
 class FakeTransitions:
@@ -577,3 +620,106 @@ async def test_sync_loop_survives_store_error_and_keeps_polling():
         assert (await store.get(hash_key)).status == TaskStatus.success, "下一轮应继续对账"
     finally:
         await loop.stop()
+
+
+@pytest.mark.asyncio
+async def test_empty_to_full_page_passes_none_active_hashes_not_empty_set(monkeypatch):
+    """P1-3 回归：空队列后满页或分页续扫必须传 active_hashes=None，绝不遗留空 set() 导致漏对账。"""
+    import magnet_harvester.services.qbit_sync as qbit_sync_mod
+
+    monkeypatch.setattr(qbit_sync_mod, "_SYNC_PAGE_SIZE", 2)
+
+    class ActiveHashesRecordingQbit(FakeQbitClient):
+        def __init__(self):
+            super().__init__()
+            self.seen_active_hashes = []
+
+        async def poll_torrent_snapshot_with_removed(self, *, active_hashes=None):
+            self.seen_active_hashes.append(active_hashes)
+            return await super().poll_torrent_snapshot_with_removed()
+
+    qbit = ActiveHashesRecordingQbit()
+    store = FakeStore()
+    bus = MessageBus()
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.05)
+
+    # 先跑一轮空队列，令 _last_active_hashes 变为 set()
+    await loop._sync_round(qbit, store)
+    assert qbit.seen_active_hashes == []
+    assert loop._last_active_hashes == set()
+
+    # 一次性入队 >= _SYNC_PAGE_SIZE (2 条)
+    for h in ("H001", "H002", "H003"):
+        await store.add(
+            MagnetItem(
+                hash=h,
+                name=h,
+                magnet=f"magnet:?xt=urn:btih:{h}",
+                status=TaskStatus.queued,
+            )
+        )
+    qbit._snapshot = {
+        "h001": {"state": "downloading", "progress": 0.2},
+        "h002": {"state": "downloading", "progress": 0.4},
+        "h003": {"state": "downloading", "progress": 0.6},
+    }
+
+    # 第一页满页（len == _SYNC_PAGE_SIZE）必须传 None
+    await loop._sync_round(qbit, store)
+    assert qbit.seen_active_hashes[-1] is None, "满页切换不得传空 set()"
+    assert loop._last_active_hashes is None
+
+    # 第二页续扫（cursor_before is not None）也必须传 None
+    await loop._sync_round(qbit, store)
+    assert qbit.seen_active_hashes[-1] is None, "分页续扫不得传空 set()"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_download_submission_wakes_sync_loop():
+    """P2-3 回归：HarvestPipeline 提交下载成功后应立即调用 qbit_sync.wake() 唤醒同步循环。"""
+    from magnet_harvester.pipeline import HarvestPipeline
+
+    class DummyQbit:
+        last_error = ""
+
+        async def add_magnet(self, magnet, category, save_path=""):
+            return True
+
+    class DummyCrawler:
+        pass
+
+    class DummyClassifier:
+        pass
+
+    class RecordingSync:
+        def __init__(self):
+            self.wake_calls = 0
+
+        def wake(self):
+            self.wake_calls += 1
+
+    store = FakeStore()
+    bus = MessageBus()
+    h = "WAKEPIPE0123456789ABCDEF0123456789ABCDEF"
+    await store.add(
+        MagnetItem(
+            hash=h,
+            name="WakePipe",
+            magnet=f"magnet:?xt=urn:btih:{h}",
+            status=TaskStatus.pending,
+            category="Movie",
+            category_locked=True,
+        )
+    )
+    sync = RecordingSync()
+    pipeline = HarvestPipeline(
+        crawler=DummyCrawler(),
+        classifier=DummyClassifier(),
+        qbit=DummyQbit(),
+        store=store,
+        bus=bus,
+        qbit_sync=sync,
+    )
+    await pipeline.download([h])
+    assert sync.wake_calls == 1
+    assert (await store.get(h)).status == TaskStatus.queued

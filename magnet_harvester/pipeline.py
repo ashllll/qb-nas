@@ -59,6 +59,7 @@ class HarvestPipeline:
         discovery: DiscoveryTransitions | None = None,
         classification: ClassificationTransitions | None = None,
         downloads: DownloadTransitions | None = None,
+        qbit_sync: object | None = None,
     ):
         self._crawler = crawler
         self._classifier = classifier
@@ -69,7 +70,11 @@ class HarvestPipeline:
         self._discovery = discovery or DiscoveryTransitions(store=store, bus=bus)
         self._classification = classification or ClassificationTransitions(store=store, bus=bus)
         self._downloads = downloads or DownloadTransitions(store=store, bus=bus)
+        self._qbit_sync = qbit_sync
         self._submitting_hashes: set[str] = set()
+
+    def attach_sync_loop(self, qbit_sync: object | None) -> None:
+        self._qbit_sync = qbit_sync
 
     def _spawn(self, coro, *, name: str | None = None) -> asyncio.Task:
         task = BGTaskManager.spawn(coro, task_manager=self._task_manager, name=name)
@@ -395,6 +400,10 @@ class HarvestPipeline:
                     )
                     if ok:
                         await self._downloads.submitted(hash_key)
+                        if self._qbit_sync is not None:
+                            wake = getattr(self._qbit_sync, "wake", None)
+                            if callable(wake):
+                                wake()
                     else:
                         await self._downloads.failed(
                             hash_key,

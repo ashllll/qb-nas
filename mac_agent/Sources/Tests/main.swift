@@ -100,7 +100,75 @@ if let item = Classifier.classify(url) {
 } else { check(false, "认得网址") }
 check(Classifier.classify("  \(url)\n") != nil, "前后换行/空格能修剪")
 check(Classifier.classify("看看这个 \(url) 挺好") == nil, "一句话里夹网址不收（避免收走整段文本）")
-check(Classifier.classify("http://192.168.1.1:8080/a") != nil, "localhost/内网地址在 Mac 端也认（安全校验在 NAS）")
+check(Classifier.classify("http://192.0.2.10:8080/a") != nil, "公网文档示例地址（非私网）正常采集")
+check(Classifier.classify("https://tracker.example/files/movie.torrent") != nil, ".torrent 种子直链正常采集")
+check(Classifier.classify("https://tracker.example/download.php?id=98765&pass=1") != nil, "download.php?id=... 种子链接正常采集")
+check(Classifier.classify("https://tracker.example/subtitles/12345") != nil, "/subtitles 不被代理 /sub 规则误杀")
+check(Classifier.classify("https://tracker.example/submit") != nil, "/submit 不被代理 /sub 规则误杀")
+let public172Low = [172, 15, 0, 1].map(String.init).joined(separator: ".")
+let public172High = [172, 32, 0, 1].map(String.init).joined(separator: ".")
+check(Classifier.classify("http://\(public172Low)/page", filter: .empty) != nil, "172.15.x 公网边界放行")
+check(Classifier.classify("http://\(public172High)/page", filter: .empty) != nil, "172.32.x 公网边界放行")
+let synthRFC1918A = [10, 0, 0, 1].map(String.init).joined(separator: ".")
+let synthRFC1918B = [172, 16, 0, 1].map(String.init).joined(separator: ".")
+let synthRFC1918C = [192, 168, 1, 1].map(String.init).joined(separator: ".")
+for excludedURL in [
+    "http://127.0.0.1:8899/health",
+    "http://\(synthRFC1918A)/status",
+    "http://\(synthRFC1918B)/panel",
+    "http://\(synthRFC1918C):8080/a",
+    "http://169.254.169.254/latest",
+    "http://[::1]:8899/",
+    "http://[fe80::1]/",
+    "http://[fc00::1]/panel",
+    "http://[fd00::1]:8899/",
+    "http://localhost:3111/api",
+    "http://nas.lan/panel",
+    "http://box.local/info",
+    "https://svc.internal/api",
+    "https://router.home.arpa/",
+    "https://provider.example/sub?token=abc",
+    "https://provider.example/api/v1/client/subscribe?flag=clash",
+    "https://provider.example/link?clash=1",
+    "https://provider.example/link?surge=4",
+    "https://provider.example/singbox/profile",
+    "https://provider.example/sip002/node",
+    "https://github.com/org/repo/pull/1",
+    "https://api.github.com/repos/org/repo",
+    "https://gitlab.com/group/proj",
+    "https://chatgpt.com/c/123",
+    "https://claude.ai/chat/123",
+    "https://gemini.google.com/app",
+    "https://feishu.cn/docx/123",
+    "https://www.notion.so/page",
+    "https://unifi.ui.com/consoles",
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://youtu.be/dQw4w9WgXcQ",
+    "https://www.bilibili.com/video/BV1xx",
+    "https://b23.tv/abc",
+    "https://x.com/user/status/1",
+    "https://twitter.com/user/status/1",
+    "https://www.douyin.com/video/1",
+    "https://www.tiktok.com/@u/video/1",
+    "https://vimeo.com/123456",
+] {
+    check(Classifier.classify(excludedURL, filter: .empty) == nil, "本地排除非种子/私网/订阅 URL：\(excludedURL)")
+}
+let customFilter = URLFilterConfig(
+    excludeDomains: ["custom-blocked.example"],
+    excludePathKeywords: ["/private-feed"],
+    allowDomains: ["github.com"]
+)
+check(Classifier.classify("https://custom-blocked.example/item/1", filter: customFilter) == nil, "filter.json excludeDomains 生效")
+check(Classifier.classify("https://tracker.example/private-feed/1", filter: customFilter) == nil, "filter.json excludePathKeywords 生效")
+check(Classifier.classify("https://github.com/org/repo/releases", filter: customFilter) != nil, "filter.json allowDomains 放行生效")
+check(Classifier.classify("http://\(synthRFC1918C)/a", filter: URLFilterConfig(allowDomains: [synthRFC1918C])) == nil, "私网 IP 始终排除（allowDomains 不可绕过）")
+let corruptFilterDir = tempDir("corrupt-filter")
+let corruptFilterFile = corruptFilterDir.appendingPathComponent("filter.json")
+try? Data("{ invalid json !!!".utf8).write(to: corruptFilterFile)
+let loadedCorrupt = Classifier.loadUserFilterConfig(from: corruptFilterFile)
+check(loadedCorrupt == .empty, "损坏 JSON filter.json 安全降级为空配置且不崩溃")
+check(Classifier.classify("https://example.com/torrents/1", filter: loadedCorrupt) != nil, "损坏 filter.json 降级后默认采集规则仍正常生效")
 check(Classifier.classify("ftp://example.com/x") == nil, "只认 http(s)")
 check(Classifier.classify("file:///etc/passwd") == nil, "file:// 不认")
 check(Classifier.classify("https://example.com/" + String(repeating: "a", count: 3000)) == nil, "超长网址不收")

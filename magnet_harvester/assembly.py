@@ -259,6 +259,8 @@ def _build_services(
         downloads=downloads,
         poll_interval=settings.ARIA2_SYNC_INTERVAL,
     )
+    if hasattr(pipeline, "attach_sync_loop"):
+        pipeline.attach_sync_loop(sync_loop)
     ingest = None
     if crawler is not None and jobs is not None:
         ingest = IngestService(
