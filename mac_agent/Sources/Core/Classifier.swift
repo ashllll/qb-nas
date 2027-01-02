@@ -1,6 +1,66 @@
 import Foundation
 import CryptoKit
 
+public struct URLFilterConfig: Codable, Equatable, Sendable {
+    public var excludeDomains: [String]
+    public var excludePathKeywords: [String]
+    public var allowDomains: [String]
+
+    public init(
+        excludeDomains: [String] = [],
+        excludePathKeywords: [String] = [],
+        allowDomains: [String] = []
+    ) {
+        self.excludeDomains = excludeDomains
+        self.excludePathKeywords = excludePathKeywords
+        self.allowDomains = allowDomains
+    }
+
+    public static let empty = URLFilterConfig()
+
+    private enum CodingKeys: String, CodingKey {
+        case excludeDomains
+        case excludePathKeywords
+        case allowDomains
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.excludeDomains = try c.decodeIfPresent([String].self, forKey: .excludeDomains) ?? []
+        self.excludePathKeywords = try c.decodeIfPresent([String].self, forKey: .excludePathKeywords) ?? []
+        self.allowDomains = try c.decodeIfPresent([String].self, forKey: .allowDomains) ?? []
+    }
+}
+
+private final class URLFilterConfigCache: @unchecked Sendable {
+    static let shared = URLFilterConfigCache()
+    private let lock = NSLock()
+    private var cachedMtime: Date?
+    private var cachedPath: String?
+    private var cachedConfig: URLFilterConfig = .empty
+
+    func load(from url: URL) -> URLFilterConfig {
+        let path = url.path
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let mtime = attrs?[.modificationDate] as? Date
+        lock.lock()
+        defer { lock.unlock() }
+        if cachedPath == path && cachedMtime == mtime {
+            return cachedConfig
+        }
+        cachedPath = path
+        cachedMtime = mtime
+        guard let mtime, let data = try? Data(contentsOf: url),
+              let parsed = try? JSONDecoder().decode(URLFilterConfig.self, from: data) else {
+            cachedConfig = .empty
+            return .empty
+        }
+        _ = mtime
+        cachedConfig = parsed
+        return parsed
+    }
+}
+
 public enum ClipKind: String, Codable, Sendable {
     case magnet
     case url
@@ -42,11 +102,51 @@ public enum Classifier {
     /// 与 NAS 后端 IngestRequest.value max_length=8192 对齐，避免超长磁力入队后必被 422 拒收。
     public static let maxMagnetLength = 8192
 
+    /// 默认过滤的常见开发 / 办公 / AI / 流媒体（Downie 等）域名（子域名一并匹配）。
+    /// 可通过 `~/.config/qbnas-agent/filter.json` 的 `excludeDomains` 追加、`allowDomains` 放行。
+    public static let defaultExcludedDomains: [String] = [
+        "github.com",
+        "gitlab.com",
+        "chatgpt.com",
+        "claude.ai",
+        "gemini.google.com",
+        "feishu.cn",
+        "notion.so",
+        "unifi.ui.com",
+        "youtube.com",
+        "youtu.be",
+        "bilibili.com",
+        "b23.tv",
+        "x.com",
+        "twitter.com",
+        "douyin.com",
+        "tiktok.com",
+        "vimeo.com",
+    ]
+
+    /// 默认过滤的代理订阅 URL 特征（路径或查询参数）。
+    public static let defaultProxySubKeywords: [String] = [
+        "clash=",
+        "surge=",
+        "singbox",
+        "sip002",
+        "subscribe",
+    ]
+
+    public static var defaultFilterConfigURL: URL {
+        URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent(".config/qbnas-agent/filter.json", isDirectory: false)
+    }
+
+    public static func loadUserFilterConfig(from url: URL = defaultFilterConfigURL) -> URLFilterConfig {
+        URLFilterConfigCache.shared.load(from: url)
+    }
+
     /// 只认两种东西：
     /// 1) 文本里出现 `magnet:?xt=urn:btih:`，取第一个合法磁力；
-    /// 2) 整段文本就是一个 http(s) 网址（前后无其他文字、无空白）。
+    /// 2) 整段文本就是一个 http(s) 网址（前后无其他文字、无空白），且不命中本机/私网/代理订阅/常见非种子站点排除规则。
     /// 其他一律返回 nil —— 不解析、不入库、不发送。
-    public static func classify(_ raw: String) -> ClipItem? {
+    public static func classify(_ raw: String, filter: URLFilterConfig? = nil) -> ClipItem? {
         guard raw.utf8.count <= maxScanBytes else { return nil }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -54,7 +154,8 @@ public enum Classifier {
         if let magnet = extractMagnet(from: text) {
             return magnet
         }
-        if let url = extractLoneURL(from: text) {
+        let activeFilter = filter ?? loadUserFilterConfig()
+        if let url = extractLoneURL(from: text, filter: activeFilter) {
             return url
         }
         return nil
@@ -119,7 +220,92 @@ public enum Classifier {
 
     // MARK: - url
 
-    private static func extractLoneURL(from text: String) -> ClipItem? {
+    private static func normalizeHost(_ rawHost: String) -> String {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host
+    }
+
+    private static func hostMatchesDomain(_ host: String, domain: String) -> Bool {
+        let target = normalizeHost(domain)
+        guard !target.isEmpty else { return false }
+        return host == target || host.hasSuffix("." + target)
+    }
+
+    private static func isExcludedLocalOrPrivateHost(_ host: String) -> Bool {
+        if host == "0.0.0.0" { return true }
+        return Settings.isLocalOrPrivateHost(host)
+    }
+
+    private static func isProxySubscriptionURL(_ url: URL, extraKeywords: [String]) -> Bool {
+        let pathLower = url.path.lowercased()
+        let queryLower = (url.query ?? "").lowercased()
+        let pathAndQuery = queryLower.isEmpty ? pathLower : "\(pathLower)?\(queryLower)"
+
+        // 路径段精确匹配 /sub（避免误伤 /subtitles、/subject 等正常资源页路径）
+        let segments = pathLower.split(separator: "/")
+        if segments.contains("sub") {
+            return true
+        }
+        for kw in defaultProxySubKeywords {
+            if pathAndQuery.contains(kw) { return true }
+        }
+        for rawKw in extraKeywords {
+            let kw = rawKw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !kw.isEmpty && pathAndQuery.contains(kw) { return true }
+        }
+        return false
+    }
+
+    private static func isExplicitTorrentURL(_ url: URL) -> Bool {
+        let pathLower = url.path.lowercased()
+        if pathLower.hasSuffix(".torrent") { return true }
+        if pathLower.hasSuffix("/download.php"),
+           let query = url.query?.lowercased(),
+           query.contains("id=") {
+            return true
+        }
+        return false
+    }
+
+    private static func shouldExcludeURL(_ url: URL, host rawHost: String, filter: URLFilterConfig) -> Bool {
+        let host = normalizeHost(rawHost)
+        guard !host.isEmpty else { return true }
+
+        // 1) 回环、RFC1918 私网 IP、IPv6 本地地址与本地后缀一律排除（不外发内网地址给 NAS 爬虫）
+        if isExcludedLocalOrPrivateHost(host) {
+            return true
+        }
+
+        // 2) 代理订阅特征一律排除（保护订阅凭据不外泄）
+        if isProxySubscriptionURL(url, extraKeywords: filter.excludePathKeywords) {
+            return true
+        }
+
+        // 用户显式放行的域名优先级高于默认域名排除表
+        if filter.allowDomains.contains(where: { hostMatchesDomain(host, domain: $0) }) {
+            return false
+        }
+
+        // 显式 .torrent 或 download.php?id=... 种子链接（在排除私网/代理订阅后）放行
+        if isExplicitTorrentURL(url) {
+            return false
+        }
+
+        // 3) 默认开发/办公/AI/流媒体域名 + 用户自定义追加排除域名
+        if defaultExcludedDomains.contains(where: { hostMatchesDomain(host, domain: $0) }) {
+            return true
+        }
+        if filter.excludeDomains.contains(where: { hostMatchesDomain(host, domain: $0) }) {
+            return true
+        }
+        return false
+    }
+
+    private static func extractLoneURL(from text: String, filter: URLFilterConfig) -> ClipItem? {
         let lowered = text.lowercased()
         guard lowered.hasPrefix("http://") || lowered.hasPrefix("https://") else { return nil }
         guard text.count <= maxURLLength else { return nil }
@@ -128,6 +314,7 @@ public enum Classifier {
         let cleaned = trimTrailingPunctuation(text)
         guard let url = URL(string: cleaned), let host = url.host, !host.isEmpty,
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        guard !shouldExcludeURL(url, host: host, filter: filter) else { return nil }
         return ClipItem(kind: .url, value: cleaned, digest: sha256(cleaned), infohash: nil, host: host)
     }
 

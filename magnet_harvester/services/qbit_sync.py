@@ -198,11 +198,46 @@ class QBitSyncLoop:
                 if not self._is_stale_client(qbit, gen):
                     self._backoff.record_success()
 
+    def wake(self) -> None:
+        """新任务入队或状态变更时立刻唤醒休眠中的同步循环。"""
+        self._wake_event.set()
+
     async def _sync_round(
         self, qbit: Aria2BridgeClient, store: ItemStore, gen: int | None = None
     ) -> None:
         round_gen = self._client_gen if gen is None else gen
-        active_hashes = self._last_active_hashes
+        cursor_before = self._sync_cursor
+        tracked_items = await store.list_for_sync(
+            after_hash=cursor_before,
+            limit=_SYNC_PAGE_SIZE,
+        )
+        if self._is_stale_client(qbit, round_gen):
+            return
+
+        if not tracked_items:
+            if cursor_before is not None:
+                self._sync_cursor = None
+                self._removed_pending.clear()
+                tracked_items = await store.list_for_sync(
+                    after_hash=None,
+                    limit=_SYNC_PAGE_SIZE,
+                )
+                if self._is_stale_client(qbit, round_gen):
+                    return
+                cursor_before = None
+            if not tracked_items:
+                self._sync_cursor = None
+                self._removed_pending.clear()
+                self._last_active_hashes = set()
+                return
+
+        if cursor_before is None and len(tracked_items) < _SYNC_PAGE_SIZE:
+            active_hashes = {item.hash.lower() for item in tracked_items}
+            self._last_active_hashes = active_hashes
+        else:
+            active_hashes = None
+            self._last_active_hashes = None
+
         poll_fn = qbit.poll_torrent_snapshot_with_removed
         try:
             accepts_filter = "active_hashes" in inspect.signature(poll_fn).parameters
@@ -217,24 +252,6 @@ class QBitSyncLoop:
 
         removed_pending = self._removed_pending
         removed_pending.update(str(hash_key).lower() for hash_key in removed_hashes)
-        cursor_before = self._sync_cursor
-
-        tracked_items = await store.list_for_sync(
-            after_hash=cursor_before,
-            limit=_SYNC_PAGE_SIZE,
-        )
-        if self._is_stale_client(qbit, round_gen):
-            return
-
-        if not tracked_items:
-            self._sync_cursor = None
-            removed_pending.clear()
-            self._last_active_hashes = set()
-            return
-        if cursor_before is None and len(tracked_items) < _SYNC_PAGE_SIZE:
-            self._last_active_hashes = {item.hash.lower() for item in tracked_items}
-        else:
-            self._last_active_hashes = None
 
         progress = _ReconcileProgress()
         try:

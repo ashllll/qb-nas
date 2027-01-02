@@ -18,6 +18,7 @@
 
 ### 修复
 
+- **Mac 剪贴板代理非种子 URL 排除与后端空队列休眠**：`mac_agent` `Classifier.swift` 新增零硬编码的非磁力 URL 排除规则（默认过滤回环/RFC1918 私网 IP 与本地后缀、代理订阅路径/参数特征、常见开发/办公/AI/流媒体域名，并支持 `~/.config/qbnas-agent/filter.json` 自定义追加与放行），完整保留 `magnet:`、`.torrent`、`download.php?id=...` 及常规资源站 URL；`QBitSyncLoop._sync_round` 改为先查询第一页 `store.list_for_sync()`，空队列时跳过 `poll_torrent_snapshot_with_removed()` 并在非空转空时清理活跃哈希缓存，新任务通过 `wake()` 秒唤醒
 - Mac 安装入口为每次上传建立独立的私有目录，跳过本地密钥和运行数据，传输失败时停止安装。安装、自检和卸载统一派生测试目录并核验归属，避免测试清理误删正式数据。自检前置检查失败时跳过故障模拟。跨盘安装和检查均支持显式指定 `--allow-any-disk`。
 - 安装、自检与回退同时校验健康接口的 HTTP 状态、下载中心及分类器。遇到受管路径链接、目录类型不符或升级前快照写入失败时停止覆盖。升级快照覆盖两套编排、安装辅助文件和托管标记。回退先完整暂存，切换失败时尝试恢复切换前的文件。服务已响应且经过 15 秒预热检查仍未就绪时，安装器保留快照和当前容器并返回退出码 4。普通卸载保留快照，单独的 Compose 文件不能作为项目归属证明。Mac 入口保留远端命令的空参数、空格与引号。
 - **双栈分流 DNS 容器 DNS 零硬编码注入、WebSocket AnyIO 取消传播与 macOS 卸载系统路径防护**：`deploy/lib_env.py` 新增 `sanitize_dns_servers()`、`inject_compose_dns()` 与 `extract_compose_dns()`（拒绝域名/CIDR/环回/链路本地/未指定/组播地址，保持原始模板对 Dependabot YAML 解析完全兼容），`deploy/install.sh` 与 `deploy/打包-导入包.sh` 支持 `--dns` / `QB_NAS_CONTAINER_DNS` 显式注入、重装自动保留既有 `dns:` 配置并在宿主机分流 DNS + `CRAWLER_ALLOW_FAKE_IP=1` 下自动探测默认网关；修复 `WSBroadcaster.handle_connection` `finally` 直接 `await client.sender` 时 CPython `task_step` 复用子任务无参 `CancelledError()` 抹除外层 AnyIO `CancelScope` 取消消息导致 `CancelledError` 逃逸的问题（改用 `asyncio.wait([client.sender])` 隔离回收子任务）；`deploy/uninstall.sh` 补齐 macOS `realpath` 解析后的 `/private/etc/*`、`/private/var/*`、`/System/*`、`/Library/*`、`/Applications/*` 与 `/Users/<user>` 系统/主目录根拦截
