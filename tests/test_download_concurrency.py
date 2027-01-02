@@ -8,7 +8,7 @@ P1-7: 下载并发化测试
 import asyncio
 import pytest
 from magnet_harvester.pipeline import HarvestPipeline
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.bus import MessageBus
 from magnet_harvester.models import MagnetItem, TaskStatus
 
@@ -84,12 +84,12 @@ async def test_download_is_concurrent():
         crawler=FakeCrawler(),
         classifier=FakeClassifier(),
         qbit=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
     for i in range(5):
-        store.add(make_item(f"hash{i}"))
+        await store.add(make_item(f"hash{i}"))
 
     start = asyncio.get_event_loop().time()
     await pipeline.download([f"hash{i}" for i in range(5)])
@@ -128,12 +128,12 @@ async def test_download_concurrency_limit():
         crawler=FakeCrawler(),
         classifier=FakeClassifier(),
         qbit=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
     )
 
     for i in range(10):
-        store.add(make_item(f"hash{i}"))
+        await store.add(make_item(f"hash{i}"))
 
     await pipeline._download_items([f"hash{i}" for i in range(10)], concurrency=3)
     assert max_active <= 3, f"并发数应被限制为 3，实际最大 {max_active}"

@@ -1,4 +1,4 @@
-"""通过 aria2bridge 把磁力任务送入 fnOS 下载中心（共享 SQLAlchemy Core Async 数据库引擎）。"""
+"""通过 aria2bridge 把磁力任务送入 fnOS 下载中心（共享原生异步 SQLiteDatabase 引擎）。"""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import asyncio
 import logging
 import posixpath
 import re
+import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -29,14 +31,31 @@ _SCHEMA_KEY = "aria2_bindings"
 _POLL_PAGE_SIZE = 1000
 _POLL_MAX_PAGES = 5
 _AUTH_REJECT_CODE = -32001
+_DEFAULT_DIR_CACHE_TTL = 60.0
+_MISSING_GID_CONCURRENCY = 6
 
 
 class Aria2RPCError(RuntimeError):
-    """服务器明确返回的 JSON-RPC 错误，保留 error code 以便与网络中断区分。"""
+    """服务器明确返回的 JSON-RPC 错误，保留 error code 与 HTTP 状态码以便与网络中断区分。"""
 
-    def __init__(self, message: str, *, code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.http_status = http_status
+
+
+class Aria2AuthError(RuntimeError):
+    """桥接返回 HTTP 401/403 鉴权拒绝（非 JSON-RPC 错误体），请求未执行。"""
+
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class Aria2NotSentError(RuntimeError):
@@ -44,7 +63,7 @@ class Aria2NotSentError(RuntimeError):
 
 
 def _extract_unique_btih(magnet: str) -> str | None:
-    """严格提取磁力中的唯一合法 btih（按 RFC 3986 切分 query，不静默截断）。"""
+    """严格提取磁力中的唯一合法 btih（按 RFC 3986 切分并单次 unquote，不静默截断）。"""
     if not magnet or not magnet.lower().startswith("magnet:?"):
         return None
     query = urlsplit(magnet).query
@@ -53,8 +72,14 @@ def _extract_unique_btih(magnet: str) -> str | None:
         if not part:
             continue
         k, sep, v = part.partition("=")
-        if sep and k.lower() == "xt" and v.lower().startswith("urn:btih:"):
-            hashes.add(normalize_infohash(v[9:]))
+        if not sep:
+            continue
+        key = (unquote(k) if "%" in k else k).strip().lower()
+        if key != "xt":
+            continue
+        val = (unquote(v) if "%" in v else v).strip()
+        if val.lower().startswith("urn:btih:"):
+            hashes.add(normalize_infohash(val[9:]))
     if len(hashes) != 1 or None in hashes:
         return None
     h = hashes.pop()
@@ -79,6 +104,7 @@ class Aria2BridgeClient:
         self._db: SQLiteDatabase | None = db
         self._owns_db: bool = db is None
         self._submit_lock = asyncio.Lock()
+        self._cached_default_dir: tuple[str, float] | None = None
 
     @property
     def last_error(self) -> str | None:
@@ -100,12 +126,17 @@ class Aria2BridgeClient:
         db = self._ensure_db()
         if not db.is_schema_initialized(_SCHEMA_KEY):
             async with db.write_tx() as conn:
-                await conn.exec_driver_sql(
-                    "CREATE TABLE IF NOT EXISTS aria2_bindings ("
-                    "endpoint TEXT NOT NULL, hash TEXT NOT NULL, gid TEXT, "
-                    "complete INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(endpoint, hash))"
-                )
-            db.mark_schema_initialized(_SCHEMA_KEY)
+                if not db.is_schema_initialized(_SCHEMA_KEY):
+                    await conn.exec_driver_sql(
+                        "CREATE TABLE IF NOT EXISTS aria2_bindings ("
+                        "endpoint TEXT NOT NULL, hash TEXT NOT NULL, gid TEXT, "
+                        "complete INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(endpoint, hash))"
+                    )
+                    await conn.exec_driver_sql(
+                        "CREATE INDEX IF NOT EXISTS idx_aria2_bindings_ep_complete "
+                        "ON aria2_bindings(endpoint, complete)"
+                    )
+                    db.mark_schema_initialized(_SCHEMA_KEY)
         return db
 
     async def _read_query(self, sql: str, params: dict[str, Any]) -> list[tuple]:
@@ -118,7 +149,7 @@ class Aria2BridgeClient:
         db = await self._ensure_schema()
         async with db.write_tx() as conn:
             result = await conn.execute(text(sql), params)
-            if result.returns_rows:
+            if getattr(result, "returns_rows", False) or "RETURNING" in sql.upper():
                 return [tuple(r) for r in result.fetchall()]
             return []
 
@@ -127,7 +158,6 @@ class Aria2BridgeClient:
             return self._client
         async with self._client_lock:
             if self._client is None:
-                # 桥接会等待 fnOS 响应并核对超时任务，不能用页面探针的短超时。
                 self._client = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10))
             return self._client
 
@@ -145,15 +175,18 @@ class Aria2BridgeClient:
                     "params": [f"token:{self.config.secret}", *(params or [])],
                 },
             )
-            response.raise_for_status()
-            payload = response.json()
+            payload: Any = None
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+
             if (
-                not isinstance(payload, dict)
-                or payload.get("jsonrpc") != "2.0"
-                or payload.get("id") != request_id
+                isinstance(payload, dict)
+                and payload.get("jsonrpc") == "2.0"
+                and payload.get("id") in (request_id, None)
+                and "error" in payload
             ):
-                raise ValueError("无效的 JSON-RPC 响应")
-            if "error" in payload:
                 error = payload["error"]
                 if isinstance(error, dict):
                     code = error.get("code")
@@ -163,8 +196,25 @@ class Aria2BridgeClient:
                     message = error
                 raise Aria2RPCError(
                     self._safe_error(message),
-                    code=int(code) if isinstance(code, int) else None,
+                    code=int(code)
+                    if isinstance(code, int) and not isinstance(code, bool)
+                    else None,
+                    http_status=response.status_code,
                 )
+
+            if response.status_code in (401, 403):
+                raise Aria2AuthError(
+                    f"fnOS 桥接鉴权失败（HTTP {response.status_code}）",
+                    status_code=response.status_code,
+                )
+
+            response.raise_for_status()
+            if (
+                not isinstance(payload, dict)
+                or payload.get("jsonrpc") != "2.0"
+                or payload.get("id") != request_id
+            ):
+                raise ValueError("无效的 JSON-RPC 响应")
             if "result" not in payload:
                 raise ValueError("JSON-RPC 响应缺少 result")
             return payload["result"]
@@ -180,10 +230,12 @@ class Aria2BridgeClient:
 
     @staticmethod
     def _is_pre_submit_auth_rejection(exc: BaseException) -> bool:
-        if isinstance(exc, Aria2NotSentError):
+        if isinstance(exc, (Aria2NotSentError, Aria2AuthError)):
             return True
         if isinstance(exc, Aria2RPCError):
-            return exc.code == _AUTH_REJECT_CODE or str(exc) == "Token 验证失败"
+            if exc.http_status in (401, 403):
+                return True
+            return exc.code == _AUTH_REJECT_CODE or str(exc) in {"Token 验证失败", "Unauthorized"}
         return False
 
     async def ping(self) -> bool:
@@ -205,13 +257,95 @@ class Aria2BridgeClient:
         self.stats.error(None)
         return True
 
+    def _normalized_rpc_url(self) -> str:
+        """独立校验并归一化 rpc_url（为空返回空串，格式非法抛 ValueError，不依赖 secret/save_path）。"""
+        raw = (self.config.rpc_url or "").strip()
+        if not raw:
+            return ""
+        try:
+            url = urlsplit(raw)
+            port = url.port
+            invalid = (
+                url.scheme not in {"http", "https"}
+                or not url.hostname
+                or url.username is not None
+                or url.password is not None
+                or url.query
+                or url.fragment
+                or port == 0
+                or any(char.isspace() or ord(char) < 32 for char in raw)
+            )
+        except ValueError:
+            invalid = True
+        if invalid:
+            raise ValueError(
+                "RPC 地址必须是有效的 http(s)://主机:端口/jsonrpc，不能包含账号、查询或片段"
+            )
+        host = url.hostname.lower()
+        authority = f"[{host}]" if ":" in host else host
+        if port is not None and port != {"http": 80, "https": 443}[url.scheme]:
+            authority += f":{port}"
+        normalized = urlunsplit((url.scheme, authority, url.path.rstrip("/") or "/jsonrpc", "", ""))
+        self.config.rpc_url = normalized
+        return normalized
+
+    async def purge_terminal_bindings(self, hash_key: str | None = None) -> int:
+        """删除 aria2_bindings 中 complete IN (1, 2) 的终态绑定记录；未配置或未建表时返回 0。"""
+        if not (self.config.rpc_url or "").strip():
+            return 0
+        if (
+            self._db is None
+            and self.config.state_db_path != ":memory:"
+            and not Path(self.config.state_db_path).exists()
+        ):
+            return 0
+        db = self._ensure_db()
+        if not db.is_schema_initialized(_SCHEMA_KEY):
+            async with db.read_tx() as conn:
+                exists = (
+                    await conn.execute(
+                        text(
+                            "SELECT 1 FROM sqlite_master "
+                            "WHERE type = 'table' AND name = 'aria2_bindings'"
+                        )
+                    )
+                ).fetchone()
+            if exists is None:
+                return 0
+        if hash_key is not None:
+            norm = normalize_infohash(hash_key)
+            target_hash = norm.lower() if norm else str(hash_key).strip().lower()
+            if not target_hash:
+                return 0
+            async with db.write_tx() as conn:
+                res = await conn.execute(
+                    text(
+                        "DELETE FROM aria2_bindings "
+                        "WHERE complete IN (1, 2) AND LOWER(hash) = :h RETURNING hash"
+                    ),
+                    {"h": target_hash},
+                )
+                return len(res.fetchall())
+        async with db.write_tx() as conn:
+            res = await conn.execute(
+                text("DELETE FROM aria2_bindings WHERE complete IN (1, 2) RETURNING hash")
+            )
+            return len(res.fetchall())
+
     async def _save_dir(self, category: str, save_path: str) -> str:
         base = self.config.save_path
         if not base:
-            options = await self._rpc("aria2.getGlobalOption")
-            base = options.get("dir", "") if isinstance(options, dict) else ""
-        relative = save_path or _safe_fs_segment(category)
-        for path in (base, relative):
+            now = time.monotonic()
+            cached = self._cached_default_dir
+            if cached is not None and cached[1] > now:
+                base = cached[0]
+            else:
+                options = await self._rpc("aria2.getGlobalOption")
+                base = options.get("dir", "") if isinstance(options, dict) else ""
+                if base:
+                    self._cached_default_dir = (base, now + _DEFAULT_DIR_CACHE_TTL)
+        raw_relative = save_path or _safe_fs_segment(category)
+        for path in (base, raw_relative):
             if (
                 not isinstance(path, str)
                 or "\\" in path
@@ -221,20 +355,32 @@ class Aria2BridgeClient:
                 raise ValueError("保存路径不能包含上级目录、反斜线或空字符")
         if not re.match(r"^/vol[1-9]\d*/", base):
             raise ValueError("桥接默认保存目录必须是 NAS 的 /volN/ 路径")
-        if relative.startswith("/"):
-            if not re.match(r"^/vol[1-9]\d*/", relative):
+        if raw_relative.startswith("/"):
+            if not re.match(r"^/vol[1-9]\d*/", raw_relative):
                 raise ValueError("保存目录必须是 NAS 的 /volN/ 路径，不能使用 Docker 内部路径")
-            # 绝对 /volN/ 路径同样必须位于配置的基础下载目录之内，禁止跨目录逃逸
-            return _resolve_relative_save_path(base, posixpath.normpath(relative))
+            return _resolve_relative_save_path(base, posixpath.normpath(raw_relative))
+        if re.match(r"^[A-Za-z]:(?:/|$)", raw_relative):
+            raise ValueError("保存目录必须是 NAS 的 /volN/ 路径，不能使用 Windows 盘符路径")
+        if save_path:
+            segments = [_safe_fs_segment(seg) for seg in raw_relative.split("/") if seg]
+            relative = "/".join(segments) if segments else _safe_fs_segment(category)
+        else:
+            relative = raw_relative
         return _resolve_relative_save_path(base, relative)
 
-    async def _try_backfill_pending_gid(self, hash_key: str) -> str | None:
-        """若桥接任务列表返回匹配 infoHash，安全回填缺失的 gid；查不到绝不自动重发。"""
+    async def _try_backfill_pending_gid(
+        self, hash_key: str, *, raise_on_error: bool = False
+    ) -> str | None:
+        """若桥接任务列表返回匹配 infoHash 的非 removed 任务，安全回填缺失的 gid；查不到绝不自动重发。"""
         try:
             tasks = await self._collect_remote_tasks(needed_gids=None)
         except Exception:
+            if raise_on_error:
+                raise
             return None
         for gid, task in tasks.items():
+            if str(task.get("status") or "").lower() == "removed":
+                continue
             info_hash = normalize_infohash(str(task.get("infoHash") or ""))
             if (
                 info_hash
@@ -249,14 +395,27 @@ class Aria2BridgeClient:
         return None
 
     async def unlock_pending_binding(self, hash_key: str) -> bool:
-        """显式人工确认解锁：仅删除 gid IS NULL 的未决占位行，绝不影响已有有效 GID 的任务。"""
+        """显式人工确认解锁：先尝试远程回填 GID，确认不在下载器内才删除 gid IS NULL 未决占位行。"""
         normalized = normalize_infohash(hash_key)
         if not normalized:
             return False
+        endpoint = self._normalized_rpc_url()
+        if not endpoint:
+            return False
+        norm_lower = normalized.lower()
         async with self._submit_lock:
+            rows = await self._read_query(
+                "SELECT gid FROM aria2_bindings WHERE endpoint=:ep AND hash=:h",
+                {"ep": endpoint, "h": norm_lower},
+            )
+            if not rows or rows[0][0] is not None:
+                return False
+            recovered_gid = await self._try_backfill_pending_gid(norm_lower, raise_on_error=True)
+            if recovered_gid:
+                return False
             matched = await self._write_query(
                 "DELETE FROM aria2_bindings WHERE endpoint=:ep AND hash=:h AND gid IS NULL RETURNING hash",
-                {"ep": self.config.rpc_url, "h": normalized.lower()},
+                {"ep": endpoint, "h": norm_lower},
             )
             return bool(matched)
 
@@ -316,17 +475,14 @@ class Aria2BridgeClient:
                             rows = []
                 if not rows:
                     directory = await self._save_dir(category, save_path)
-                    # 先记录未决提交；断电、取消或超时后不能把同一磁力盲目再送一次。
+                    uri = self.trackers.augment(magnet) if self.trackers else magnet
                     await self._write_query(
                         "INSERT INTO aria2_bindings(endpoint, hash) VALUES (:ep, :h)",
                         identity,
                     )
                     try:
-                        uri = self.trackers.augment(magnet) if self.trackers else magnet
                         gid = await self._rpc("aria2.addUri", [[uri], {"dir": directory}])
                     except BaseException as exc:
-                        # 只放行明确未发送或在调用下载中心之前被鉴权拒绝的请求；
-                        # 取消/超时保留占位行以严守防重复提交铁律。
                         if self._is_pre_submit_auth_rejection(exc):
                             await self._write_query(
                                 "DELETE FROM aria2_bindings WHERE endpoint=:ep AND hash=:h",
@@ -381,22 +537,74 @@ class Aria2BridgeClient:
                     break
         return tasks
 
-    async def poll_torrent_snapshot_with_removed(self) -> tuple[dict, set[str]]:
+    async def _load_poll_bindings(self, active_hashes: set[str] | None) -> list[tuple]:
+        """仅加载未终态（complete=0）及当前仍需对账的活跃 hash 绑定，消除历史全表扫描。"""
+        ep = self.config.rpc_url
+        if active_hashes is None:
+            return await self._read_query(
+                "SELECT hash, gid, complete FROM aria2_bindings WHERE endpoint=:ep AND gid IS NOT NULL",
+                {"ep": ep},
+            )
+        rows = await self._read_query(
+            "SELECT hash, gid, complete FROM aria2_bindings "
+            "WHERE endpoint=:ep AND complete=0 AND gid IS NOT NULL",
+            {"ep": ep},
+        )
+        seen = {r[0] for r in rows}
+        normalized_active = {h.strip().lower() for h in active_hashes if h and h.strip()}
+        extra = [h for h in normalized_active if h not in seen]
+        if extra:
+            db = await self._ensure_schema()
+            async with db.read_tx() as conn:
+                for start in range(0, len(extra), 500):
+                    chunk = extra[start : start + 500]
+                    params: dict[str, Any] = {"ep": ep}
+                    placeholders = []
+                    for idx, h in enumerate(chunk):
+                        k = f"h_{idx}"
+                        params[k] = h
+                        placeholders.append(f":{k}")
+                    res = await conn.execute(
+                        text(
+                            "SELECT hash, gid, complete FROM aria2_bindings "
+                            f"WHERE endpoint=:ep AND gid IS NOT NULL AND hash IN ({', '.join(placeholders)})"
+                        ),
+                        params,
+                    )
+                    rows.extend(tuple(r) for r in res.fetchall())
+        return rows
+
+    async def poll_torrent_snapshot_with_removed(
+        self, *, active_hashes: set[str] | None = None
+    ) -> tuple[dict, set[str]]:
         if not self.config.rpc_url or not self.config.secret:
             return {}, set()
         self.config.validate()
-        rows = await self._read_query(
-            "SELECT hash, gid, complete FROM aria2_bindings WHERE endpoint=:ep AND gid IS NOT NULL",
-            {"ep": self.config.rpc_url},
-        )
+        rows = await self._load_poll_bindings(active_hashes)
         snapshot: dict = {}
         removed: set[str] = set()
-        completed: list[tuple[str, str]] = []
+        newly_removed: list[tuple[str, str]] = []
+        newly_completed: list[tuple[str, str]] = []
         tasks: dict[str, dict] = {}
 
         needed_gids = {gid for _, gid, terminal in rows if terminal == 0}
         if needed_gids:
             tasks = await self._collect_remote_tasks(needed_gids=needed_gids)
+
+        # 缺失的 GID 并发补查 tellStatus（有界并发），避免批量删除时串行 N+1 RPC 拖慢同步。
+        missing_gids = [gid for _, gid, terminal in rows if terminal == 0 and gid not in tasks]
+        missing_results: dict[str, dict | Exception] = {}
+        if missing_gids:
+            sem = asyncio.Semaphore(_MISSING_GID_CONCURRENCY)
+
+            async def _fetch_one(gid: str) -> None:
+                async with sem:
+                    try:
+                        missing_results[gid] = await self._rpc("aria2.tellStatus", [gid])  # type: ignore[assignment]
+                    except Exception as exc:
+                        missing_results[gid] = exc
+
+            await asyncio.gather(*(_fetch_one(g) for g in dict.fromkeys(missing_gids)))
 
         statuses = {
             "active": TaskStatus.downloading,
@@ -409,22 +617,27 @@ class Aria2BridgeClient:
             if terminal == 2:
                 removed.add(hash_key)
                 continue
-            try:
-                task = (
-                    {"gid": gid, "status": "complete"}
-                    if terminal == 1
-                    else tasks.get(gid) or await self._rpc("aria2.tellStatus", [gid])
-                )
-            except Aria2RPCError as exc:
-                if str(exc) != f"GID#{gid} is not found":
-                    raise
-                removed.add(hash_key)
-                continue
+            if terminal == 1:
+                task: Any = {"gid": gid, "status": "complete"}
+            elif gid in tasks:
+                task = tasks[gid]
+            else:
+                res = missing_results.get(gid)
+                if isinstance(res, Aria2RPCError) and str(res) == f"GID#{gid} is not found":
+                    removed.add(hash_key)
+                    newly_removed.append((hash_key, gid))
+                    continue
+                if isinstance(res, Exception):
+                    raise res
+                task = res
+
             if not isinstance(task, dict) or task.get("gid") != gid:
                 raise RuntimeError("fnOS 返回的任务身份不匹配")
             state = task.get("status")
             if state == "removed":
                 removed.add(hash_key)
+                if terminal != 2:
+                    newly_removed.append((hash_key, gid))
                 continue
             if state not in statuses:
                 raise RuntimeError("fnOS 返回未知任务状态")
@@ -446,25 +659,55 @@ class Aria2BridgeClient:
                     else None,
                 }
             }
-            if state == "complete":
-                completed.append((hash_key, gid))
-        for hash_key, gid, _ in rows:
-            if hash_key in removed:
-                matched = await self._write_query(
-                    "UPDATE aria2_bindings SET complete=2 "
-                    "WHERE endpoint=:ep AND hash=:h AND gid=:gid RETURNING hash",
-                    {"ep": self.config.rpc_url, "h": hash_key, "gid": gid},
-                )
-                if not matched:
-                    removed.discard(hash_key)
-        for hash_key, gid in completed:
-            matched = await self._write_query(
-                "UPDATE aria2_bindings SET complete=1 "
-                "WHERE endpoint=:ep AND hash=:h AND gid=:gid RETURNING hash",
-                {"ep": self.config.rpc_url, "h": hash_key, "gid": gid},
-            )
-            if not matched:
-                snapshot.pop(hash_key, None)
+            if state == "complete" and terminal != 1:
+                newly_completed.append((hash_key, gid))
+
+        if newly_removed or newly_completed:
+            db = await self._ensure_schema()
+            async with db.write_tx() as conn:
+                for hash_key, gid in newly_removed:
+                    res = await conn.execute(
+                        text(
+                            "UPDATE aria2_bindings SET complete=2 "
+                            "WHERE endpoint=:ep AND hash=:h AND gid=:gid RETURNING hash"
+                        ),
+                        {"ep": self.config.rpc_url, "h": hash_key, "gid": gid},
+                    )
+                    if not res.fetchall():
+                        removed.discard(hash_key)
+                for hash_key, gid in newly_completed:
+                    res = await conn.execute(
+                        text(
+                            "UPDATE aria2_bindings SET complete=1 "
+                            "WHERE endpoint=:ep AND hash=:h AND gid=:gid RETURNING hash"
+                        ),
+                        {"ep": self.config.rpc_url, "h": hash_key, "gid": gid},
+                    )
+                    if not res.fetchall():
+                        snapshot.pop(hash_key, None)
+
+        if removed:
+            still_removed: set[str] = set()
+            removed_list = list(removed)
+            db = await self._ensure_schema()
+            async with db.read_tx() as conn:
+                for start in range(0, len(removed_list), 500):
+                    chunk = removed_list[start : start + 500]
+                    params: dict[str, Any] = {"ep": self.config.rpc_url}
+                    placeholders = []
+                    for idx, h in enumerate(chunk):
+                        k = f"rh_{idx}"
+                        params[k] = h
+                        placeholders.append(f":{k}")
+                    res = await conn.execute(
+                        text(
+                            "SELECT hash FROM aria2_bindings "
+                            f"WHERE endpoint=:ep AND complete=2 AND hash IN ({', '.join(placeholders)})"
+                        ),
+                        params,
+                    )
+                    still_removed.update(str(r[0]) for r in res.fetchall())
+            removed &= still_removed
         return snapshot, removed
 
     def get_stats(self) -> dict:
@@ -474,7 +717,7 @@ class Aria2BridgeClient:
         return self.stats.consecutive_failures < 3
 
     async def close(self) -> None:
-        # 排空在途提交（有上限防死锁），避免热替换中途撕裂 HTTP/DB 请求
+        self._cached_default_dir = None
         try:
             await asyncio.wait_for(self._submit_lock.acquire(), timeout=10.0)
             self._submit_lock.release()
@@ -487,7 +730,6 @@ class Aria2BridgeClient:
         if client is not None:
             await client.aclose()
 
-        # 共享所有权铁律：仅当未注入共享 db 而自建引擎时才 dispose，绝不打死共享 store/jobs！
         if self._owns_db and self._db is not None:
             db = self._db
             self._db = None

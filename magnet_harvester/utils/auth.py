@@ -13,13 +13,15 @@ from __future__ import annotations
 import ipaddress
 import re
 import secrets
+import threading
+import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, status
-from limits import RateLimitItemPerMinute
-from limits.storage import MemoryStorage
-from limits.strategies import MovingWindowRateLimiter
+from limits import RateLimitItem, RateLimitItemPerMinute
 
 from magnet_harvester.config import read_secret, settings
 
@@ -32,17 +34,79 @@ _WS_SCHEME_TO_HTTP = {"ws": "http", "wss": "https"}
 # RFC 1123 单标签主机名（禁止斜杠、空白、控制字符，且排除纯数字十进制 IP）
 _RFC1123_SINGLE_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
+
+class _BoundedMovingWindowLimiter:
+    """有界同步滑动窗口限流器（零后台线程、过期空键即刻回收、兼容 limits RateLimitItem 接口）。"""
+
+    def __init__(self, max_keys: int = 4096) -> None:
+        self._max_keys = max(64, int(max_keys))
+        self._lock = threading.Lock()
+        self._events: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def _prune_key_locked(self, bucket_key: str, cutoff: float) -> deque[float] | None:
+        dq = self._events.get(bucket_key)
+        if dq is None:
+            return None
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if not dq:
+            self._events.pop(bucket_key, None)
+            return None
+        return dq
+
+    @staticmethod
+    def _compose_key(
+        item: RateLimitItem, identifiers: tuple[object, ...]
+    ) -> tuple[str, int, float]:
+        amount = max(1, int(item.amount))
+        window_sec = max(0.001, float(item.get_expiry()))
+        key = item.key_for(*identifiers)
+        return key, amount, window_sec
+
+    def test(self, item: RateLimitItem, *identifiers: object) -> bool:
+        bucket_key, amount, window_sec = self._compose_key(item, identifiers)
+        cutoff = time.monotonic() - window_sec
+        with self._lock:
+            dq = self._prune_key_locked(bucket_key, cutoff)
+            return dq is None or len(dq) < amount
+
+    def hit(self, item: RateLimitItem, *identifiers: object) -> bool:
+        bucket_key, amount, window_sec = self._compose_key(item, identifiers)
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            dq = self._prune_key_locked(bucket_key, cutoff)
+            if dq is not None and len(dq) >= amount:
+                self._events.move_to_end(bucket_key)
+                return False
+            if dq is None:
+                while len(self._events) >= self._max_keys:
+                    oldest_key, oldest_dq = next(iter(self._events.items()))
+                    while oldest_dq and oldest_dq[0] <= cutoff:
+                        oldest_dq.popleft()
+                    self._events.pop(oldest_key, None)
+                dq = deque()
+                self._events[bucket_key] = dq
+            else:
+                self._events.move_to_end(bucket_key)
+            dq.append(now)
+            return True
+
+    @property
+    def tracked_key_count(self) -> int:
+        with self._lock:
+            return len(self._events)
+
+
 # 错误密钥防暴力爆破限流（仅对认证失败计数，正常局域网请求永不触发；每来源每分钟 60 次）
 _AUTH_FAIL_LIMIT = RateLimitItemPerMinute(60)
-_auth_fail_storage = MemoryStorage()
-_auth_fail_limiter = MovingWindowRateLimiter(_auth_fail_storage)
+_auth_fail_limiter = _BoundedMovingWindowLimiter(max_keys=4096)
 
 
 def reset_auth_rate_limiter() -> None:
     """测试辅助：清空内存中的认证失败限流窗口。"""
-    global _auth_fail_storage, _auth_fail_limiter
-    _auth_fail_storage = MemoryStorage()
-    _auth_fail_limiter = MovingWindowRateLimiter(_auth_fail_storage)
+    global _auth_fail_limiter
+    _auth_fail_limiter = _BoundedMovingWindowLimiter(max_keys=4096)
 
 
 def auth_mode_of(value: object) -> str:
@@ -122,14 +186,18 @@ def hostname_of(host_header: str | None) -> str:
     return parsed[0] if parsed is not None else ""
 
 
-def _configured_trusted_hosts() -> set[str]:
-    raw = str(getattr(settings, "TRUSTED_HOSTS", "") or "")
+@lru_cache(maxsize=16)
+def _parse_trusted_hosts(raw: str) -> frozenset[str]:
     out: set[str] = set()
     for item in raw.split(","):
         host = hostname_of(item.strip())
         if host:
             out.add(host.rstrip("."))
-    return out
+    return frozenset(out)
+
+
+def _configured_trusted_hosts() -> frozenset[str]:
+    return _parse_trusted_hosts(str(getattr(settings, "TRUSTED_HOSTS", "") or ""))
 
 
 def _is_local_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -214,9 +282,13 @@ def _authority(value: str, *, default_scheme: str | None = None) -> tuple[str, s
     return scheme, host.rstrip("."), int(effective_port)
 
 
-def _configured_origins() -> set[str]:
-    raw = str(getattr(settings, "CORS_ALLOWED_ORIGINS", "") or "")
-    return {item.strip().rstrip("/").lower() for item in raw.split(",") if item.strip()}
+@lru_cache(maxsize=16)
+def _parse_configured_origins(raw: str) -> frozenset[str]:
+    return frozenset(item.strip().rstrip("/").lower() for item in raw.split(",") if item.strip())
+
+
+def _configured_origins() -> frozenset[str]:
+    return _parse_configured_origins(str(getattr(settings, "CORS_ALLOWED_ORIGINS", "") or ""))
 
 
 def origin_allowed(headers, scheme: str = "http") -> bool:
@@ -262,9 +334,6 @@ def expected_api_key(request: Request) -> str:
     return read_secret(value).strip()
 
 
-_expected_key = expected_api_key
-
-
 def _safe_compare(supplied: str, expected: str) -> bool:
     """UTF-8 字节常量时间比较；绝不因非 ASCII 字符抛 TypeError（且按 HTTP 头规范拒收非 ASCII 密钥）。"""
     if not supplied.isascii() or not expected.isascii():
@@ -278,7 +347,7 @@ def resolve_auth(request: Request) -> AuthContext:
     host_ok = host_allowed(request.headers.get("host"))
     origin_ok = origin_allowed(request.headers, request.url.scheme)
 
-    expected = _expected_key(request)
+    expected = expected_api_key(request)
     supplied = (request.headers.get("x-api-key") or "").strip()
 
     if not expected:
@@ -326,7 +395,7 @@ def host_block_payload() -> dict[str, str]:
     return {
         "detail": "这个地址不在 NAS 允许访问的主机名列表里",
         "code": "untrusted_host",
-        "hint": "用 NAS 的局域网 IP（如 http://192.168.20.193:8899）打开；"
+        "hint": "用 NAS 的局域网地址（如 http://NAS:8899）打开；"
         "如果是通过域名/反向代理访问，把这个域名加进 NAS config/.env 的 TRUSTED_HOSTS。",
     }
 
@@ -335,14 +404,25 @@ def cross_origin_payload() -> dict[str, str]:
     return {
         "detail": "跨源请求被拒绝",
         "code": "cross_origin_blocked",
-        "hint": "写操作只能从 NAS 页面本身发起。程序调用请直接请求 API（不带浏览器 Origin）。",
+        "hint": "写操作只能从 NAS 页面本身发起。程序调用请直接请求 API（不带浏览器 Origin）；"
+        "若通过 HTTPS 反向代理访问，请在 config/.env 配置 TRUSTED_PROXY_IPS 或 CORS_ALLOWED_ORIGINS。",
     }
 
 
-def _rate_limit_key(request: Request) -> str:
-    client = getattr(request, "client", None)
+def _rate_limit_key(connection: object) -> str:
+    client = getattr(connection, "client", None)
     host = getattr(client, "host", None) or "unknown"
     return f"auth_fail:{host}"
+
+
+def is_auth_rate_limited(connection: object) -> bool:
+    """无消耗检查来源 IP 是否已处于认证失败限流窗口内（防止爆破期命中正确密钥绕过 429）。"""
+    return not bool(_auth_fail_limiter.test(_AUTH_FAIL_LIMIT, _rate_limit_key(connection)))
+
+
+def check_auth_fail_rate_limit(connection: object) -> bool:
+    """记录一次失败的认证尝试；返回 False 表示已触发每分钟上限（防暴力爆破）。"""
+    return bool(_auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(connection)))
 
 
 async def require_api_key(request: Request) -> None:
@@ -359,6 +439,15 @@ async def require_api_key(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=host_block_payload())
     if not auth.origin_ok:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=cross_origin_payload())
+    if auth.required and not auth.trusted and is_auth_rate_limited(request):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "detail": "认证失败次数过多，请稍后重试",
+                "code": "auth_rate_limited",
+                "hint": "请检查客户端 X-API-Key 配置，1 分钟后自动解除限流。",
+            },
+        )
     if auth.write:
         return
 
@@ -375,8 +464,7 @@ async def require_api_key(request: Request) -> None:
         )
 
     # 仅对失败密钥尝试计数限流（limits 同步内存滑动窗口，线程安全且不绑定特定事件循环）
-    allowed = _auth_fail_limiter.hit(_AUTH_FAIL_LIMIT, _rate_limit_key(request))
-    if not allowed:
+    if not check_auth_fail_rate_limit(request):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={

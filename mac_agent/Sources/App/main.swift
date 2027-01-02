@@ -18,8 +18,8 @@ let instanceLock = InstanceLock(supportDir: bootstrapSettings.supportDir)
 
 if arguments.contains("--headless") {
     guard instanceLock.acquire(retryFor: 0) else {
-        FileHandle.standardError.write(
-            Data("错误：已有另一个 QBNAS 剪贴板代理实例在使用同一数据目录（\(bootstrapSettings.supportDir.path)）。\n".utf8)
+        try? FileHandle.standardError.write(
+            contentsOf: Data("错误：已有另一个 QBNAS 剪贴板代理实例在使用同一数据目录（\(bootstrapSettings.supportDir.path)）。\n".utf8)
         )
         exit(1)
     }

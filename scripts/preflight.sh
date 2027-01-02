@@ -36,7 +36,7 @@ run_py() {
   if [[ -n "$PYTHON" ]]; then
     "$PYTHON" "$@"
   else
-    uv run --locked python "$@"
+    uv run --extra dev --extra browser --locked python "$@"
   fi
 }
 
@@ -48,16 +48,16 @@ run_ruff() {
   elif [[ -n "$PYTHON" ]]; then
     "$PYTHON" -m ruff "$@"
   else
-    uv run --locked ruff "$@"
+    uv run --extra dev --extra browser --locked ruff "$@"
   fi
 }
 
 step() { printf '\n==> %s\n' "$1"; }
 
-TARGETS=(magnet_harvester tests)
+TARGETS=(magnet_harvester tests run.py scripts deploy/lib_env.py)
 
 if [[ "$MODE" == staged ]]; then
-  STAGED="$(git diff --cached --name-only --diff-filter=ACM -- magnet_harvester tests)"
+  STAGED="$(git diff --cached --name-only --diff-filter=ACM -- magnet_harvester tests run.py scripts deploy/lib_env.py)"
   TARGETS=()
   while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -66,12 +66,12 @@ if [[ "$MODE" == staged ]]; then
     esac
   done <<< "$STAGED"
   if [[ ${#TARGETS[@]} -eq 0 ]]; then
-    echo "no staged Python files under magnet_harvester/ or tests/"
+    echo "no staged Python files"
     exit 0
   fi
 fi
 
-PY_VERSION="$(run_py -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+PY_VERSION="$(run_py -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null | tr -d '\r' || true)"
 if [[ "$PY_VERSION" != "3.11" ]]; then
   printf '检测到 Python %s，项目按 3.11 验证（.python-version）。\n' "${PY_VERSION:-unknown}" >&2
   printf '重建：uv sync --python 3.11 --extra dev --extra browser --locked\n' >&2

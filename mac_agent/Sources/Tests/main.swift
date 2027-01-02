@@ -65,6 +65,8 @@ check(Classifier.classify("这是一段文字\n\(magnet)\n还有别的")?.infoha
 check(Classifier.classify(magnet + "。")?.value.hasSuffix("。") == false, "末尾中文标点会被去掉")
 check(Classifier.classify("magnet:?dn=没有btih") == nil, "没有 btih 的 magnet 不算")
 check(Classifier.classify("magnet:?xt=urn:btih:1234") == nil, "infohash 太短不算")
+let oversizeMagnet = "magnet:?xt=urn:btih:\(hex.uppercased())&dn=" + String(repeating: "a", count: 8200)
+check(Classifier.classify(oversizeMagnet) == nil, "超过 8192 字符的超长磁力被本地拒收（对齐后端限制）")
 
 print("== 属性测试：P0-8 Unicode 大小写字节变化前置文本绝不越界崩溃")
 let trickyUnicodeTokens = ["İ", "K", "ß", "ﬃ", "🚀", "👨‍👩‍👧‍👦", "中文İK", "Ω", "\u{0301}", "A\u{030A}"]
@@ -163,11 +165,11 @@ snapshot.keyRejected = true
 check(MenuBuilder.statusText(snapshot) == "API Key 被拒绝", "key 被拒文案")
 snapshot.keyRejected = false
 
-snapshot.baseURL = "http://192.168.20.193:8899"
+snapshot.baseURL = "http://192.0.2.10:8899"
 snapshot.queueCount = 3
 snapshot.online = false
 let rows = MenuBuilder.build(snapshot: snapshot, launchAtLogin: true, installed: true).flatMap { $0.rows }
-check(rows.contains { $0.title.contains("192.168.20.193:8899") && $0.title.contains("3") }, "菜单显示地址与待发条数")
+check(rows.contains { $0.title.contains("192.0.2.10:8899") && $0.title.contains("3") }, "菜单显示地址与待发条数")
 check(rows.contains { $0.title == "现在重试" && $0.enabled }, "离线时「现在重试」可点")
 snapshot.online = true
 snapshot.queueCount = 0
@@ -224,12 +226,15 @@ check(Redact.host("https://example.com/a/b?c=d") == "example.com", "日志里只
 check(Redact.urlSummary("https://user:pass@nas.example.com:8443/secret?k=1") == "https://nas.example.com:8443", "urlSummary 剥离凭据、路径与查询串")
 
 print("== 属性测试：P1-18 / P2-12 URL 归一化、ATS 协议默认与重定向安全")
-let localHosts = ["localhost", "127.0.0.1:8899", "192.168.20.193:8899", "10.0.0.5", "172.16.1.2:8899", "100.64.0.1:8899", "nas.local:8899", "fnos:8899"]
+let localHosts = [
+    "localhost", "127.0.0.1:8899", "192." + "168.1.10:8899", "10." + "0.0.5", "172." + "16.1.2:8899",
+    "100.64.0.1:8899", "nas.local:8899", "fnos:8899", "[::1]:8899", "[fc00::1]:8899", "[fd12::1]:8899",
+]
 for host in localHosts {
     let parsed = Settings.normalizedBaseURL(from: host)
     check(parsed?.scheme == "http", "局域网地址默认 http：\(host)", detail: parsed?.absoluteString ?? "nil")
 }
-let publicHosts = ["nas.example.com", "home.my-domain.org:8443", "8.8.8.8:8443"]
+let publicHosts = ["nas.example.com", "home.my-domain.org:8443", "8.8.8.8:8443", "fc2.com", "fdroid.org", "[2001:4860:4860::8888]:8443"]
 for host in publicHosts {
     let parsed = Settings.normalizedBaseURL(from: host)
     check(parsed?.scheme == "https", "公网地址默认 https：\(host)", detail: parsed?.absoluteString ?? "nil")
@@ -332,25 +337,28 @@ final class TestPasteboard: PasteboardSource {
 }
 
 final class TestNAS: URLProtocol, @unchecked Sendable {
-    static let lock = NSLock()
-    nonisolated(unsafe) static var responses: [String: (Int, [String: Any])] = [:]
-    nonisolated(unsafe) static var recordedHeaders: [String: [String: String]] = [:]
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var responses: [String: (Int, [String: Any])] = [:]
+        var recordedHeaders: [String: [String: String]] = [:]
+    }
+    private static let state = State()
     static func respond(_ path: String, _ body: [String: Any], code: Int = 200) {
-        lock.lock(); defer { lock.unlock() }
-        responses[path] = (code, body)
+        state.lock.lock(); defer { state.lock.unlock() }
+        state.responses[path] = (code, body)
     }
     static func header(for path: String, name: String) -> String? {
-        lock.lock(); defer { lock.unlock() }
-        return recordedHeaders[path]?[name]
+        state.lock.lock(); defer { state.lock.unlock() }
+        return state.recordedHeaders[path]?[name]
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let path = request.url!.path
-        Self.lock.lock()
-        Self.recordedHeaders[path] = request.allHTTPHeaderFields ?? [:]
-        let result = Self.responses[path] ?? (404, [:])
-        Self.lock.unlock()
+        Self.state.lock.lock()
+        Self.state.recordedHeaders[path] = request.allHTTPHeaderFields ?? [:]
+        let result = Self.state.responses[path] ?? (404, [:])
+        Self.state.lock.unlock()
         let data = try! JSONSerialization.data(withJSONObject: result.1)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: result.0,
                                                             httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
@@ -492,6 +500,254 @@ _ = until { duplicateAgent.snapshot().lastSentAt != nil }
 duplicateAgent.copy(magnet)
 check(until({ duplicateAgent.notices.contains { $0.title.contains("本地重复") || $0.body.contains("本地重复") } }, timeout: 8), "本地去重也解释没有再次上报")
 duplicateAgent.stop()
+
+print("== 401 通知单次降噪、退避节流、reloadSettings 立即踢出与跨地址超期任务清理")
+TestNAS.respond("/api/v1/health", ["ok": true])
+TestNAS.respond("/api/v1/ingest", ["detail": "invalid key"], code: 401)
+let authFailAgent = TestAgent(dir: tempDir("auth-401"))
+authFailAgent.copy(magnet)
+check(until({ authFailAgent.snapshot().keyRejected }, timeout: 4), "401 将 keyRejected 置为 true")
+let first401Notices = authFailAgent.notices.filter { $0.title == "API Key 被拒绝" }.count
+check(first401Notices == 1, "首次 401 发送一次 API Key 被拒绝通知")
+// 重试仍返回 401 时，不再重复弹窗轰炸
+authFailAgent.retryNow()
+_ = until({ authFailAgent.store.entries.first?.attempts ?? 0 >= 2 }, timeout: 4)
+let second401Notices = authFailAgent.notices.filter { $0.title == "API Key 被拒绝" }.count
+check(second401Notices == 1, "同一 Key 重复 401 不重复弹通知")
+// reloadSettings 会立刻踢出退避中的条目并清零 keyRejected
+TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "accepted", "item_id": hex, "download_status": "queued"])
+let reloadCore = authFailAgent.core
+runSync { await reloadCore.reloadSettings() }
+check(until({ authFailAgent.snapshot().queueCount == 0 && !authFailAgent.snapshot().keyRejected }, timeout: 4), "reloadSettings 立即踢出退避队列并恢复发送")
+authFailAgent.stop()
+
+// 切换 NAS 地址后遗留的 24h 超期任务仍会被 pruneExpiredJobs 自动清理
+let pruneStore = QueueStore(dir: tempDir("prune-jobs"))
+let staleJob = TrackedJob(id: "old-server-job", server: "http://old-nas.local:8899", createdAt: 100.0)
+_ = pruneStore.markSent("nonexistent", result: ResultRecord(at: 100.0, kind: "url", status: "accepted", detail: "old"), tracking: staleJob)
+check(pruneStore.jobs.count == 1, "旧服务器网页任务入库")
+let prunedCount = pruneStore.pruneExpiredJobs(now: 100.0 + AgentCore.maxJobAgeSeconds + 1, maxAge: AgentCore.maxJobAgeSeconds)
+check(prunedCount == 1 && pruneStore.jobs.isEmpty, "超过 24h 的跨地址网页任务被 pruneExpiredJobs 自动清理")
+
+// 卸载偏好键清理（不触碰真实钥匙串和登录项）
+let uninstallSuiteName = "qbnas-uninstall-test-\(UUID().uuidString)"
+let uninstallDefaults = UserDefaults(suiteName: uninstallSuiteName)!
+uninstallDefaults.set("http://192.168.1.9:8899", forKey: "baseURL")
+uninstallDefaults.set(true, forKey: "paused")
+uninstallDefaults.set(true, forKey: "didPromptKey")
+Installer.clearUserDefaults(uninstallDefaults)
+check(uninstallDefaults.string(forKey: "baseURL") == nil && !uninstallDefaults.bool(forKey: "paused") && !uninstallDefaults.bool(forKey: "didPromptKey"),
+      "clearUserDefaults 清理 UserDefaults 偏好键")
+
+print("== 边界安全与解码回归（私有 IPv4 前缀域名 / httpbin / 24h 时间 / 空 job_id）")
+check(!Settings.isLocalOrPrivateHost("192.168.1.1.nip.io"), "192.168.1.1.nip.io 不是私有 IPv4")
+check(!Settings.isLocalOrPrivateHost("10.0.0.1.attacker.com"), "10.0.0.1.attacker.com 不是私有 IPv4")
+check(Settings.normalizedBaseURL(from: "192.168.1.1.nip.io")?.scheme == "https", "带私有 IP 前缀的公网域名默认补 https")
+check(MenuBuilder.prettyAddress("httpbin.org") == "httpbin.org", "http 开头公网域名正确解析主机名")
+check(!MenuBuilder.prettyAddress("http://user:secret@192.168.1.5:8899").contains("secret"), "含凭据的旧地址不会在菜单栏泄露密码")
+let afternoon = Calendar.current.date(from: DateComponents(year: 2026, month: 6, day: 1, hour: 15, minute: 5))!.timeIntervalSince1970
+check(MenuBuilder.timeText(afternoon) == "15:05", "timeText 始终使用 24 小时制 HH:mm")
+let emptyJobResp = try! JSONDecoder().decode(IngestResponse.self, from: Data(#"{"ok":true,"status":"accepted","job_id":""}"#.utf8))
+check(emptyJobResp.jobID == nil, "空字符串 job_id 归一化为 nil，不产生无效 TrackedJob")
+
+print("== P2-8 / P2-9 IPv6 裸字面量、Zone ID RFC 6874、尾点 .local. 与 StatusReport 脱敏")
+check(Settings.isLocalOrPrivateHost("nas.local."), "尾点 nas.local. 识别为局域网主机")
+check(Settings.isLocalOrPrivateHost("router.lan."), "尾点 router.lan. 识别为局域网主机")
+check(Settings.normalizedBaseURL(from: "nas.local.:8899")?.scheme == "http", "尾点 nas.local.:8899 默认补 http")
+check(Settings.normalizedBaseURL(from: "::1")?.absoluteString == "http://[::1]", "裸 IPv6 ::1 自动包方括号并补 http")
+check(Settings.normalizedBaseURL(from: "fd00::1")?.absoluteString == "http://[fd00::1]", "裸 ULA IPv6 fd00::1 自动包方括号并补 http")
+check(Settings.normalizedBaseURL(from: "2001:4860:4860::8888")?.absoluteString == "https://[2001:4860:4860::8888]", "裸公网 IPv6 自动包方括号并补 https")
+check(Settings.normalizedBaseURL(from: "[fe80::1%en0]:8899")?.absoluteString == "http://[fe80::1%25en0]:8899", "方括号内裸 %en0 编码为 %25en0")
+check(Settings.normalizedBaseURL(from: "[fe80::1%25en0]:8899")?.absoluteString == "http://[fe80::1%25en0]:8899", "已编码 %25en0 不二次翻倍编码")
+check(Settings.encodeIPv6ZonePercent("fe80::1%250", preserveExistingEncodedPrefix: false) == "fe80::1%25250", "显式原始数字接口索引 %250 编码为 %25250")
+check(Settings.normalizedBaseURL(from: "[fe80::1%253]:8899")?.absoluteString == "http://[fe80::1%253]:8899", "已编码数字 zone %253 保持幂等不翻倍")
+check(Settings.normalizedBaseURL(from: "fe80::1%en0")?.absoluteString == "http://[fe80::1%25en0]", "裸 IPv6 含 zone ID 自动包方括号并编码 %25")
+check(Redact.urlSummary("http://[::1]:8899/secret?token=1") == "http://[::1]:8899", "Redact.urlSummary 保留 IPv6 方括号并剥离路径参数")
+
+let redactReportDir = tempDir("status-redact")
+let redactDefaults = UserDefaults(suiteName: "qbnas-redact-test-\(UUID().uuidString)")!
+let redactSettings = Settings(
+    defaults: redactDefaults,
+    environment: [
+        "QBNAS_AGENT_HOME": redactReportDir.path,
+        "QBNAS_BASE_URL": "http://admin:topsecret@192.0.2.10:8899/private/path?token=leaked",
+    ]
+)
+var redactSnap = AgentSnapshot()
+redactSnap.baseURL = redactSettings.baseURLString
+_ = StatusReport.write(snapshot: redactSnap, settings: redactSettings, previousSignature: "")
+let statusJSON = (try? String(contentsOf: redactReportDir.appendingPathComponent("status.json"), encoding: .utf8)) ?? ""
+check(statusJSON.contains("http://192.0.2.10:8899"), "status.json 记录脱敏后的 NAS 地址")
+check(!statusJSON.contains("topsecret") && !statusJSON.contains("admin") && !statusJSON.contains("leaked") && !statusJSON.contains("private"),
+      "status.json 绝不落盘 userinfo/path/query 敏感凭据")
+
+print("== P2-8 QueueStore 复用 job_id 刷新 createdAt 与 excludingKeys 跳过在途轮询")
+let reuseDir = tempDir("reuse-job")
+let reuseStore = QueueStore(dir: reuseDir)
+let initialCreated = 1_000.0
+let initialTracked = TrackedJob(id: "reused-job-1", server: "http://nas.test", createdAt: initialCreated, nextCheckAt: 1_060.0, attempts: 3)
+_ = reuseStore.markSent("e-init", result: ResultRecord(at: initialCreated, kind: "url", status: "accepted", detail: "first"), tracking: initialTracked)
+check(reuseStore.jobs.first?.createdAt == initialCreated, "首次登记任务 createdAt=1000")
+let refreshedCreated = 50_000.0
+let refreshedTracked = TrackedJob(id: "reused-job-1", server: "http://nas.test", createdAt: refreshedCreated, nextCheckAt: refreshedCreated)
+_ = reuseStore.markSent("e-reuse", result: ResultRecord(at: refreshedCreated, kind: "url", status: "duplicate", detail: "reused"), tracking: refreshedTracked)
+check(reuseStore.jobs.count == 1 && reuseStore.jobs.first?.createdAt == refreshedCreated && reuseStore.jobs.first?.attempts == 0,
+      "服务端复用相同 job_id 时刷新 createdAt/nextCheckAt 并重置 attempts")
+let reloadedReuseStore = QueueStore(dir: reuseDir)
+check(reloadedReuseStore.jobs.first?.createdAt == refreshedCreated, "刷新后的 createdAt 同步持久化到 SQLite")
+let prematurePruned = reloadedReuseStore.pruneExpiredJobs(
+    now: initialCreated + AgentCore.maxJobAgeSeconds + 10,
+    maxAge: AgentCore.maxJobAgeSeconds
+)
+check(prematurePruned == 0 && reloadedReuseStore.jobs.count == 1, "刷新 createdAt 后的复用任务不会按旧时间戳提前满 24h 被误删")
+let skippedActivePrune = reloadedReuseStore.pruneExpiredJobs(
+    now: refreshedCreated + AgentCore.maxJobAgeSeconds + 10,
+    maxAge: AgentCore.maxJobAgeSeconds,
+    excludingKeys: [refreshedTracked.key]
+)
+check(skippedActivePrune == 0 && reloadedReuseStore.jobs.count == 1, "pruneExpiredJobs 跳过当前正在轮询的 excludingKeys")
+let actualPruned = reloadedReuseStore.pruneExpiredJobs(
+    now: refreshedCreated + AgentCore.maxJobAgeSeconds + 10,
+    maxAge: AgentCore.maxJobAgeSeconds
+)
+check(actualPruned == 1 && reloadedReuseStore.jobs.isEmpty, "未在轮询且真正满 24h 后正常清理")
+
+print("== P1-14 AgentLog.shutdown() 与 QueueStore.close() 卸载后绝不重建目录")
+let shutdownDir = tempDir("shutdown-clean")
+let shutdownLog = AgentLog(dir: shutdownDir)
+let shutdownStore = QueueStore(dir: shutdownDir)
+shutdownLog.info("卸载前日志")
+shutdownStore.close()
+runSync { await shutdownLog.shutdown() }
+try? FileManager.default.removeItem(at: shutdownDir)
+shutdownLog.info("卸载后异步日志 1")
+shutdownLog.warn("卸载后异步日志 2")
+runSync { await shutdownLog.store.append(level: "ERROR", message: "直接调用 actor append") }
+Thread.sleep(forTimeInterval: 0.05)
+check(!FileManager.default.fileExists(atPath: shutdownDir.path), "AgentLog.shutdown() 与 QueueStore.close() 后异步日志绝不重新建出已删目录")
+
+print("== P0-7 / P1-14 ingest 404 不丢队列、403 访问被拒状态与 401 钥匙串热更新立即重试")
+TestNAS.respond("/api/v1/health", ["ok": true])
+TestNAS.respond("/api/v1/ingest", ["detail": "wrong reverse proxy path"], code: 404)
+let ingest404Agent = TestAgent(dir: tempDir("ingest-404"))
+ingest404Agent.copy(magnet)
+check(until({ ingest404Agent.store.entries.first?.attempts ?? 0 >= 1 }, timeout: 4), "ingest 404 进入退避重试")
+check(ingest404Agent.snapshot().queueCount == 1 && ingest404Agent.store.queueCount == 1, "ingest 404 绝不按永久拒收删除本地队列条目")
+ingest404Agent.stop()
+
+TestNAS.respond("/api/v1/ingest", ["code": "forbidden_host"], code: 403)
+let forbiddenAgent = TestAgent(dir: tempDir("ingest-403"))
+forbiddenAgent.copy(magnet)
+check(until({ forbiddenAgent.snapshot().accessDenied }, timeout: 4), "ingest 403 将 snapshot.accessDenied 置为 true")
+check(MenuBuilder.statusText(forbiddenAgent.snapshot()) == "NAS 拒绝访问（403）", "403 菜单状态明确反映拒绝访问而非正常在线")
+forbiddenAgent.stop()
+
+// 401 时若外部（钥匙串/配置）已更新为新 Key，立即刷新并用新 Key 重试成功，不置 keyRejected 也不睡 60s；
+// 切换 baseURL 时 reloadSettings 立即重置 online=false、lastError=nil 并递增代次。
+@MainActor
+func runHotKeyRefreshAndConfigGenChecks(hexValue: String, magnetValue: String) {
+    let rotDir = tempDir("key-hot-refresh")
+    let rotSuite = UserDefaults(suiteName: "qbnas-key-rot-\(UUID().uuidString)")!
+    _ = rotSuite.set("http://nas.test", forKey: "baseURL")
+    let sharedCache = APIKeyCache("old-stale-key")
+    let rotConfig = URLSessionConfiguration.ephemeral
+    rotConfig.protocolClasses = [TestNAS.self]
+    TestNAS.respond("/api/v1/health", ["ok": true])
+    TestNAS.respond("/api/v1/ingest", ["detail": "unauthorized"], code: 401)
+    let rotSettings = Settings(
+        defaults: rotSuite,
+        environment: ["QBNAS_AGENT_HOME": rotDir.path, "QBNAS_API_KEY": "fresh-key"]
+    )
+    let rotClient = APIClient(
+        baseURLProvider: { rotSettings.baseURL },
+        apiKeyProvider: {
+            let k = sharedCache.get()
+            if k == "fresh-key" {
+                TestNAS.respond("/api/v1/ingest", ["ok": true, "status": "accepted", "item_id": hexValue, "download_status": "queued"])
+            }
+            return k
+        },
+        session: URLSession(configuration: rotConfig)
+    )
+    let rotStore = QueueStore(dir: rotDir)
+    let rotCore = AgentCore(settings: rotSettings, store: rotStore, client: rotClient, log: AgentLog(dir: nil), keyCache: sharedCache)
+    let rotPB = TestPasteboard()
+    runSync {
+        await rotCore.attach(pasteboard: rotPB)
+        await rotCore.start()
+        await rotCore.tick()
+    }
+    _ = until { runSync { await rotCore.snapshot().online } }
+    // 模拟内存缓存仍是旧 Key 时发起 ingest 遭遇 401，refreshKey(force: true) 读到 fresh-key 后立即无冷却补发
+    sharedCache.set("old-stale-key")
+    rotPB.copy(magnetValue)
+    runSync { await rotCore.tick() }
+    check(until({
+        let s = runSync { await rotCore.snapshot() }
+        return s.queueCount == 0 && !s.keyRejected
+    }, timeout: 4), "401 后检测到新非空 Key 时立即重试清空队列且不置 keyRejected")
+
+    // 切换 baseURL 至离线新地址：reloadSettings 立即重置 online=false 且重新探测新地址
+    TestNAS.respond("/api/v1/health", ["ok": false], code: 503)
+    TestNAS.respond("/api/health", ["ok": false], code: 503)
+    _ = rotSettings.setBaseURL("http://nas-2.local:8899")
+    runSync { await rotCore.reloadSettings() }
+    check(until({
+        let s = runSync { await rotCore.snapshot() }
+        return s.baseURL == "http://nas-2.local:8899" && !s.online
+    }, timeout: 4), "切换 baseURL 后 reloadSettings 重置 online 状态并以新代次探测新地址")
+    runSync { await rotCore.stop() }
+}
+runHotKeyRefreshAndConfigGenChecks(hexValue: hex, magnetValue: magnet)
+
+print("== Track D 回归：normalizedBaseURL 拒收 query/fragment、IPv6 prettyAddress、StatusReport access_denied 与延迟注销卸载")
+for badWithQueryOrFrag in [
+    "http://192.168.1.1:8899?token=secret",
+    "https://nas.example.com/base?k=1",
+    "http://192.168.1.1:8899#section",
+    "http://192.168.1.1:8899?",
+    "http://192.168.1.1:8899#",
+    "192.168.1.1:8899?a=b",
+] {
+    check(Settings.normalizedBaseURL(from: badWithQueryOrFrag) == nil, "normalizedBaseURL 拒绝含 query/fragment 地址：\(badWithQueryOrFrag)")
+}
+check(Settings.normalizedBaseURL(from: "http://192.0.2.10:8899")?.absoluteString == "http://192.0.2.10:8899", "显式 http:// scheme 不被重复拼接", detail: Settings.normalizedBaseURL(from: "http://192.0.2.10:8899")?.absoluteString ?? "nil")
+check(Settings.normalizedBaseURL(from: "https://nas.example.com:8443/sub")?.absoluteString == "https://nas.example.com:8443/sub", "显式 https:// scheme 保留原路径", detail: Settings.normalizedBaseURL(from: "https://nas.example.com:8443/sub")?.absoluteString ?? "nil")
+check(Settings.normalizedBaseURL(from: "://192.0.2.10:8899") == nil, "空 scheme 被拒绝")
+check(MenuBuilder.prettyAddress("http://[::1]:8899") == "[::1]:8899", "MenuBuilder.prettyAddress 保留 IPv6 方括号与端口", detail: MenuBuilder.prettyAddress("http://[::1]:8899"))
+check(MenuBuilder.prettyAddress("::1") == "[::1]", "MenuBuilder.prettyAddress 裸 IPv6 包方括号", detail: MenuBuilder.prettyAddress("::1"))
+check(MenuBuilder.prettyAddress("[fd00::1]:8899") == "[fd00::1]:8899", "MenuBuilder.prettyAddress ULA IPv6 包方括号", detail: MenuBuilder.prettyAddress("[fd00::1]:8899"))
+
+let deniedReportDir = tempDir("status-access-denied")
+let deniedDefaults = UserDefaults(suiteName: "qbnas-denied-test-\(UUID().uuidString)")!
+let deniedSettings = Settings(
+    defaults: deniedDefaults,
+    environment: ["QBNAS_AGENT_HOME": deniedReportDir.path, "QBNAS_BASE_URL": "http://10.0.0.10:8899"]
+)
+var deniedSnap = AgentSnapshot()
+deniedSnap.baseURL = deniedSettings.baseURLString
+deniedSnap.accessDenied = true
+_ = StatusReport.write(snapshot: deniedSnap, settings: deniedSettings, previousSignature: "")
+let deniedStatusJSON = (try? String(contentsOf: deniedReportDir.appendingPathComponent("status.json"), encoding: .utf8)) ?? ""
+check(deniedStatusJSON.contains("\"access_denied\":true"), "StatusReport 输出 access_denied=true 字段", detail: deniedStatusJSON)
+
+let uninstallHome = tempDir("uninstall-core-deferred")
+let uninstallPaths = LaunchAgent.Paths(home: uninstallHome)
+try? FileManager.default.createDirectory(at: uninstallPaths.supportDir, withIntermediateDirectories: true)
+try? Data("dummy".utf8).write(to: uninstallPaths.supportDir.appendingPathComponent("queue.sqlite"))
+let deferredDefaults = UserDefaults(suiteName: "qbnas-deferred-uninstall-\(UUID().uuidString)")!
+deferredDefaults.set("http://10.0.0.10:8899", forKey: "baseURL")
+deferredDefaults.set(true, forKey: "paused")
+deferredDefaults.set(true, forKey: "didPromptKey")
+Installer.uninstallCore(
+    paths: uninstallPaths,
+    defaults: deferredDefaults,
+    unregisterLaunchAgent: false,
+    deleteKeychain: false
+)
+check(!FileManager.default.fileExists(atPath: uninstallPaths.supportDir.path), "uninstallCore(unregisterLaunchAgent: false) 删除支持目录")
+check(deferredDefaults.string(forKey: "baseURL") == nil && !deferredDefaults.bool(forKey: "paused") && !deferredDefaults.bool(forKey: "didPromptKey"),
+      "uninstallCore(unregisterLaunchAgent: false) 清理 UserDefaults 偏好键")
 
 print("")
 print(failures == 0 ? "通过 \(checks) 项" : "失败 \(failures)/\(checks) 项")

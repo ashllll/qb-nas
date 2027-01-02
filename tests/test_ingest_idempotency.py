@@ -20,7 +20,7 @@ from magnet_harvester.jobs import JobStore
 from magnet_harvester.models import IngestKind, IngestRequest
 from magnet_harvester.pipeline import HarvestPipeline
 from magnet_harvester.services.ingest import IngestService
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from tests.test_ingest_service import RecordingDownloader
 
@@ -30,7 +30,7 @@ MAGNET_A = f"magnet:?xt=urn:btih:{HEX_A}&dn=A.2160p"
 MAGNET_B = f"magnet:?xt=urn:btih:{HEX_B}&dn=B.2160p"
 
 
-class SlowStore(AsyncItemStore):
+class SlowStore(InMemoryItemStore):
     """让 get 让出事件循环，逼出「两个请求同时看到还没处理过」的窗口。"""
 
     async def get(self, hash_key):
@@ -46,7 +46,7 @@ class NoopCrawler:
 
 
 def build(tmp_path, store=None):
-    store = store or AsyncItemStore(InMemoryItemStore())
+    store = store or InMemoryItemStore()
     bus = MessageBus()
     jobs = JobStore(tmp_path / "jobs.db")
     classifier = LocalClassifier()
@@ -94,13 +94,13 @@ async def test_same_event_id_different_value_is_rejected_without_overwrite(tmp_p
     assert conflict["status"] == "rejected"
     assert "event_id" in conflict["reason"]
     assert await store.count() == 1, "另一条内容不能被悄悄入库"
-    record = jobs.get_event("evt-1")
+    record = await jobs.get_event("evt-1")
     assert record is not None and record.item_id == HEX_A, "第一次的记录不能被覆盖"
 
 
 @pytest.mark.asyncio
 async def test_concurrent_same_event_id_different_value_only_one_wins(tmp_path):
-    service, store, jobs = build(tmp_path, store=SlowStore(InMemoryItemStore()))
+    service, store, jobs = build(tmp_path, store=SlowStore())
 
     results = await asyncio.gather(
         service.handle_event(
@@ -114,6 +114,6 @@ async def test_concurrent_same_event_id_different_value_only_one_wins(tmp_path):
     statuses = sorted(result["status"] for result in results)
     assert statuses == ["accepted", "rejected"], statuses
     assert await store.count() == 1
-    record = jobs.get_event("evt-9")
+    record = await jobs.get_event("evt-9")
     assert record is not None
     assert record.item_id in {HEX_A, HEX_B}

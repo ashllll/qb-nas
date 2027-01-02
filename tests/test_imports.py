@@ -37,9 +37,13 @@ def test_core_modules_import_and_instantiate():
     classifier = LocalClassifier()
     assert classifier.classify_one("Test.Movie.2024.1080p")["category"]
 
+    import asyncio
+
     store = InMemoryItemStore()
-    store.add(MagnetItem(hash="BEEF456", name="测试", magnet="magnet:?xt=urn:btih:BEEF456"))
-    assert store.count == 1
+    asyncio.run(
+        store.add(MagnetItem(hash="BEEF456", name="测试", magnet="magnet:?xt=urn:btih:BEEF456"))
+    )
+    assert asyncio.run(store.count()) == 1
     assert FakeStore is InMemoryItemStore
     assert ItemStore is not None
     assert StoreStats().total == 0

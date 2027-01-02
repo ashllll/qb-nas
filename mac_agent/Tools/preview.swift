@@ -1,5 +1,8 @@
 import SwiftUI
 import AppKit
+#if canImport(QBNASCore)
+import QBNASCore
+#endif
 
 // 沙箱里截不了屏，就用同一份 SwiftUI 视图放进离屏窗口渲染成 PNG，
 // 既是给用户的预览，也顺手验证窗口布局没有溢出。
@@ -10,6 +13,7 @@ app.setActivationPolicy(.accessory)
 let outDir = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "build")
 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
+@MainActor
 func capture<V: View>(_ view: V, size: NSSize, name: String, scale: CGFloat = 2) {
     let hosting = NSHostingController(rootView: view)
     let window = NSWindow(contentViewController: hosting)
@@ -30,6 +34,7 @@ func capture<V: View>(_ view: V, size: NSSize, name: String, scale: CGFloat = 2)
     window.orderOut(nil)
 }
 
+@MainActor
 func menuBarStrip() {
     let size = NSSize(width: 260, height: 30)
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
@@ -60,9 +65,9 @@ func menuBarStrip() {
     }
 }
 
-let settings = Settings()
+let settings = AgentSettings()
 let settingsModel = SettingsModel(settings: settings, launchAtLogin: true, installed: true)
-settingsModel.address = "http://192.168.20.193:8899"
+settingsModel.address = "http://192.0.2.10:8899"
 settingsModel.keySource = "钥匙串"
 settingsModel.message = "连接成功 · NAS 1.0 · qB 没连上 · 取页就绪"
 capture(SettingsView(model: settingsModel), size: NSSize(width: 460, height: 430), name: "settings")
@@ -76,7 +81,7 @@ var snapshot = AgentSnapshot()
 snapshot.online = true
 snapshot.keyConfigured = true
 snapshot.queueCount = 2
-snapshot.baseURL = "http://192.168.20.193:8899"
+snapshot.baseURL = "http://192.0.2.10:8899"
 snapshot.results = [
     ResultRecord(at: Date().timeIntervalSince1970, kind: "magnet", status: "accepted", detail: "已入库 · 8f3c1a2b…"),
     ResultRecord(at: Date().timeIntervalSince1970 - 40, kind: "url", status: "accepted", detail: "已交给 NAS 检查 · nyaa.si"),
@@ -86,7 +91,7 @@ snapshot.results = [
 let selfCheck = SelfCheckModel(snapshot: snapshot, settings: settings, log: AgentLog(dir: nil))
 selfCheck.lines = [
     ("版本", "1.0.0(1) · /Applications/NAS 剪贴板代理.app"),
-    ("地址", "http://192.168.20.193:8899"),
+    ("地址", "http://192.0.2.10:8899"),
     ("NAS", "在线"),
     ("队列", "2 条待发"),
     ("API Key", "钥匙串"),

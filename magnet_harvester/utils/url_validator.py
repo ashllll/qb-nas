@@ -44,11 +44,16 @@ MAX_CRAWL_URL_LENGTH = 8192
 # 代理端本地 DNS 将域名解析为该网段地址，主机真实 IP（如 Cloudflare）为公网地址
 FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 
-# SSRF 显式拦截网段：NAT64、CGNAT、6to4、Teredo
+# SSRF 显式拦截网段：NAT64、IPv4-compatible/SIIT、CGNAT、6to4（含任播中继）、Teredo
 _BLOCKED_NETWORKS = (
     ipaddress.ip_network("64:ff9b::/96"),  # RFC 6052 Well-Known NAT64
     ipaddress.ip_network("64:ff9b:1::/48"),  # RFC 8215 Local-Use NAT64
+    ipaddress.ip_network("::/96"),  # RFC 4291 IPv4-compatible IPv6 (e.g. ::127.0.0.1)
+    ipaddress.ip_network(
+        "::ffff:0:0:0/96"
+    ),  # RFC 2765 SIIT IPv4-translated IPv6 (::ffff:0:x.x.x.x)
     ipaddress.ip_network("100.64.0.0/10"),  # RFC 6598 CGNAT
+    ipaddress.ip_network("192.88.99.0/24"),  # RFC 7526 6to4 relay anycast
     ipaddress.ip_network("2002::/16"),  # RFC 3056 6to4
     ipaddress.ip_network("2001::/32"),  # RFC 4380 Teredo
 )
@@ -91,10 +96,21 @@ def _is_noncanonical_ipv4_literal(host: str) -> bool:
         return False
 
 
+_UNICODE_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
 def _validate_hostname(hostname: str | None, allow_fake_ip: bool = False) -> None:
     if not hostname:
         raise URLValidationError("URL has no hostname")
-    normalized = hostname.rstrip(".").lower()
+    stripped = hostname.translate(_UNICODE_DOTS).rstrip(".")
+    if not stripped:
+        raise URLValidationError("URL has no hostname")
+    if not stripped.isascii():
+        try:
+            stripped = stripped.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise URLValidationError("URL hostname is invalid IDNA") from exc
+    normalized = stripped.rstrip(".").lower()
     if not normalized:
         raise URLValidationError("URL has no hostname")
     if normalized == "localhost" or normalized.endswith(".localhost"):
@@ -174,14 +190,20 @@ class CrawlTargetAdmission:
         self._resolver = resolver or _resolve_host
         self._allow_fake_ip = allow_fake_ip
 
-    async def admit(self, url: str) -> str:
+    def validate_peer_ip(self, peer_ip: str) -> None:
+        """Re-check the actual connected peer IP to defeat DNS-rebinding TOCTOU."""
+        if not peer_ip or _is_unsafe_address(peer_ip, allow_fake_ip=self._allow_fake_ip):
+            raise URLValidationError("URL resolves to a private address")
+
+    async def admit_with_ips(self, url: str) -> tuple[str, list[str]]:
+        """Validate URL and return both the normalized URL and resolved allowed IPs."""
         candidate = url.strip()
         validate_crawl_url(candidate, allow_fake_ip=self._allow_fake_ip)
         parsed = urlparse(candidate)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
             addresses = await self._resolver(parsed.hostname or "", port)
-        except OSError as exc:
+        except (OSError, UnicodeError, TimeoutError) as exc:
             raise URLValidationError(f"URL hostname cannot be resolved: {parsed.hostname}") from exc
         if not addresses:
             raise URLValidationError(f"URL hostname cannot be resolved: {parsed.hostname}")
@@ -189,4 +211,33 @@ class CrawlTargetAdmission:
             _is_unsafe_address(address, allow_fake_ip=self._allow_fake_ip) for address in addresses
         ):
             raise URLValidationError("URL resolves to a private address")
+        return candidate, addresses
+
+    async def admit(self, url: str) -> str:
+        candidate, _ = await self.admit_with_ips(url)
         return candidate
+
+
+def validate_httpx_response_peer(
+    response: object,
+    admission: CrawlTargetAdmission,
+    *,
+    using_proxy: bool = False,
+) -> None:
+    """Validate the actual connected peer IP on an HTTP response to prevent DNS-rebinding TOCTOU."""
+    if using_proxy:
+        return
+    extensions = getattr(response, "extensions", None)
+    if not isinstance(extensions, dict):
+        return
+    stream = extensions.get("network_stream")
+    if stream is None:
+        return
+    get_extra = getattr(stream, "get_extra_info", None)
+    if not callable(get_extra):
+        return
+    server_addr = get_extra("server_addr")
+    if isinstance(server_addr, (tuple, list)) and server_addr:
+        peer_ip = str(server_addr[0] or "").strip()
+        if peer_ip:
+            admission.validate_peer_ip(peer_ip)

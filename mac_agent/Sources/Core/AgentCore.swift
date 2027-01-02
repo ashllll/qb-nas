@@ -13,6 +13,8 @@ public struct AgentSnapshot: Equatable, Sendable {
     public var online = false
     public var keyConfigured = false
     public var keyRejected = false
+    public var accessDenied = false
+    public var keySourceDescription = "未设置"
     public var queueCount = 0
     public var trackedJobCount = 0
     public var results: [ResultRecord] = []
@@ -46,14 +48,20 @@ public actor AgentCore {
     private var state: AgentSnapshot
     private var nextHealthAt: Double = 0
     private var nextSendAt: Double = 0
-    private var inFlightSend = false
-    private var inFlightHealth = false
-    private var inFlightJob = false
+    private var configGeneration: UInt64 = 0
+    private var inFlightSendGen: UInt64?
+    private var inFlightHealthGen: UInt64?
+    private var inFlightJobGen: UInt64?
+    private var activePollingJobKey: String?
     private var cachedKey: String?
     private var keyCacheValidUntil: Double = 0
     private var running = false
+    private var lifecycleToken: UInt64 = 0
     private var failureNotified = false
     private var keyMissingNotified = false
+    private var keyRejectedNotified = false
+    private var accessDeniedNotified = false
+    private var expiredJobNotified = false
     private var lastDedupeNoticeAt = 0.0
     private var offlineSince: Double?
     private var lastPublished: AgentSnapshot?
@@ -101,36 +109,52 @@ public actor AgentCore {
     public func start() async {
         guard !running else { return }
         running = true
+        lifecycleToken &+= 1
+        let token = lifecycleToken
         // 启动时在主线程读取初始剪贴板计数，避免把旧内容再收一遍。
         if let pb = pasteboard {
             lastChangeCount = await MainActor.run { pb.changeCount }
         }
+        guard running, lifecycleToken == token else { return }
         state.queueCount = store.queueCount
         state.trackedJobCount = store.jobs.count
         if let warning = store.migrationWarning {
             log.warn(warning)
         }
-        log.info("agent 启动 · 队列 \(store.queueCount) 条 · 地址 \(Redact.urlSummary(settings.baseURLString)) · key \(settings.keySourceDescription)")
+        refreshKey(now(), force: true)
+        log.info("agent 启动 · 队列 \(store.queueCount) 条 · 地址 \(Redact.urlSummary(settings.baseURLString)) · key \(state.keySourceDescription)")
         if !store.entries.isEmpty || !store.jobs.isEmpty {
             store.kickAll(now: now())
         }
         nextHealthAt = 0
         await publish(force: true)
+        guard running, lifecycleToken == token else { return }
 
+        loopTask?.cancel()
         loopTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(200))
             while !Task.isCancelled {
                 guard let self else { break }
+                guard await self.isActive(token: token) else { break }
                 await self.tick()
                 try? await Task.sleep(for: .seconds(1))
             }
         }
     }
 
+    private func isActive(token: UInt64) -> Bool {
+        running && lifecycleToken == token
+    }
+
     public func stop() async {
         running = false
-        loopTask?.cancel()
+        lifecycleToken &+= 1
+        let stopToken = lifecycleToken
+        let loop = loopTask
         loopTask = nil
+        loop?.cancel()
+        await loop?.value
+        guard lifecycleToken == stopToken else { return }
         let tasks = Array(inFlightTasks.values)
         for task in tasks {
             task.cancel()
@@ -139,6 +163,11 @@ public actor AgentCore {
         for task in tasks {
             _ = await task.value
         }
+        guard lifecycleToken == stopToken else { return }
+        inFlightSendGen = nil
+        inFlightHealthGen = nil
+        inFlightJobGen = nil
+        activePollingJobKey = nil
         store.save()
     }
 
@@ -167,11 +196,31 @@ public actor AgentCore {
     }
 
     public func reloadSettings() async {
-        state.baseURL = settings.baseURLString
+        let newBaseURL = settings.baseURLString
+        let oldResolved = Settings.normalizedBaseURL(from: state.baseURL)
+        let newResolved = Settings.normalizedBaseURL(from: newBaseURL)
+        let baseURLChanged = (oldResolved != newResolved) || (oldResolved == nil && newBaseURL != state.baseURL)
+        state.baseURL = newBaseURL
+        if baseURLChanged {
+            configGeneration &+= 1
+            state.online = false
+            state.lastError = nil
+            offlineSince = nil
+            inFlightHealthGen = nil
+            inFlightSendGen = nil
+            inFlightJobGen = nil
+            activePollingJobKey = nil
+        }
         keyCacheValidUntil = 0
+        refreshKey(now(), force: true)
         state.keyRejected = false
+        state.accessDenied = false
+        keyRejectedNotified = false
+        accessDeniedNotified = false
+        store.kickAll(now: now())
         nextHealthAt = 0
         nextSendAt = 0
+        await publish(force: true)
         await tick()
     }
 
@@ -185,11 +234,29 @@ public actor AgentCore {
         guard running else { return }
         let t = now()
         refreshKey(t)
+        let activeKeys: Set<String> = activePollingJobKey.map { [$0] } ?? []
+        let pruned = store.pruneExpiredJobs(now: t, maxAge: Self.maxJobAgeSeconds, excludingKeys: activeKeys)
+        if pruned > 0 {
+            state.trackedJobCount = store.jobs.count
+            state.results = store.results.suffix(6).reversed()
+            state.lastError = "有 \(pruned) 个网页任务超过 24 小时未完成，已停止跟踪"
+            log.warn("自动清理 \(pruned) 个超过 24 小时的网页任务")
+            if !expiredJobNotified {
+                expiredJobNotified = true
+                await notify(AgentNotice(
+                    id: "job-expired-\(Int(t))",
+                    title: "超期网页任务已停止跟踪",
+                    body: "有网页任务超过 24 小时仍未完成，已自动停止轮询。请打开下载中心核对结果。",
+                    destination: "center"
+                ))
+            }
+        }
         if !state.paused {
             await pollPasteboard(t)
         } else if let pb = pasteboard {
             lastChangeCount = await MainActor.run { pb.changeCount }
         }
+        guard running else { return }
         maybeProbeHealth(t)
         maybeSend(t)
         maybeCheckJob(t)
@@ -200,12 +267,15 @@ public actor AgentCore {
 
     private func refreshKey(_ t: Double, force: Bool = false) {
         if !force, t < keyCacheValidUntil { return }
-        let key = settings.apiKey
-        cachedKey = key
-        keyCache?.set(key)
+        let previousKey = cachedKey
+        let resolved = settings.resolveAPIKey()
+        cachedKey = resolved.key
+        keyCache?.set(resolved.key)
         keyCacheValidUntil = t + 300
         state.keyConfigured = (cachedKey?.isEmpty == false)
+        state.keySourceDescription = resolved.sourceDescription
         if state.keyConfigured { keyMissingNotified = false }
+        if resolved.key != previousKey { keyRejectedNotified = false }
     }
 
     private func pollPasteboard(_ t: Double) async {
@@ -217,6 +287,7 @@ public actor AgentCore {
             guard current > 0 else { return (current, nil) }
             return (current, pb.string())
         }
+        guard running else { return }
         let count = readResult.0
         guard count != lastChangeCount else { return }
         lastChangeCount = count
@@ -274,8 +345,9 @@ public actor AgentCore {
     }
 
     private func maybeProbeHealth(_ t: Double) {
-        guard t >= nextHealthAt, !inFlightHealth else { return }
-        inFlightHealth = true
+        guard t >= nextHealthAt, inFlightHealthGen != configGeneration else { return }
+        let gen = configGeneration
+        inFlightHealthGen = gen
         nextHealthAt = t + (state.online ? 10 : 4)
         let started = t
         let client = self.client
@@ -283,6 +355,7 @@ public actor AgentCore {
             var success = false
             var failure: String?
             var unauthorized = false
+            var forbidden = false
             do {
                 let info = try await client.health()
                 success = info.ok
@@ -290,23 +363,43 @@ public actor AgentCore {
             } catch let error as APIError {
                 failure = error.shortDescription
                 if case .unauthorized = error { unauthorized = true }
+                if case .forbidden = error { forbidden = true }
             } catch {
                 failure = error.localizedDescription
             }
-            await self?.finishHealth(success: success, failure: failure, unauthorized: unauthorized, started: started)
+            await self?.finishHealth(
+                success: success,
+                failure: failure,
+                unauthorized: unauthorized,
+                forbidden: forbidden,
+                started: started,
+                gen: gen
+            )
         }
     }
 
-    private func finishHealth(success: Bool, failure: String?, unauthorized: Bool, started: Double) async {
-        guard running else { return }
-        inFlightHealth = false
+    private func finishHealth(
+        success: Bool,
+        failure: String?,
+        unauthorized: Bool,
+        forbidden: Bool,
+        started: Double,
+        gen: UInt64
+    ) async {
+        if inFlightHealthGen == gen {
+            inFlightHealthGen = nil
+        }
+        guard running, gen == configGeneration else { return }
         let now = self.now()
         let wasOnline = state.online
         state.online = success
         state.lastHealthAt = now
-        // 不得用免鉴权 /health 的 200 清空 keyRejected；只在收到 401 时置位。
+        // 不得用免鉴权 /health 的 200 清空 keyRejected / accessDenied；只在收到 401/403 时置位。
         if unauthorized {
             state.keyRejected = true
+        }
+        if forbidden {
+            state.accessDenied = true
         }
         if success {
             if !wasOnline {
@@ -315,7 +408,7 @@ public actor AgentCore {
                 store.kickAll(now: now)
                 nextSendAt = 0
             }
-            state.lastError = state.queueCount > 0 ? state.lastError : nil
+            state.lastError = (state.queueCount > 0 || state.keyRejected || state.accessDenied) ? state.lastError : nil
             nextHealthAt = now + 10
         } else {
             if wasOnline { log.warn("NAS 不在线：\(failure ?? "未知")") }
@@ -327,33 +420,50 @@ public actor AgentCore {
     }
 
     private func maybeSend(_ t: Double) {
-        guard !inFlightSend, state.online, state.keyConfigured, t >= nextSendAt else { return }
-        guard let server = settings.baseURL, let entry = store.nextReady(now: t) else { return }
-        inFlightSend = true
+        guard inFlightSendGen != configGeneration, state.online, state.keyConfigured, t >= nextSendAt else { return }
+        guard let server = settings.baseURL,
+              let key = keyCache?.get() ?? cachedKey, !key.isEmpty,
+              let entry = store.nextReady(now: t) else { return }
+        let gen = configGeneration
+        let usedKey = key
+        inFlightSendGen = gen
         nextSendAt = t + 0.3
         let client = self.client
         spawnInFlight { [weak self] in
             do {
                 let response = try await client.ingest(entry, server: server)
-                await self?.finishSendSuccess(entry: entry, server: server, response: response)
+                await self?.finishSendSuccess(entry: entry, server: server, response: response, gen: gen)
             } catch let error as APIError {
-                await self?.finishSendFailure(entry: entry, error: error)
+                await self?.finishSendFailure(entry: entry, error: error, usedKey: usedKey, gen: gen)
             } catch {
-                await self?.finishSendFailure(entry: entry, error: .offline(error.localizedDescription))
+                await self?.finishSendFailure(
+                    entry: entry,
+                    error: .offline(error.localizedDescription),
+                    usedKey: usedKey,
+                    gen: gen
+                )
             }
         }
     }
 
-    private func finishSendSuccess(entry: QueueEntry, server: URL, response: IngestResponse) async {
-        guard running else { return }
-        inFlightSend = false
+    private func finishSendSuccess(entry: QueueEntry, server: URL, response: IngestResponse, gen: UInt64) async {
+        if inFlightSendGen == gen {
+            inFlightSendGen = nil
+        }
+        guard running, gen == configGeneration else { return }
         let now = self.now()
         state.keyRejected = false
+        state.accessDenied = false
+        keyRejectedNotified = false
+        accessDeniedNotified = false
         let result = ResultRecord(at: now,
                                   kind: entry.kind.rawValue,
                                   status: response.status,
                                   detail: detail(for: entry, response: response))
-        let tracking = response.jobID.map { TrackedJob(id: $0, server: server.absoluteString) }
+        let tracking = response.jobID.map { TrackedJob(id: $0, server: server.absoluteString, createdAt: now) }
+        if tracking != nil {
+            expiredJobNotified = false
+        }
         guard store.markSent(entry.id, result: result, tracking: tracking) else {
             state.lastError = "本地记录未保存，将自动重试"
             nextSendAt = now + 30
@@ -377,32 +487,57 @@ public actor AgentCore {
         await publish(force: true)
     }
 
-    private func finishSendFailure(entry: QueueEntry, error: APIError) async {
-        guard running else { return }
-        inFlightSend = false
-        await handle(error: error, entry: entry)
+    private func finishSendFailure(entry: QueueEntry, error: APIError, usedKey: String, gen: UInt64) async {
+        if inFlightSendGen == gen {
+            inFlightSendGen = nil
+        }
+        guard running, gen == configGeneration else { return }
+        await handle(error: error, entry: entry, usedKey: usedKey)
     }
 
-    private func handle(error: APIError, entry: QueueEntry) async {
+    private func handle(error: APIError, entry: QueueEntry, usedKey: String) async {
         let now = self.now()
         switch error {
         case .unauthorized:
-            // 401 时强制刷新 Key 缓存，防止钥匙串刚更新仍拿着旧 Key 重试
+            // 401 时强制刷新 Key 缓存；若钥匙串已更新为新非空 Key，则清零退避立即调度 tick 重试而非睡 60s
             refreshKey(now, force: true)
+            if let newKey = cachedKey, !newKey.isEmpty, newKey != usedKey {
+                state.keyRejected = false
+                keyRejectedNotified = false
+                state.lastError = nil
+                store.kickAll(now: now)
+                nextSendAt = 0
+                log.info("检测到钥匙串 API Key 已更新，立即用新 Key 重试上报")
+                await publish(force: true)
+                Task { await self.tick() }
+                return
+            }
             state.keyRejected = true
             state.lastError = "API Key 被拒绝，去「设置」里核对"
             store.markFailed(entry.id, error: "API Key 被拒绝", now: now, retryIn: 60)
+            nextSendAt = now + 60
             log.warn("API Key 被拒绝，暂停 60s 后重试")
-            if !keyMissingNotified {
-                keyMissingNotified = true
+            if !keyRejectedNotified {
+                keyRejectedNotified = true
                 await notify(AgentNotice(id: "keyrejected-\(Int(now))", title: "API Key 被拒绝",
                                          body: "链接仍在本机队列。请在设置里核对 Key，保存后会自动补发。",
                                          destination: "settings"))
             }
         case .forbidden:
+            state.accessDenied = true
             state.lastError = "NAS 安全护栏拒绝了此次请求（403），请核对 NAS 地址"
             store.markFailed(entry.id, error: "访问被拒（403）", now: now, retryIn: 60)
+            nextSendAt = now + 60
             log.warn("上报被 NAS 403 拒绝：\(error.shortDescription)")
+            if !accessDeniedNotified {
+                accessDeniedNotified = true
+                await notify(AgentNotice(
+                    id: "forbidden-\(Int(now))",
+                    title: "NAS 拒绝了访问（403）",
+                    body: "请求被 NAS 安全护栏拦截，链接仍留在本机队列。请核对代理设置中的 NAS 地址。",
+                    destination: "settings"
+                ))
+            }
         case .offline:
             state.online = false
             offlineSince = offlineSince ?? now
@@ -411,10 +546,15 @@ public actor AgentCore {
             nextHealthAt = now + 3
             log.warn("上报失败：\(error.shortDescription) · 队列 \(store.queueCount) 条，稍后重试")
             await noteTransientFailure()
-        case .http(let code, _) where code == 400 || code == 404 || code == 422:
+        case .http(let code, _) where code == 400 || code == 422:
             let result = ResultRecord(at: now, kind: entry.kind.rawValue, status: "rejected",
                                       detail: "NAS 拒收：\(error.shortDescription)")
-            store.markSent(entry.id, result: result)
+            guard store.markSent(entry.id, result: result) else {
+                state.lastError = "本地记录未保存，将自动重试"
+                nextSendAt = now + 30
+                await publish(force: true)
+                return
+            }
             state.queueCount = store.queueCount
             state.results = store.results.suffix(6).reversed()
             state.lastError = "NAS 拒收这条链接"
@@ -432,25 +572,34 @@ public actor AgentCore {
     }
 
     private func maybeCheckJob(_ t: Double) {
-        guard !inFlightJob, state.online, state.keyConfigured,
+        guard inFlightJobGen != configGeneration, state.online, state.keyConfigured,
               let server = settings.baseURL,
               let job = store.nextJob(server: server.absoluteString, now: t) else { return }
-        inFlightJob = true
+        let gen = configGeneration
+        let usedKey = keyCache?.get() ?? cachedKey ?? ""
+        inFlightJobGen = gen
+        activePollingJobKey = job.key
         let client = self.client
         spawnInFlight { [weak self] in
             do {
                 let response = try await client.job(job.id, server: server)
-                await self?.finishJobSuccess(job: job, response: response)
+                await self?.finishJobSuccess(job: job, response: response, gen: gen)
             } catch {
-                await self?.finishJobFailure(job: job, error: error)
+                await self?.finishJobFailure(job: job, error: error, usedKey: usedKey, gen: gen)
             }
         }
     }
 
-    private func finishJobSuccess(job: TrackedJob, response: JobResponse) async {
-        guard running else { return }
-        inFlightJob = false
+    private func finishJobSuccess(job: TrackedJob, response: JobResponse, gen: UInt64) async {
+        if inFlightJobGen == gen {
+            inFlightJobGen = nil
+            activePollingJobKey = nil
+        }
+        guard running, gen == configGeneration else { return }
         state.keyRejected = false
+        state.accessDenied = false
+        keyRejectedNotified = false
+        accessDeniedNotified = false
         if response.terminal {
             let notice = NoticeBuilder.job(response, id: job.key)
             let result = ResultRecord(at: now(), kind: "url", status: response.status, detail: notice.title)
@@ -468,9 +617,12 @@ public actor AgentCore {
         await publish(force: true)
     }
 
-    private func finishJobFailure(job: TrackedJob, error: Error) async {
-        guard running else { return }
-        inFlightJob = false
+    private func finishJobFailure(job: TrackedJob, error: Error, usedKey: String, gen: UInt64) async {
+        if inFlightJobGen == gen {
+            inFlightJobGen = nil
+            activePollingJobKey = nil
+        }
+        guard running, gen == configGeneration else { return }
         let now = self.now()
         // P1-20：服务端 404/400 或任务超过 24 小时强制收敛出队，杜绝僵尸任务永久轮询
         var shouldEvict = (now - job.createdAt) >= Self.maxJobAgeSeconds
@@ -491,7 +643,47 @@ public actor AgentCore {
         }
         if case APIError.unauthorized = error {
             refreshKey(now, force: true)
+            if let newKey = cachedKey, !newKey.isEmpty, newKey != usedKey {
+                state.keyRejected = false
+                keyRejectedNotified = false
+                store.deferJob(job.key, until: now, failed: false)
+                log.info("检测到钥匙串 API Key 已更新，立即用新 Key 重试任务轮询")
+                await publish(force: true)
+                Task { await self.tick() }
+                return
+            }
             state.keyRejected = true
+            state.lastError = "API Key 被拒绝，去「设置」里核对"
+            store.deferJob(job.key, until: now + 60, failed: true)
+            log.warn("轮询网页任务被 401 拒绝，暂停 60s 后重试")
+            if !keyRejectedNotified {
+                keyRejectedNotified = true
+                await notify(AgentNotice(
+                    id: "keyrejected-\(Int(now))",
+                    title: "API Key 被拒绝",
+                    body: "网页任务仍在跟踪。请在设置里核对 Key，保存后会自动恢复查询。",
+                    destination: "settings"
+                ))
+            }
+            await publish(force: true)
+            return
+        }
+        if case APIError.forbidden = error {
+            state.accessDenied = true
+            state.lastError = "NAS 安全护栏拒绝了此次请求（403），请核对 NAS 地址"
+            store.deferJob(job.key, until: now + 60, failed: true)
+            log.warn("轮询网页任务被 NAS 403 拒绝")
+            if !accessDeniedNotified {
+                accessDeniedNotified = true
+                await notify(AgentNotice(
+                    id: "forbidden-\(Int(now))",
+                    title: "NAS 拒绝了访问（403）",
+                    body: "请求被 NAS 安全护栏拦截，网页任务仍在跟踪。请核对代理设置中的 NAS 地址。",
+                    destination: "settings"
+                ))
+            }
+            await publish(force: true)
+            return
         }
         state.lastError = "网页结果暂时无法查询，保留跟踪并自动重试"
         store.deferJob(job.key, until: now + backoff(job.attempts), failed: true)
@@ -533,6 +725,7 @@ public actor AgentCore {
     }
 
     private func publish(force: Bool = false) async {
+        guard running else { return }
         let snapshot = state
         if !force, let lastPublished, lastPublished == snapshot { return }
         lastPublished = snapshot
@@ -551,13 +744,7 @@ public extension QueueEntry {
     var shortLabel: String {
         switch kind {
         case .magnet:
-            if let range = value.range(of: "xt=urn:btih:", options: .caseInsensitive) {
-                let tail = value[range.upperBound...]
-                let end = tail.firstIndex(where: { $0 == "&" || $0 == "#" }) ?? tail.endIndex
-                let raw = String(tail[tail.startIndex..<end])
-                if let normalized = Classifier.normalizeInfohash(raw) { return Redact.hashPrefix(normalized) }
-            }
-            return "磁力"
+            return (infohash ?? Classifier.infohash(fromMagnet: value)).map(Redact.hashPrefix) ?? "磁力"
         case .url:
             return Redact.host(value)
         }

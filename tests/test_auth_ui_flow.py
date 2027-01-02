@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import http.server
 import json
@@ -124,6 +125,8 @@ class UiApiMock:
         )
         for suffix, (status, payload) in self.status_override.items():
             if path.endswith(suffix):
+                if suffix == "/api/v1/status":
+                    await asyncio.sleep(0.55)  # 慢响应仍应按实际结果断言。
                 await route.fulfill(
                     status=status,
                     content_type="application/json",
@@ -142,7 +145,7 @@ class UiApiMock:
             }
         elif path.endswith("/api/config") and method == "GET":
             payload = {
-                "aria2_rpc_url": "http://192.168.20.193:6800/jsonrpc",
+                "aria2_rpc_url": "http://192.0.2.10:6800/jsonrpc",
                 "aria2_save_path": "/vol3/1000/Download",
                 "aria2_secret_configured": True,
             }
@@ -180,7 +183,10 @@ async def _open(playwright, url, *, api: UiApiMock | None = None, seed_legacy: b
     mock = api or UiApiMock()
     await page.route("**/api/**", mock.handle)
     await page.goto(url, wait_until="domcontentloaded")
-    await page.wait_for_timeout(400)
+    await page.wait_for_function(
+        "() => statusRequestSeq > 0 && !statusInFlight && itemsRequestSeq > 0 && !itemsLoading",
+        timeout=5000,
+    )
     return browser, context, page, mock
 
 
@@ -210,10 +216,13 @@ async def test_trusted_page_writes_without_key_and_stores_nothing(static_server_
     """写操作不带 key；页面不写任何浏览器存储，地址栏没有凭据。"""
     async with async_playwright() as playwright:
         browser, context, page, mock = await _open(playwright, static_server_url)
-        await page.locator("#cfgHost").fill("http://192.168.20.193:6800/jsonrpc")
+        await page.locator("#cfgHost").fill("http://192.0.2.10:6800/jsonrpc")
         await page.locator("#cfgPath").fill("/vol3/1000/Download")
-        await page.locator("#saveConfigBtn").click()
-        await page.wait_for_timeout(300)
+        async with page.expect_response(
+            lambda r: r.request.method == "PUT" and urlparse(r.url).path == "/api/config",
+            timeout=5000,
+        ):
+            await page.locator("#saveConfigBtn").click()
 
         storage = await page.evaluate(
             """
@@ -294,7 +303,6 @@ async def test_readonly_mode_is_honest_and_never_sends_writes(static_server_url)
         browser, _, page, mock = await _open(playwright, static_server_url, api=api)
         save_disabled = await page.locator("#saveConfigBtn").is_disabled()
         await page.evaluate("() => saveConfig()")  # 绕过 disabled 直接调用也要挡住
-        await page.wait_for_timeout(200)
         cfg_text = await page.locator("#cfgResult").inner_text()
         page_text = await page.locator("body").inner_text()
         toast_text = await page.locator("#toastStack").inner_text()
@@ -325,9 +333,12 @@ async def test_auth_probe_failure_is_unknown_not_readonly(static_server_url):
             })
             """
         )
-        await page.locator("#cfgHost").fill("http://192.168.20.193:6800/jsonrpc")
-        await page.locator("#saveConfigBtn").click()
-        await page.wait_for_timeout(250)
+        await page.locator("#cfgHost").fill("http://192.0.2.10:6800/jsonrpc")
+        async with page.expect_response(
+            lambda r: r.request.method == "PUT" and urlparse(r.url).path == "/api/config",
+            timeout=5000,
+        ):
+            await page.locator("#saveConfigBtn").click()
         await browser.close()
 
     puts = [r for r in mock.requests if r["method"] == "PUT"]

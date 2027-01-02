@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import re
 import threading
 import traceback
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from datetime import datetime
 from enum import Enum
 from typing import List, Optional
 
+from magnet_harvester.logger import redact_secrets
 from magnet_harvester.utils.timeutil import utc_now
 
 log = logging.getLogger(__name__)
@@ -60,8 +62,18 @@ class ErrorRecord:
 
 
 def _category_from_logger_name(name: str) -> ErrorCategory:
-    low = (name or "").lower()
-    if any(k in low for k in ("crawl", "page_fetch", "site_walker", "dynamic_page", "magnet")):
+    low = (name or "").lower().removeprefix("magnet_harvester.")
+    if any(
+        k in low
+        for k in (
+            "crawl",
+            "page_fetch",
+            "site_walker",
+            "dynamic_page",
+            "magnet_parser",
+            "magnet_sources",
+        )
+    ):
         return ErrorCategory.CRAWLER
     if "classifier" in low:
         return ErrorCategory.CLASSIFIER
@@ -91,6 +103,47 @@ def _format_exception_tb(exc: BaseException | None) -> Optional[str]:
         return None
     formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
     return formatted or None
+
+
+_SENSITIVE_DICT_KEY_RE = re.compile(
+    r"(?:^|[-_.]|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
+    r"(?i:api[-_]?key|secret|password|passwd|pwd|token|authorization|cookie|cookies|set[-_]?cookie)"
+    r"(?:$|[-_.]|(?=[A-Z]))"
+)
+_NON_SECRET_METRIC_SUFFIX_RE = re.compile(
+    r"(?:[-_.]|(?<=[a-z0-9])(?=[A-Z]))"
+    r"(?i:count|total|len|length|size|limit|max|min|ttl|timeout|ms|sec|seconds)$"
+)
+
+
+def _is_sensitive_dict_key(key: str) -> bool:
+    stripped = key.strip()
+    if not _SENSITIVE_DICT_KEY_RE.search(stripped):
+        return False
+    return not _NON_SECRET_METRIC_SUFFIX_RE.search(stripped)
+
+
+def _redact_value(value: object) -> object:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        redacted_dict: dict[object, object] = {}
+        for k, v in value.items():
+            safe_k = redact_secrets(k) if isinstance(k, str) else _redact_value(k)
+            if _is_sensitive_dict_key(str(k)):
+                redacted_dict[safe_k] = "" if v == "" or v is None else "***"
+            else:
+                redacted_dict[safe_k] = _redact_value(v)
+        return redacted_dict
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item) for item in value)
+    if isinstance(value, set):
+        return {_redact_value(item) for item in value}
+    return redact_secrets(str(value))
 
 
 class ErrorHandler(logging.Handler):
@@ -123,8 +176,11 @@ class ErrorHandler(logging.Handler):
         details: dict[str, object] | None = None,
         tb_text: Optional[str] = None,
     ) -> ErrorRecord:
-        copied_details = copy.deepcopy(details) if details else {}
-        error_id = self._generate_error_id(category, message, copied_details)
+        safe_message = redact_secrets(message)
+        safe_tb = redact_secrets(tb_text) if tb_text else None
+        copied_details = _redact_value(copy.deepcopy(details)) if details else {}
+        assert isinstance(copied_details, dict)
+        error_id = self._generate_error_id(category, safe_message, copied_details)
         with self._lock:
             if error_id in self._errors:
                 record = self._errors[error_id]
@@ -132,16 +188,16 @@ class ErrorHandler(logging.Handler):
                 record.details.update(copied_details)
                 record.timestamp = utc_now()
                 # BUG-26: 只在第一次出现时记录 traceback，重复时不覆盖
-                if tb_text and record.traceback is None:
-                    record.traceback = tb_text
+                if safe_tb and record.traceback is None:
+                    record.traceback = safe_tb
             else:
                 record = ErrorRecord(
                     error_id=error_id,
                     category=category,
                     severity=severity,
-                    message=message,
+                    message=safe_message,
                     details=copied_details,
-                    traceback=tb_text,
+                    traceback=safe_tb,
                 )
                 self._errors[error_id] = record
 

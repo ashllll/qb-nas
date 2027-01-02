@@ -4,6 +4,13 @@ import AppKit
 import QBNASCore
 #endif
 
+enum LoginItemOutcome: Sendable {
+    case enabled
+    case disabled
+    case requiresApproval
+    case failed
+}
+
 @MainActor
 final class SettingsModel: ObservableObject {
     @Published var address: String
@@ -18,8 +25,8 @@ final class SettingsModel: ObservableObject {
     let supportPath: String
     let version: String
     private let settings: AgentSettings
-    var onSaved: (() -> Void)?
-    var onToggleLogin: ((Bool) -> Bool)?
+    var onSaved: (@MainActor () -> Void)?
+    var onToggleLogin: (@MainActor @Sendable (Bool) async -> LoginItemOutcome)?
 
     init(settings: AgentSettings, launchAtLogin: Bool, installed: Bool) {
         self.settings = settings
@@ -40,7 +47,7 @@ final class SettingsModel: ObservableObject {
     func save() {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let normalizedURL = AgentSettings.normalizedBaseURL(from: trimmedAddress) else {
-            message = "请输入有效的 HTTP(S) 地址，且不要在地址中包含用户名或密码。"
+            message = "请输入有效的 HTTP(S) 地址，且不要包含用户名、密码、查询参数或片段。"
             messageIsError = true
             return
         }
@@ -66,7 +73,7 @@ final class SettingsModel: ObservableObject {
 
     func testConnection() {
         guard let targetURL = AgentSettings.normalizedBaseURL(from: address) else {
-            message = "请输入有效的 HTTP(S) 地址，且不要在地址中包含用户名或密码。"
+            message = "请输入有效的 HTTP(S) 地址，且不要包含用户名、密码、查询参数或片段。"
             messageIsError = true
             return
         }
@@ -89,14 +96,21 @@ final class SettingsModel: ObservableObject {
                 if let qbit = info.qbitOK { text += " · 下载中心\(qbit ? "在线" : "未连接")" }
                 if let crawler = info.crawlerOK { text += " · 取页 \(crawler ? "就绪" : "未就绪")" }
                 let writable = auth.isWritableOrValidKey
-                if writable {
-                    text += auth.key == "valid" ? " · API Key 有效" : " · 局域网可写"
+                let hasEffectiveKey = !(effectiveKey?.isEmpty ?? true)
+                let keyInvalid = auth.key == "invalid"
+                let readyForAgent = writable && hasEffectiveKey && !keyInvalid
+                if keyInvalid && writable {
+                    text += " · 局域网当前允许写入，但所填 API Key 与 NAS 不匹配（切换 strict 模式将失败）"
+                } else if readyForAgent {
+                    text += auth.key == "valid" ? " · API Key 有效" : " · 局域网可写（已带 Key）"
+                } else if writable {
+                    text += " · NAS 局域网可写，但 Mac 代理自动上报仍需填写 API Key"
                 } else {
                     text += " · 但写权限未通过（API Key 缺失或错误，仅可只读）"
                 }
                 await MainActor.run {
                     self.message = text
-                    self.messageIsError = !writable
+                    self.messageIsError = !readyForAgent
                     self.testing = false
                 }
             } catch {
@@ -112,11 +126,29 @@ final class SettingsModel: ObservableObject {
 
     func setLaunchAtLogin(_ want: Bool) {
         guard let onToggleLogin else { return }
-        let actual = onToggleLogin(want)
-        launchAtLogin = actual
-        if want && !actual {
-            message = "没能写入登录项"
-            messageIsError = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await onToggleLogin(want)
+            switch outcome {
+            case .enabled:
+                self.launchAtLogin = true
+                self.message = "已开启登录时启动。"
+                self.messageIsError = false
+            case .disabled:
+                self.launchAtLogin = false
+                self.message = "已关闭登录时启动。"
+                self.messageIsError = false
+            case .requiresApproval:
+                self.launchAtLogin = false
+                self.message = "已提交登录项，请在「系统设置 → 通用 → 登录项」中允许后台启动。"
+                self.messageIsError = false
+            case .failed:
+                self.launchAtLogin = LaunchAgent.isEnabled
+                if want {
+                    self.message = "没能写入登录项"
+                    self.messageIsError = true
+                }
+            }
         }
     }
 
@@ -157,7 +189,7 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("地址").font(.caption).foregroundStyle(.secondary)
-                TextField("http://192.168.20.193:8899", text: $model.address)
+                TextField("http://192.0.2.10:8899", text: $model.address)
                     .textFieldStyle(.roundedBorder)
             }
 

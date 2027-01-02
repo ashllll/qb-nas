@@ -16,7 +16,7 @@ from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 from pydantic_settings.sources import DotEnvSettingsSource
 
-from magnet_harvester.utils.atomic_io import atomic_update_env_file, atomic_write_text
+from magnet_harvester.utils.atomic_io import atomic_update_env_file
 
 log = logging.getLogger(__name__)
 
@@ -256,6 +256,9 @@ class Settings(BaseSettings):
     # 额外允许的 Host（逗号分隔，例如 nas.example.com）。IP、localhost、
     # 单标签主机名与 *.local 默认已允许；反向代理/域名访问时把域名填在这里。
     TRUSTED_HOSTS: str = ""
+    # 反向代理信任内网 IP/网段（逗号分隔，例如 127.0.0.1,172.17.0.1,172.16.0.0/12；禁止 * 或公网地址）；
+    # 留空则禁用代理头解析，防止直连暴露时 X-Forwarded-Proto/For 被伪造。
+    TRUSTED_PROXY_IPS: str = ""
     CORS_ALLOWED_ORIGINS: str = ""  # 为空则禁用 CORS（只允许同域），逗号分隔多个域名
 
     SITE_COOKIES: SecretStr = SecretStr("{}")  # JSON: {"domain": "cookie1=val1; cookie2=val2"}
@@ -516,9 +519,63 @@ class Settings(BaseSettings):
             raise ValueError("AUTH_MODE 只能是 trusted 或 strict")
         return normalized
 
-    def auth_mode_normalized(self) -> str:
-        """AUTH_MODE 已由 field_validator 归一，这里只做读取。"""
-        return self.AUTH_MODE
+    @field_validator("TRUSTED_PROXY_IPS")
+    @classmethod
+    def _validate_trusted_proxy_ips(cls, value: object) -> str:
+        """只允许留空或明确的内网/环回反代 IP 与内网 CIDR，硬性拒绝 * / 0.0.0.0/0 / ::/0 / ::ffff:0:0/96 及公网或过渡网段。"""
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        internal_v4 = (
+            ipaddress.ip_network("127.0.0.0/8"),
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+            ipaddress.ip_network("169.254.0.0/16"),
+            ipaddress.ip_network("100.64.0.0/10"),
+        )
+        internal_v6 = (
+            ipaddress.ip_network("::1/128"),
+            ipaddress.ip_network("fc00::/7"),
+            ipaddress.ip_network("fe80::/10"),
+        )
+        v4_mapped_v6 = ipaddress.ip_network("::ffff:0:0/96")
+        normalized_items: list[str] = []
+        for part in raw.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if token == "*":
+                raise ValueError(
+                    "TRUSTED_PROXY_IPS 禁止使用通配符 '*'（会导致 X-Forwarded-For 最左端伪造）；"
+                    "请配置反代的实际内网/环回 IP 或网段（如 127.0.0.1,172.16.0.0/12）"
+                )
+            has_prefix = "/" in token
+            try:
+                net = ipaddress.ip_network(token, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"TRUSTED_PROXY_IPS 包含非法 IP 或网段: {token!r}") from exc
+            if net.prefixlen == 0 or net.is_unspecified or net.is_multicast:
+                raise ValueError(f"TRUSTED_PROXY_IPS 禁止全网段或未指定/组播网段: {token!r}")
+            if isinstance(net, ipaddress.IPv4Network):
+                is_internal = any(net.subnet_of(allowed) for allowed in internal_v4)
+            elif net.subnet_of(v4_mapped_v6):
+                if net.prefixlen <= 96:
+                    is_internal = False
+                else:
+                    mapped_v4_net = ipaddress.IPv4Network(
+                        (int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96),
+                        strict=False,
+                    )
+                    is_internal = any(mapped_v4_net.subnet_of(allowed) for allowed in internal_v4)
+            else:
+                is_internal = any(net.subnet_of(allowed) for allowed in internal_v6)
+            if not is_internal:
+                raise ValueError(
+                    f"TRUSTED_PROXY_IPS 仅允许环回或内网反代地址/网段，拒绝公网或过渡网段: {token!r}"
+                )
+            normalized_items.append(str(net) if has_prefix else str(net.network_address))
+        return ",".join(normalized_items)
 
     def validate_security_posture(self) -> None:
         """启动自检：先报配置事实源，再拒绝无鉴权的对外写接口。
@@ -538,7 +595,7 @@ class Settings(BaseSettings):
                 loopback = False
 
         api_key_plain = read_secret(self.API_KEY).strip()
-        if self.auth_mode_normalized() == "trusted":
+        if self.AUTH_MODE == "trusted":
             if not loopback and not api_key_plain:
                 log.warning(
                     "AUTH_MODE=trusted：写接口在局域网内直接放行（无 API_KEY）。"
@@ -603,16 +660,6 @@ class Settings(BaseSettings):
                 cls._persist_hint(path, exc.strerror or "写入失败", exc)
             ) from exc
 
-    @classmethod
-    def _atomic_write(cls, path: Path, text: str) -> None:
-        """同目录临时文件 → fsync → 原子 rename，POSIX 权限固定 600。"""
-        try:
-            atomic_write_text(path, text, mode=0o600)
-        except OSError as exc:
-            raise ConfigPersistError(
-                cls._persist_hint(path, exc.strerror or "写入失败", exc)
-            ) from exc
-
     @staticmethod
     def _persist_hint(path: Path, reason: str, exc: OSError | None = None) -> str:
         uid = os.getuid() if hasattr(os, "getuid") else "?"
@@ -628,24 +675,6 @@ class Settings(BaseSettings):
             f"目录 {parent} 权限 {mode}。部署要求：该目录对容器内 uid={EXPECTED_UID} "
             f"gid={EXPECTED_GID} 可写（compose 把 config/ 目录挂到 /config，权限 700）。"
         )
-
-    @staticmethod
-    def _env_line_key(line: str) -> str | None:
-        # 解析范围：仅处理简单 KEY=VALUE 行。
-        # 不覆盖：export 前缀、引号包裹值、行内注释（# in value）、
-        # 多行值、变量展开（$VAR / ${VAR}）等高级 dotenv 语法。
-        # 这些场景在当前项目中不存在，保持简单即可。
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            return None
-        if stripped.startswith("export "):
-            return None  # 不覆盖 export 前缀行（与注释一致）
-        left, _, _ = stripped.partition("=")
-        parts = left.strip().split()
-        key = parts[-1] if parts else ""
-        if not key or not key.replace("_", "").isalnum():
-            return None
-        return key
 
     @staticmethod
     def _format_env_value(value: str) -> str:

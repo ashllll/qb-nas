@@ -26,7 +26,7 @@ from magnet_harvester.context.app_context import (
     RuntimeState,
 )
 from magnet_harvester.models import MagnetItem, TaskStatus
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import DownloadTransitions
 
 HEX_A = "a" * 40
@@ -44,7 +44,7 @@ def item(hex_key: str, status: TaskStatus) -> MagnetItem:
 
 
 def build():
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     downloads = DownloadTransitions(store=store, bus=NullBus())
     return store, downloads
 

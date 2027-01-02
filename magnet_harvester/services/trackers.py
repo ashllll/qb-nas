@@ -2,7 +2,7 @@
 
 特性：
 - 网络拉取无锁执行 + Singleflight 合并并发刷新，PUT /api/trackers 毫秒级返回不阻塞
-- 失败采用 tenacity 指数退避（5m → 15m → 1h → 6h，可被 _wake 立即中断）+ 单调时钟免疫 NTP 回拨
+- 失败采用阶梯退避（5m → 15m → 1h → 6h，可被 _wake 立即中断）+ 单调时钟免疫 NTP 回拨
 - 复用共享原子写工具，自动路径落盘前复查 enabled
 - 严格校验 Tracker URL（阻断私网/环回/元数据 IP、port==0、UDP 缺端口、反斜杠与 Cc 控制字符）
 - RFC 3986 单次 unquote 精确保留 `+` 与防 `%252B` 双重解码，单磁力上限 30 条 / 4096 字节
@@ -16,16 +16,20 @@ import json
 import logging
 import time
 import unicodedata
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
-from tenacity import AsyncRetrying, retry_if_exception_type, wait_exponential
 
 from magnet_harvester.utils.atomic_io import atomic_write_text
 from magnet_harvester.utils.bg_tasks import BGTaskManager
-from magnet_harvester.utils.url_validator import URLValidationError, _validate_hostname
+from magnet_harvester.utils.url_validator import (
+    URLValidationError,
+    _is_unsafe_address,
+    _validate_hostname,
+)
 
 log = logging.getLogger(__name__)
 
@@ -39,10 +43,6 @@ MAX_TRACKERS = 200
 MAX_MAGNET_TRACKERS = 30
 MAX_MAGNET_URI_BYTES = 4096
 _FAILURE_RETRY_DELAYS = (300.0, 900.0, 3600.0, 21600.0)
-
-
-class _TrackerRefreshFailed(Exception):
-    """内部信号：触发 tenacity 失败退避重试。"""
 
 
 def _has_control_chars(value: str) -> bool:
@@ -79,10 +79,10 @@ def parse_trackers(text: str) -> list[str]:
                 continue
             host = parsed.hostname
             _validate_hostname(host, allow_fake_ip=False)
-            # 若是字面 IP，进一步确保全局公网地址（防御所有非公网网段）
+            # 若是字面 IP，进一步确保全局公网地址且非过渡/受阻网段
             try:
                 ip = ipaddress.ip_address(host.rstrip("."))
-                if not ip.is_global:
+                if not ip.is_global or _is_unsafe_address(str(ip), allow_fake_ip=False):
                     continue
             except ValueError:
                 pass
@@ -93,6 +93,12 @@ def parse_trackers(text: str) -> list[str]:
         if len(result) == MAX_TRACKERS:
             break
     return result
+
+
+@dataclass
+class _InflightRefresh:
+    task: asyncio.Task[tuple[list[str], str | None]]
+    waiters: int = 0
 
 
 class TrackerService:
@@ -109,8 +115,7 @@ class TrackerService:
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._task_manager: BGTaskManager | None = None
-        self._inflight_refresh: asyncio.Task[tuple[list[str], str | None]] | None = None
-        self._inflight_waiters = 0
+        self._inflight_refresh: _InflightRefresh | None = None
 
     def _schedule_next(self, delta_seconds: float) -> None:
         delay = max(0.0, float(delta_seconds))
@@ -258,25 +263,32 @@ class TrackerService:
         return trackers, error
 
     async def _fetch_sources_singleflight(self) -> tuple[list[str], str | None]:
-        """无锁合并并发拉取；若全部等待方均取消则取消在途网络任务。"""
-        task = self._inflight_refresh
-        if task is None or task.done():
-            task = asyncio.create_task(self._fetch_sources(), name="tracker-fetch-singleflight")
-            self._inflight_refresh = task
-        self._inflight_waiters += 1
+        """无锁合并并发拉取；每槽独立计数，全部等待方均取消时先解绑槽位再取消在途网络任务。"""
+        slot = self._inflight_refresh
+        if slot is None or slot.task.done():
+            task = BGTaskManager.spawn(
+                self._fetch_sources(),
+                task_manager=self._task_manager,
+                name="tracker-fetch-singleflight",
+            )
+            slot = _InflightRefresh(task=task)
+            self._inflight_refresh = slot
+        slot.waiters += 1
         try:
-            return await asyncio.shield(task)
+            return await asyncio.shield(slot.task)
         except asyncio.CancelledError:
-            if self._inflight_waiters <= 1 and not task.done():
-                task.cancel()
+            if slot.waiters <= 1 and not slot.task.done():
+                if self._inflight_refresh is slot:
+                    self._inflight_refresh = None
+                slot.task.cancel()
                 try:
-                    await task
-                except asyncio.CancelledError:
+                    await slot.task
+                except BaseException:
                     pass
             raise
         finally:
-            self._inflight_waiters -= 1
-            if self._inflight_refresh is task and (task.done() or self._inflight_waiters <= 0):
+            slot.waiters -= 1
+            if self._inflight_refresh is slot and (slot.task.done() or slot.waiters <= 0):
                 self._inflight_refresh = None
 
     async def refresh(self, *, auto: bool = False) -> dict:
@@ -322,36 +334,15 @@ class TrackerService:
         if self._task is None or self._task.done():
             self._task = manager.create(self._run(), name="tracker-refresh")
 
-    async def _sleep_interruptible(self, delay: float) -> None:
-        try:
-            await asyncio.wait_for(self._wake.wait(), timeout=max(0.0, delay))
-        except asyncio.TimeoutError:
-            return
-
     async def _run(self) -> None:
         while True:
             self._wake.clear()
             if self.enabled:
-                # 单调时钟计算剩余等待，彻底免疫 NTP 回拨
+                # 单调时钟计算剩余等待，彻底免疫 NTP 回拨；
+                # refresh(auto=True) 内部已按 _FAILURE_RETRY_DELAYS 推进 _due_mono。
                 delay = self._due_mono - time.monotonic()
                 if delay <= 0:
-                    retrying = AsyncRetrying(
-                        wait=wait_exponential(multiplier=300, min=300, max=21600),
-                        retry=retry_if_exception_type(_TrackerRefreshFailed),
-                        sleep=self._sleep_interruptible,
-                        reraise=False,
-                    )
-                    async for attempt in retrying:
-                        with attempt:
-                            if not self.enabled:
-                                break
-                            status = await self.refresh(auto=True)
-                            if self._consecutive_failures > 0 and not status["count"]:
-                                # 若由外部 _wake 唤醒，提前跳出退避重算
-                                if self._wake.is_set():
-                                    break
-                                raise _TrackerRefreshFailed()
-                            break
+                    await self.refresh(auto=True)
                     continue
             else:
                 delay = None
@@ -371,7 +362,7 @@ class TrackerService:
             if not part:
                 continue
             k, sep, v = part.partition("=")
-            if sep and k == "tr":
+            if sep and k.lower() == "tr":
                 existing.add(unquote(v))
 
         base, separator, fragment = magnet.partition("#")

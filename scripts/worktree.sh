@@ -55,6 +55,16 @@ if [[ "$IS_WINDOWS" == "1" ]]; then
   if command -v uv >/dev/null 2>&1; then
     (cd "$WORKTREE" && uv sync --python 3.11 --extra dev --extra browser --locked)
   fi
+  if [[ -d "$MAIN_ROOT/node_modules" && ! -e "$WORKTREE/node_modules" ]]; then
+    if command -v cygpath >/dev/null 2>&1; then
+      win_src="$(cygpath -w "$MAIN_ROOT/node_modules")"
+      win_dst="$(cygpath -w "$WORKTREE/node_modules")"
+      cmd //c mklink //J "$win_dst" "$win_src" >/dev/null 2>&1 \
+        || echo "提示：未能建立 node_modules 目录联接，请在新 worktree 运行 npm ci。" >&2
+    else
+      echo "提示：请在新 worktree 运行 npm ci 安装前端/钩子依赖。" >&2
+    fi
+  fi
 else
   link_if_present() {
     local src="$1" dst="$2"

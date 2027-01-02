@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.bus import NullBus
 from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.transitions import DownloadTransitions
@@ -53,13 +52,13 @@ def _reconcile(store, transitions, snapshot, removed_hashes):
         yield t_item, torrent, was_removed
 
 
-def test_qbit_sync_marks_downloaded_item_as_success():
+async def test_qbit_sync_marks_downloaded_item_as_success():
     """When the download center reports a torrent as 'completed', the item should be marked success."""
     store = InMemoryItemStore()
     bus = NullBus()
-    transitions = DownloadTransitions(store=AsyncItemStore(store), bus=bus)
+    transitions = DownloadTransitions(store=store, bus=bus)
 
-    store.add(
+    await store.add(
         MagnetItem(
             hash="SYNCTEST001",
             name="Sync.Test",
@@ -81,31 +80,24 @@ def test_qbit_sync_marks_downloaded_item_as_success():
         }
     }
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(
-            transitions.reconcile_snapshot(
-                "SYNCTEST001",
-                store.get("SYNCTEST001"),
-                snapshot.get("synctest001"),
-            )
-        )
-    finally:
-        loop.close()
+    await transitions.reconcile_snapshot(
+        "SYNCTEST001",
+        await store.get("SYNCTEST001"),
+        snapshot.get("synctest001"),
+    )
 
-    updated = store.get("SYNCTEST001")
+    updated = await store.get("SYNCTEST001")
     assert updated is not None
     assert updated.status == TaskStatus.success
 
 
-def test_qbit_sync_marks_removed_torrent_as_error():
+async def test_qbit_sync_marks_removed_torrent_as_error():
     """When a tracked torrent disappears from the download center, it should be marked as error/removed."""
     store = InMemoryItemStore()
     bus = NullBus()
-    transitions = DownloadTransitions(store=AsyncItemStore(store), bus=bus)
+    transitions = DownloadTransitions(store=store, bus=bus)
 
-    store.add(
+    await store.add(
         MagnetItem(
             hash="REMOVED001",
             name="Removed.Torrent",
@@ -117,21 +109,14 @@ def test_qbit_sync_marks_removed_torrent_as_error():
         )
     )
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(
-            transitions.reconcile_snapshot(
-                "REMOVED001",
-                store.get("REMOVED001"),
-                None,
-                was_removed=True,
-            )
-        )
-    finally:
-        loop.close()
+    await transitions.reconcile_snapshot(
+        "REMOVED001",
+        await store.get("REMOVED001"),
+        None,
+        was_removed=True,
+    )
 
-    updated = store.get("REMOVED001")
+    updated = await store.get("REMOVED001")
     assert updated is not None
     assert updated.status == TaskStatus.error
     assert updated.error_msg is not None

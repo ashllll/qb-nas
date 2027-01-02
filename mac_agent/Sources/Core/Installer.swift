@@ -46,9 +46,6 @@ public enum Installer {
             attributes: [.posixPermissions: 0o700]
         )
 
-        // 升级覆盖前先摘除旧服务注册，避免签名变更触发 BTM Launch Constraint 冲突
-        LaunchAgent.unregister()
-
         let staging = paths.appsDir.appendingPathComponent(".NAS 剪贴板代理.staging-\(UUID().uuidString).app")
         defer { try? fm.removeItem(at: staging) }
         do {
@@ -57,6 +54,12 @@ public enum Installer {
             throw InstallError.copyFailed(error.localizedDescription)
         }
 
+        // 拷贝成功后、覆盖前再摘除旧服务注册，避免拷贝失败把原有登录项拆掉；
+        // 若替换阶段抛错且旧 .app 仍在原地，则尽力恢复原有登录项注册。
+        let shouldRestoreRegistration = fm.fileExists(atPath: target.path)
+            && (LaunchAgent.isEnabled || LaunchAgent.requiresApproval)
+        LaunchAgent.unregister()
+
         do {
             if fm.fileExists(atPath: target.path) {
                 _ = try fm.replaceItemAt(target, withItemAt: staging)
@@ -64,16 +67,38 @@ public enum Installer {
                 try fm.moveItem(at: staging, to: target)
             }
         } catch {
+            if shouldRestoreRegistration, fm.fileExists(atPath: target.path) {
+                _ = try? LaunchAgent.register()
+            }
             throw InstallError.replaceFailed(error.localizedDescription)
         }
     }
 
-    /// 纯 Foundation 卸载核心：注销登录项、清理遗留 plist、删除支持目录与钥匙串 Key。
-    /// 调用方（Sources/App）在退出前负责将 currentBundle 移入废纸篓。
-    public static func uninstallCore(paths: LaunchAgent.Paths = Installer.paths) {
-        Keychain.delete()
-        LaunchAgent.unregister()
+    /// 清理代理在 UserDefaults 中保存的偏好键（不碰钥匙串与登录项，便于单测复用）。
+    public static func clearUserDefaults(_ defaults: UserDefaults = .standard) {
+        for key in ["baseURL", "paused", "didPromptKey"] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// 纯 Foundation 卸载核心：先清理钥匙串、偏好设置、遗留 plist 与支持目录，最后按需注销登录项。
+    /// 若由 launchd 托管的 UI 进程执行卸载，应传 `unregisterLaunchAgent: false`，
+    /// 待 `NSWorkspace.shared.recycle` 完成后再最后调用 `LaunchAgent.unregister()`，
+    /// 避免提前注销触发 launchd 发送 SIGTERM 中断后续清理与移入废纸篓。
+    public static func uninstallCore(
+        paths: LaunchAgent.Paths = Installer.paths,
+        defaults: UserDefaults = .standard,
+        unregisterLaunchAgent: Bool = true,
+        deleteKeychain: Bool = true
+    ) {
+        if deleteKeychain {
+            Keychain.delete()
+        }
+        clearUserDefaults(defaults)
         LaunchAgent.cleanupLegacyUserPlist(paths: paths)
         try? FileManager.default.removeItem(at: paths.supportDir)
+        if unregisterLaunchAgent {
+            LaunchAgent.unregister()
+        }
     }
 }

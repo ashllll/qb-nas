@@ -13,7 +13,6 @@ from magnet_harvester.services.observability import ObservabilitySnapshot
 from magnet_harvester.services.qbit_sync import QBitSyncLoop
 from magnet_harvester.store import (
     _SYNC_PAGE_SQL,
-    AsyncItemStore,
     InMemoryItemStore,
     SQLiteItemStore,
     StoreStats,
@@ -55,7 +54,8 @@ def _seed_10k(db_path):
 
 def test_sqlite_has_query_indexes_and_sync_query_avoids_sort(tmp_path):
     db_path = tmp_path / "indexes.db"
-    SQLiteItemStore(db_path)
+    store = SQLiteItemStore(db_path)
+    asyncio.run(store.ensure_schema())
 
     with sqlite3.connect(db_path) as db:
         indexes = {row[1] for row in db.execute("PRAGMA index_list('magnet_items')")}
@@ -81,7 +81,8 @@ def test_sqlite_has_query_indexes_and_sync_query_avoids_sort(tmp_path):
 
 def test_sync_query_plan_stays_indexed_at_10k(tmp_path):
     db_path = tmp_path / "ten-thousand.db"
-    SQLiteItemStore(db_path)
+    store = SQLiteItemStore(db_path)
+    asyncio.run(store.ensure_schema())
     _seed_10k(db_path)
 
     with sqlite3.connect(db_path) as db:
@@ -97,17 +98,17 @@ def test_sync_query_plan_stays_indexed_at_10k(tmp_path):
     assert "SCAN magnet_items" not in plan
 
 
-def test_list_for_sync_pages_cover_tail_without_reordering(tmp_path):
+async def test_list_for_sync_pages_cover_tail_without_reordering(tmp_path):
     store_factories = [InMemoryItemStore, lambda: SQLiteItemStore(tmp_path / "pages.db")]
     for factory in store_factories:
         store = factory()
         for hash_key in ("AAAA", "BBBB", "CCCC", "DDDD", "EEEE"):
-            store.add(_item(hash_key))
+            await store.add(_item(hash_key))
 
-        first = store.list_for_sync(limit=2)
-        second = store.list_for_sync(after_hash=first[-1].hash, limit=2)
-        third = store.list_for_sync(after_hash=second[-1].hash, limit=2)
-        exhausted = store.list_for_sync(after_hash=third[-1].hash, limit=2)
+        first = await store.list_for_sync(limit=2)
+        second = await store.list_for_sync(after_hash=first[-1].hash, limit=2)
+        third = await store.list_for_sync(after_hash=second[-1].hash, limit=2)
+        exhausted = await store.list_for_sync(after_hash=third[-1].hash, limit=2)
 
         assert [item.hash for item in first] == ["AAAA", "BBBB"]
         assert [item.hash for item in second] == ["CCCC", "DDDD"]
@@ -115,18 +116,18 @@ def test_list_for_sync_pages_cover_tail_without_reordering(tmp_path):
         assert exhausted == []
 
 
-def test_list_for_sync_only_returns_active_statuses(tmp_path):
+async def test_list_for_sync_only_returns_active_statuses(tmp_path):
     store_factories = [InMemoryItemStore, lambda: SQLiteItemStore(tmp_path / "active.db")]
     for factory in store_factories:
         store = factory()
-        store.add(_item("ACTIVE", status=TaskStatus.downloading))
-        store.add(_item("PENDING", status=TaskStatus.pending))
-        store.add(_item("DONE", status=TaskStatus.success))
-        assert [item.hash for item in store.list_for_sync()] == ["ACTIVE"]
-        assert store.list_for_sync(limit=0) == []
+        await store.add(_item("ACTIVE", status=TaskStatus.downloading))
+        await store.add(_item("PENDING", status=TaskStatus.pending))
+        await store.add(_item("DONE", status=TaskStatus.success))
+        assert [item.hash for item in await store.list_for_sync()] == ["ACTIVE"]
+        assert await store.list_for_sync(limit=0) == []
 
 
-def test_sync_loop_cursor_reaches_tail_over_three_rounds(monkeypatch):
+async def test_sync_loop_cursor_reaches_tail_over_three_rounds(monkeypatch):
     class FakeQbit:
         def __init__(self, snapshot):
             self.snapshot = snapshot
@@ -140,27 +141,26 @@ def test_sync_loop_cursor_reaches_tail_over_three_rounds(monkeypatch):
     store = InMemoryItemStore()
     hashes = ["H1", "H2", "H3", "H4", "H5"]
     for hash_key in hashes:
-        store.add(_item(hash_key))
+        await store.add(_item(hash_key))
     snapshot = {hash_key.lower(): {"state": "downloading", "progress": 0.25} for hash_key in hashes}
 
     monkeypatch.setattr(qbit_sync, "_SYNC_PAGE_SIZE", 2)
     loop = QBitSyncLoop(
         qbit_client=FakeQbit(snapshot),
-        store=AsyncItemStore(store),
+        store=store,
         bus=MessageBus(),
     )
 
-    async def run_rounds():
-        for _ in range(3):
-            await loop._sync_round(loop._qbit, loop._store)
-
-    asyncio.run(run_rounds())
+    for _ in range(3):
+        await loop._sync_round(loop._qbit, loop._store)
 
     assert loop._sync_cursor is None
-    assert [store.get(hash_key).status for hash_key in hashes] == [TaskStatus.downloading] * 5
+    assert [(await store.get(hash_key)).status for hash_key in hashes] == [
+        TaskStatus.downloading
+    ] * 5
 
 
-def test_removed_tail_item_survives_between_pages(monkeypatch):
+async def test_removed_tail_item_survives_between_pages(monkeypatch):
     class PollingQbit:
         def __init__(self, rounds):
             self.rounds = list(rounds)
@@ -184,88 +184,88 @@ def test_removed_tail_item_survives_between_pages(monkeypatch):
 
     store = InMemoryItemStore()
     for hash_key in hashes:
-        store.add(_item(hash_key))
+        await store.add(_item(hash_key))
 
     monkeypatch.setattr(qbit_sync, "_SYNC_PAGE_SIZE", 2)
-    loop = QBitSyncLoop(qbit_client=qbit, store=AsyncItemStore(store), bus=MessageBus())
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=MessageBus())
 
-    async def run_rounds():
-        for _ in range(3):
-            await loop._sync_round(loop._qbit, loop._store)
+    for _ in range(3):
+        await loop._sync_round(loop._qbit, loop._store)
 
-    asyncio.run(run_rounds())
-
-    assert store.get("H3").status == TaskStatus.error
-    assert store.get("H4").status == TaskStatus.downloading
+    assert (await store.get("H3")).status == TaskStatus.error
+    assert (await store.get("H4")).status == TaskStatus.downloading
     assert loop._removed_pending == set()
 
 
-def test_get_many_uses_one_connection_and_ignores_missing(tmp_path):
+async def test_get_many_uses_one_connection_and_ignores_missing(tmp_path):
     store = SQLiteItemStore(tmp_path / "many.db")
     for hash_key in ("AAAA", "BBBB", "CCCC"):
-        store.add(_item(hash_key))
+        await store.add(_item(hash_key))
 
     calls = []
-    original = store._db.sync_read_tx
+    original = store._db.read_tx
 
     def counting_tx():
         calls.append(1)
         return original()
 
-    store._db.sync_read_tx = counting_tx
-    found = store.get_many(["AAAA", "BBBB", "MISSING"])
+    store._db.read_tx = counting_tx
+    found = await store.get_many(["AAAA", "BBBB", "MISSING"])
     assert set(found) == {"AAAA", "BBBB"}
     assert len(calls) == 1
-    assert store.get_many([]) == {}
+    assert await store.get_many([]) == {}
 
 
-def test_update_returns_written_item_without_second_read(tmp_path):
+async def test_update_returns_written_item_without_second_read(tmp_path):
     store = SQLiteItemStore(tmp_path / "update.db")
-    store.add(_item("AAAA"))
+    await store.add(_item("AAAA"))
 
     calls = []
-    original = store._db.sync_write_tx
+    original = store._db.write_tx
 
     def counting_tx():
         calls.append(1)
         return original()
 
-    store._db.sync_write_tx = counting_tx
-    updated = store.update("AAAA", category="电影")
+    store._db.write_tx = counting_tx
+    updated = await store.update("AAAA", category="电影")
     assert updated is not None and updated.category == "电影"
     assert len(calls) == 1
 
-    stored = store.get("AAAA")
+    stored = await store.get("AAAA")
     assert stored is not None and stored.updated_at == updated.updated_at
 
 
-def test_update_if_status_returns_item_and_rejects_mismatch():
+async def test_update_if_status_returns_item_and_rejects_mismatch():
     for store in (InMemoryItemStore(),):
-        store.add(_item("AAAA", status=TaskStatus.pending))
-        updated = store.update_if_status(
+        await store.add(_item("AAAA", status=TaskStatus.pending))
+        updated = await store.update_if_status(
             "AAAA", {TaskStatus.pending}, status=TaskStatus.classifying
         )
         assert updated is not None and updated.status == TaskStatus.classifying
-        assert store.update_if_status("AAAA", {TaskStatus.pending}, status=TaskStatus.error) is None
+        assert (
+            await store.update_if_status("AAAA", {TaskStatus.pending}, status=TaskStatus.error)
+            is None
+        )
 
 
-def test_list_sort_is_case_insensitive_across_adapters(tmp_path):
+async def test_list_sort_is_case_insensitive_across_adapters(tmp_path):
     store_factories = [InMemoryItemStore, lambda: SQLiteItemStore(tmp_path / "sort.db")]
     for factory in store_factories:
         store = factory()
         for hash_key, name in (("AAAA", "beta"), ("BBBB", "Alpha"), ("CCCC", "gamma")):
-            store.add(_item(hash_key, name=name))
-        assert [item.name for item in store.list(limit=10)] == ["Alpha", "beta", "gamma"]
-        _, page = store.count_and_page(limit=10)
+            await store.add(_item(hash_key, name=name))
+        assert [item.name for item in await store.list(limit=10)] == ["Alpha", "beta", "gamma"]
+        _, page, _, _ = await store.query_items_page(limit=10, order="name")
         assert [item.name for item in page] == ["Alpha", "beta", "gamma"]
 
 
-def test_stats_total_does_not_need_a_separate_count(tmp_path):
+async def test_stats_total_does_not_need_a_separate_count(tmp_path):
     store = SQLiteItemStore(tmp_path / "stats.db")
-    store.add(_item("AAAA", status=TaskStatus.downloading))
-    store.add(_item("BBBB", status=TaskStatus.success))
-    stats = store.stats()
-    assert stats.total == 2 == store.count
+    await store.add(_item("AAAA", status=TaskStatus.downloading))
+    await store.add(_item("BBBB", status=TaskStatus.success))
+    stats = await store.stats()
+    assert stats.total == 2 == await store.count()
     assert stats.total == sum(stats.by_status.values())
 
 

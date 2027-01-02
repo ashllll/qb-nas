@@ -14,7 +14,7 @@ import magnet_harvester.api.websocket as wsmod
 from magnet_harvester.api.websocket import WSBroadcaster
 from magnet_harvester.bus import Event, EventType, MessageBus
 from magnet_harvester.models import MagnetItem
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 
 
 class RecordingWebSocket:
@@ -117,17 +117,19 @@ async def test_initial_queue_is_bounded(monkeypatch):
 async def test_large_initial_snapshot_is_fast_and_converges():
     """默认 init_max_items=500 截断保护；显式 init_max_items=None 时 2000 条快照分页 <3s 收敛。"""
     backend = InMemoryItemStore()
-    for index in range(2000):
-        backend.add(
+    await backend.add_many(
+        [
             MagnetItem(
                 hash=f"SNAP-{index:04d}",
                 name=f"Item {index}",
                 magnet=f"magnet:?xt=urn:btih:SNAP-{index:04d}",
             )
-        )
+            for index in range(2000)
+        ]
+    )
 
     # 1) 默认收窄上限 500：首屏快、有界、显式回报 truncated=True + total=2000
-    capped_broadcaster = WSBroadcaster(MagicMock(), store=AsyncItemStore(backend))
+    capped_broadcaster = WSBroadcaster(MagicMock(), store=backend)
     ws_capped = RecordingWebSocket()
     await capped_broadcaster.send_init_from_store(ws_capped)
     capped_msgs = [json.loads(data) for data in ws_capped.sent]
@@ -141,7 +143,7 @@ async def test_large_initial_snapshot_is_fast_and_converges():
     assert capped_msgs[-1]["total"] == 2000
 
     # 2) 显式无上限（init_max_items=None）：完整 4 页发送并在 <3s 收敛
-    broadcaster = WSBroadcaster(MagicMock(), store=AsyncItemStore(backend), init_max_items=None)
+    broadcaster = WSBroadcaster(MagicMock(), store=backend, init_max_items=None)
     ws = RecordingWebSocket()
 
     started = time.monotonic()

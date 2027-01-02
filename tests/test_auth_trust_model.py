@@ -291,7 +291,7 @@ def test_cross_origin_write_is_rejected_even_in_strict_mode(monkeypatch):
 def test_config_read_requires_key_in_strict_mode(monkeypatch):
     """strict 下配置读也要 key：地址/用户名属于内部拓扑，不能裸给未授权请求。"""
     app, _ = _app(monkeypatch, mode="strict")
-    monkeypatch.setattr(settings, "ARIA2_RPC_URL", "http://192.168.20.193:6800/jsonrpc")
+    monkeypatch.setattr(settings, "ARIA2_RPC_URL", "http://192.0.2.10:6800/jsonrpc")
     monkeypatch.setattr(settings, "ARIA2_SAVE_PATH", "")
     monkeypatch.setattr(settings, "ARIA2_SECRET", "super-secret-pass")
     with asgi_client(app) as client:
@@ -304,14 +304,14 @@ def test_config_read_requires_key_in_strict_mode(monkeypatch):
 def test_config_read_is_open_in_trusted_mode_and_hides_password(monkeypatch):
     """trusted 局域网里页面没有 key，仍要看见真实地址；密钥只答是否已配置。"""
     app, _ = _app(monkeypatch, mode="trusted")
-    monkeypatch.setattr(settings, "ARIA2_RPC_URL", "http://192.168.20.193:6800/jsonrpc")
+    monkeypatch.setattr(settings, "ARIA2_RPC_URL", "http://192.0.2.10:6800/jsonrpc")
     monkeypatch.setattr(settings, "ARIA2_SAVE_PATH", "")
     monkeypatch.setattr(settings, "ARIA2_SECRET", "super-secret-pass")
     with asgi_client(app) as client:
         resp = client.get("/api/config")
     assert resp.status_code == 200
     assert resp.json() == {
-        "aria2_rpc_url": "http://192.168.20.193:6800/jsonrpc",
+        "aria2_rpc_url": "http://192.0.2.10:6800/jsonrpc",
         "aria2_save_path": "",
         "aria2_secret_configured": True,
     }

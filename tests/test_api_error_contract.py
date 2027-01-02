@@ -139,3 +139,24 @@ def test_unhandled_exception_returns_id_without_leaking_details(caplog):
     assert error_id in body["hint"]
     assert error_id in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+def test_redact_masks_authorization_bearer_and_aria2_token():
+    """BE-6: Authorization: Bearer/Basic 及 aria2 token: 真实凭证部分被脱敏，不漏明文。"""
+    from magnet_harvester.api.error_contract import redact
+
+    bearer = redact("Authorization: Bearer super_secret_123")
+    assert "super_secret_123" not in bearer
+    assert bearer == "Authorization: Bearer ***"
+
+    basic = redact("authorization=Basic dXNlcjpwYXNz")
+    assert "dXNlcjpwYXNz" not in basic
+    assert basic == "authorization=Basic ***"
+
+    raw = redact("Authorization: raw_token_xyz")
+    assert "raw_token_xyz" not in raw
+    assert raw == "Authorization: ***"
+
+    aria2 = redact("rpc failed with token:my_aria2_secret]")
+    assert "my_aria2_secret" not in aria2
+    assert "token:***" in aria2

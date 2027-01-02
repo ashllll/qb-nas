@@ -1,0 +1,26 @@
+{
+  "rules": [
+    {
+      "id": "NAS_TEST_PREFIX",
+      "severity": "P1",
+      "extensions": [
+        ".sh",
+        ".command"
+      ],
+      "pattern": "--test\\)\\s*(?:[^#\\n;]+;\\s*)*PREFIX=\\S*QB_NAS_PREFIX",
+      "message": "Test mode must not reuse the production directory.",
+      "fix_hint": "Select the test sibling with test-prefix after parsing options."
+    },
+    {
+      "id": "NAS_SHARED_STAGE",
+      "severity": "P1",
+      "extensions": [
+        ".sh",
+        ".command"
+      ],
+      "pattern": "(?:\\brsync\\b|\\brm\\s+-[^\\s]*r|\\bmkdir\\b).*[/]qb-nas-bootstrap(?:[/\\s\"']|$)",
+      "message": "A fixed upload directory can overwrite an earlier transfer.",
+      "fix_hint": "Create one private temporary directory per upload and clean only that directory."
+    }
+  ]
+}

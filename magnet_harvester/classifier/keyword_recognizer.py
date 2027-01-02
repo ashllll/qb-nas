@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -125,23 +126,42 @@ class KeywordCategoryRecognizer:
 
     def __init__(self, rules_file: Path = KEYWORD_FILE):
         self._rules_file = rules_file
+        self._lock = threading.RLock()
         self._keywords: List[Dict[str, str]] = []
         self._patterns: List[tuple[re.Pattern, Dict[str, str]]] = []
         self._reset()
 
-    def _reset(self) -> bool:
+    def prepare_reload(
+        self,
+    ) -> Optional[tuple[List[Dict[str, str]], List[tuple[re.Pattern, Dict[str, str]]]]]:
         keywords = _load_keywords(self._rules_file)
         if keywords is None:
+            return None
+        patterns = _compile_keyword_patterns(keywords)
+        return keywords, patterns
+
+    def commit_reload(
+        self, snapshot: tuple[List[Dict[str, str]], List[tuple[re.Pattern, Dict[str, str]]]]
+    ) -> None:
+        keywords, patterns = snapshot
+        with self._lock:
+            self._keywords = keywords
+            self._patterns = patterns
+
+    def _reset(self) -> bool:
+        snapshot = self.prepare_reload()
+        if snapshot is None:
             return False
-        self._keywords = keywords
-        self._patterns = _compile_keyword_patterns(keywords)
+        self.commit_reload(snapshot)
         return True
 
     def recognize(self, name: str) -> Optional[Dict[str, str]]:
         if not isinstance(name, str):
             return None
         safe_name = clip_name(name)
-        for pattern, rule in self._patterns:
+        with self._lock:
+            patterns = self._patterns
+        for pattern, rule in patterns:
             if pattern.search(safe_name):
                 return _rule_result(rule)
         return None
@@ -155,6 +175,7 @@ class KeywordCategoryRecognizer:
         validated = _validate_keyword_entries(keywords) or []
         instance = cls.__new__(cls)
         instance._rules_file = KEYWORD_FILE
+        instance._lock = threading.RLock()
         instance._keywords = validated
         instance._patterns = _compile_keyword_patterns(validated)
         return instance

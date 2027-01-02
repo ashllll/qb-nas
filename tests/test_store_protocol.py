@@ -38,146 +38,133 @@ def test_async_protocol_rejects_runtime_member_name_checks():
 # ── 行为测试（在协议上运行，任何实现都应通过） ──
 
 
-def run_store_tests(store_factory):
+async def run_store_tests(store_factory):
     """针对 ItemStore 协议的通用测试套件"""
     store = store_factory()
 
     # add + get
     item = make_item("AAAA")
-    assert store.add(item) is True
-    assert store.get("AAAA") is not None
-    assert store.get("AAAA").hash == "AAAA"
+    assert await store.add(item) is True
+    assert await store.get("AAAA") is not None
+    assert (await store.get("AAAA")).hash == "AAAA"
 
     # dedup
-    assert store.add(item) is False
+    assert await store.add(item) is False
 
     # update 返回写入后的最新条目
-    updated = store.update("AAAA", category="电影")
+    updated = await store.update("AAAA", category="电影")
     assert updated is not None and updated.category == "电影"
-    assert store.get("AAAA").category == "电影"
+    assert (await store.get("AAAA")).category == "电影"
 
     # update non-existent
-    assert store.update("ZZZZ", category="其他") is None
+    assert await store.update("ZZZZ", category="其他") is None
 
     # remove
     item2 = make_item("BBBB")
-    store.add(item2)
-    assert store.remove("BBBB") is True
-    assert store.get("BBBB") is None
+    await store.add(item2)
+    assert await store.remove("BBBB") is True
+    assert await store.get("BBBB") is None
 
     # remove non-existent
-    assert store.remove("ZZZZ") is False
+    assert await store.remove("ZZZZ") is False
 
     # count
-    assert store.count == 1  # only AAAA remains
+    assert await store.count() == 1  # only AAAA remains
 
     # search
     item3 = make_item("CCCC", name="Avengers Movie")
-    store.add(item3)
-    results = store.search("avengers")
+    await store.add(item3)
+    results = await store.search("avengers")
     assert len(results) == 1
 
     # list by category
-    assert store.update("CCCC", category="电影") is not None
-    results = store.list(category="电影")
+    assert await store.update("CCCC", category="电影") is not None
+    results = await store.list(category="电影")
     assert len(results) >= 1
 
     # list by status
-    results = store.list(status="pending")
+    results = await store.list(status="pending")
     assert len(results) >= 1
 
-    # get_pending (has category but status=pending)
-    pending = store.get_pending()
-    assert len(pending) >= 1
-
-    # get_hashes_by_prefix
-    hashes = store.get_hashes_by_prefix("AA")
-    assert "AAAA" in hashes
-
     # stats
-    stats = store.stats()
+    stats = await store.stats()
     assert stats.total >= 1
     assert isinstance(stats, StoreStats)
 
     # clear
-    store.clear()
-    assert store.count == 0
-
-    print(f"  All protocol tests passed for {type(store_factory()).__name__}")
+    await store.clear()
+    assert await store.count() == 0
 
 
-def test_inmemory_behaviors():
-    run_store_tests(InMemoryItemStore)
+@pytest.mark.asyncio
+async def test_inmemory_behaviors():
+    await run_store_tests(InMemoryItemStore)
 
 
-def test_search_nonpositive_limit_is_consistent_across_adapters(tmp_path):
-    def seed(store):
-        store.add(make_item("AAAA", name="Matrix A"))
-        store.add(make_item("BBBB", name="Matrix B"))
+@pytest.mark.asyncio
+async def test_search_nonpositive_limit_is_consistent_across_adapters(tmp_path):
+    async def seed(store):
+        await store.add(make_item("AAAA", name="Matrix A"))
+        await store.add(make_item("BBBB", name="Matrix B"))
         return store
 
     stores = [
-        seed(InMemoryItemStore()),
-        seed(SQLiteItemStore(tmp_path / "search.db")),
+        await seed(InMemoryItemStore()),
+        await seed(SQLiteItemStore(tmp_path / "search.db")),
     ]
 
     for store in stores:
-        assert store.search("matrix", limit=0) == []
-        assert store.search("matrix", limit=-1) == []
+        assert await store.search("matrix", limit=0) == []
+        assert await store.search("matrix", limit=-1) == []
 
 
-def test_count_and_page_boundary_values_are_consistent_across_adapters(tmp_path):
-    def seed(store):
-        store.add(make_item("BBBB", name="Bravo"))
-        store.add(make_item("AAAA", name="Alpha"))
+@pytest.mark.asyncio
+async def test_query_items_page_boundary_values_are_consistent_across_adapters(tmp_path):
+    async def seed(store):
+        await store.add(make_item("BBBB", name="Bravo"))
+        await store.add(make_item("AAAA", name="Alpha"))
         return store
 
     stores = [
-        seed(InMemoryItemStore()),
-        seed(SQLiteItemStore(tmp_path / "page.db")),
+        await seed(InMemoryItemStore()),
+        await seed(SQLiteItemStore(tmp_path / "page.db")),
     ]
 
     for store in stores:
-        total, items = store.count_and_page(limit=0)
+        total, items, next_cur, _ = await store.query_items_page(limit=0, order="name")
         assert total == 2
         assert items == []
+        assert next_cur is None
 
-        total, items = store.count_and_page(limit=-1)
+        total, items, next_cur, _ = await store.query_items_page(limit=-1, order="name")
         assert total == 2
         assert items == []
+        assert next_cur is None
 
-        total, items = store.count_and_page(limit=1, offset=-1)
+        total, items, next_cur, _ = await store.query_items_page(limit=1, order="name")
         assert total == 2
         assert [item.name for item in items] == ["Alpha"]
+        assert next_cur is not None
 
 
-def test_list_uses_limited_top_n_selection(monkeypatch):
-    """小 limit 查询不应为了取前 N 条而全量排序。"""
-    import magnet_harvester.store as store_module
-
-    calls = []
-
-    def fake_nsmallest(limit, items, key):
-        calls.append(limit)
-        return sorted(list(items), key=key)[:limit]
-
-    monkeypatch.setattr(store_module.heapq, "nsmallest", fake_nsmallest)
-
+@pytest.mark.asyncio
+async def test_list_returns_sorted_top_n():
+    """小 limit 查询按名称大小写不敏感顺序返回前 N 条。"""
     store = InMemoryItemStore()
-    store.add(make_item("CCCC", name="Charlie"))
-    store.add(make_item("AAAA", name="Alpha"))
-    store.add(make_item("BBBB", name="Bravo"))
+    await store.add(make_item("CCCC", name="Charlie"))
+    await store.add(make_item("AAAA", name="Alpha"))
+    await store.add(make_item("BBBB", name="Bravo"))
 
-    results = store.list(limit=2)
+    results = await store.list(limit=2)
 
     assert [item.name for item in results] == ["Alpha", "Bravo"]
-    assert calls == [2]
 
 
-def test_fakestore_behaviors():
+@pytest.mark.asyncio
+async def test_fakestore_behaviors():
     from magnet_harvester.store import FakeStore
 
-    run_store_tests(FakeStore)
+    await run_store_tests(FakeStore)
 
 
 if __name__ == "__main__":

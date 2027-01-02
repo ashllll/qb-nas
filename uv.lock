@@ -765,7 +765,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
     { name = "scrapling", specifier = ">=0.4.10,<0.5" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.38" },
-    { name = "tenacity", specifier = ">=9.0" },
+    { name = "tenacity", specifier = ">=9.2.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.27" },
 ]
 provides-extras = ["browser", "dev"]

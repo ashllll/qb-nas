@@ -2,6 +2,7 @@
 Test api/routes.py — routes use AppContext dependency injection.
 """
 
+import asyncio
 import sys
 import os
 
@@ -23,7 +24,7 @@ from magnet_harvester.context.app_context import (
     QBitRuntime,
 )
 from magnet_harvester.models import MagnetItem, TaskStatus
-from magnet_harvester.store import AsyncItemStore, FakeStore
+from magnet_harvester.store import FakeStore
 from magnet_harvester.bus import NullBus
 from magnet_harvester.services.item_queries import ItemQueryExecutor
 from magnet_harvester.services.observability import ObservabilitySnapshot
@@ -90,6 +91,11 @@ class FakeBGManager:
 
     def create(self, coro, name=None):
         self.calls.append(name)
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None:
+            for local_val in list(frame.f_locals.values()):
+                if local_val is not coro and callable(getattr(local_val, "close", None)):
+                    local_val.close()
         coro.close()
         return None
 
@@ -161,20 +167,22 @@ class FakeClassifier:
 
 def _make_app():
     store = FakeStore()
-    store.add(
-        MagnetItem(
-            hash="ABCDEF1234567890",
-            name="Example.Movie.2160p",
-            magnet="magnet:?xt=urn:btih:ABCDEF1234567890",
-            category="电影",
-            status=TaskStatus.pending,
+    asyncio.run(
+        store.add(
+            MagnetItem(
+                hash="ABCDEF1234567890",
+                name="Example.Movie.2160p",
+                magnet="magnet:?xt=urn:btih:ABCDEF1234567890",
+                category="电影",
+                status=TaskStatus.pending,
+            )
         )
     )
     error_handler = ErrorHandler()
     pipeline = FakePipeline()
     bg_manager = FakeBGManager()
     stats = FakeStats()
-    async_store = AsyncItemStore(store)
+    async_store = store
     bus = NullBus()
     discovery = DiscoveryTransitions(store=async_store, bus=bus)
     classification = ClassificationTransitions(store=async_store, bus=bus)

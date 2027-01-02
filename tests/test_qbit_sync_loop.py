@@ -12,7 +12,7 @@ import pytest
 
 from magnet_harvester.bus import EventType, MessageBus
 from magnet_harvester.models import MagnetItem, TaskStatus
-from magnet_harvester.store import AsyncItemStore, FakeStore
+from magnet_harvester.store import FakeStore
 from magnet_harvester.services.qbit_sync import QBitSyncLoop, SyncBackoffPolicy, _ReconcileProgress
 from magnet_harvester.transitions import DownloadTransitions
 
@@ -91,9 +91,9 @@ class RecordingStore(FakeStore):
         super().__init__()
         self.list_calls = 0
 
-    def list_for_sync(self, *args, **kwargs):
+    async def list_for_sync(self, *args, **kwargs):
         self.list_calls += 1
-        return super().list_for_sync(*args, **kwargs)
+        return await super().list_for_sync(*args, **kwargs)
 
 
 class FakeTaskManager:
@@ -129,7 +129,7 @@ async def test_lifecycle_start_stop():
     store = FakeStore()
     bus = MessageBus()
 
-    loop = QBitSyncLoop(qbit_client=qbit, store=AsyncItemStore(store), bus=bus, poll_interval=0.05)
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.05)
 
     await loop.start()
     assert loop._task is not None
@@ -148,7 +148,7 @@ async def test_start_uses_injected_task_manager():
 
     loop = QBitSyncLoop(
         qbit_client=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
         poll_interval=0.05,
         task_manager=tasks,
@@ -174,17 +174,17 @@ async def test_sync_updates_tracked_item_status():
         magnet="magnet:?xt=urn:btih:AAAA",
         status=TaskStatus.queued,
     )
-    store.add(item)
+    await store.add(item)
 
     # qB reports it as downloading
     qbit._snapshot = {"aaaa": {"state": "downloading", "progress": 0.42}}
 
-    loop = QBitSyncLoop(qbit_client=qbit, store=AsyncItemStore(store), bus=bus, poll_interval=0.05)
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.05)
     await loop.start()
     await asyncio.sleep(0.15)  # Let one poll cycle run
     await loop.stop()
 
-    updated = store.get("AAAA")
+    updated = await store.get("AAAA")
     assert updated.status == TaskStatus.downloading
     assert updated.progress == 42.0
 
@@ -201,15 +201,15 @@ async def test_sync_maps_qbit_snapshot_without_adapter_mapper():
         magnet="magnet:?xt=urn:btih:CCCC",
         status=TaskStatus.queued,
     )
-    store.add(item)
+    await store.add(item)
     qbit._snapshot = {"cccc": {"state": "stalledDL", "progress": 0.875}}
 
-    loop = QBitSyncLoop(qbit_client=qbit, store=AsyncItemStore(store), bus=bus, poll_interval=0.05)
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.05)
     await loop.start()
     await asyncio.sleep(0.15)
     await loop.stop()
 
-    updated = store.get("CCCC")
+    updated = await store.get("CCCC")
     assert updated.status == TaskStatus.downloading
     assert updated.progress == 87.5
     assert updated.torrent_state == "stalledDL"
@@ -227,16 +227,16 @@ async def test_sync_detects_removed_torrent():
         magnet="magnet:?xt=urn:btih:BBBB",
         status=TaskStatus.downloading,
     )
-    store.add(item)
+    await store.add(item)
 
     qbit._removed = {"bbbb"}
 
-    loop = QBitSyncLoop(qbit_client=qbit, store=AsyncItemStore(store), bus=bus, poll_interval=0.05)
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.05)
     await loop.start()
     await asyncio.sleep(0.15)
     await loop.stop()
 
-    updated = store.get("BBBB")
+    updated = await store.get("BBBB")
     assert updated.status == TaskStatus.error
     assert updated.torrent_state == "removed"
 
@@ -247,13 +247,13 @@ async def test_no_tracked_items_skips_poll():
     store = FakeStore()
     bus = MessageBus()
 
-    loop = QBitSyncLoop(qbit_client=qbit, store=AsyncItemStore(store), bus=bus, poll_interval=0.05)
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.05)
     await loop.start()
     await asyncio.sleep(0.15)
     await loop.stop()
 
     # No crash, no changes to empty store
-    assert store.count == 0
+    assert await store.count() == 0
 
 
 @pytest.mark.asyncio
@@ -261,7 +261,7 @@ async def test_sync_failure_backs_off_without_scanning_store():
     qbit = FailingQbitClient()
     store = RecordingStore()
     bus = MessageBus()
-    store.add(
+    await store.add(
         MagnetItem(
             hash="WAITING",
             name="Waiting",
@@ -272,7 +272,7 @@ async def test_sync_failure_backs_off_without_scanning_store():
 
     loop = QBitSyncLoop(
         qbit_client=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
         poll_interval=0.01,
         max_failure_backoff=0.05,
@@ -359,15 +359,15 @@ async def test_sync_delegates_reconciliation_to_transitions():
         magnet="magnet:?xt=urn:btih:REMOVED",
         status=TaskStatus.downloading,
     )
-    store.add(present_item)
-    store.add(removed_item)
+    await store.add(present_item)
+    await store.add(removed_item)
 
     qbit._snapshot = {"present": {"state": "downloading", "progress": 0.42}}
     qbit._removed = {"removed"}
 
     loop = QBitSyncLoop(
         qbit_client=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
         poll_interval=0.05,
         downloads=transitions,
@@ -418,7 +418,7 @@ async def test_reconcile_progress_excludes_cancelled_inflight_item():
     progress = _ReconcileProgress()
     loop = QBitSyncLoop(
         qbit_client=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
         poll_interval=0.05,
         downloads=transitions,
@@ -439,7 +439,7 @@ async def test_sync_routine_queued_to_downloading_does_not_emit_download_result(
     qbit = FakeQbitClient()
     store = FakeStore()
     bus = RecordingBus()
-    transitions = DownloadTransitions(store=AsyncItemStore(store), bus=bus)
+    transitions = DownloadTransitions(store=store, bus=bus)
 
     item = MagnetItem(
         hash="OSC",
@@ -447,13 +447,13 @@ async def test_sync_routine_queued_to_downloading_does_not_emit_download_result(
         magnet="magnet:?xt=urn:btih:OSC",
         status=TaskStatus.queued,
     )
-    store.add(item)
+    await store.add(item)
 
     qbit._snapshot = {"osc": {"state": "downloading", "progress": 0.42}}
 
     loop = QBitSyncLoop(
         qbit_client=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
         poll_interval=0.05,
         downloads=transitions,
@@ -462,7 +462,7 @@ async def test_sync_routine_queued_to_downloading_does_not_emit_download_result(
     await asyncio.sleep(0.15)
     await loop.stop()
 
-    updated = store.get("OSC")
+    updated = await store.get("OSC")
     assert updated.status == TaskStatus.downloading
     assert updated.progress == 42.0
     assert any(e.type == EventType.STORE_CHANGED for e in bus.events)
@@ -474,7 +474,7 @@ async def test_sync_removed_torrent_emits_store_changed_and_download_result():
     qbit = FakeQbitClient()
     store = FakeStore()
     bus = RecordingBus()
-    transitions = DownloadTransitions(store=AsyncItemStore(store), bus=bus)
+    transitions = DownloadTransitions(store=store, bus=bus)
 
     item = MagnetItem(
         hash="GONE",
@@ -482,13 +482,13 @@ async def test_sync_removed_torrent_emits_store_changed_and_download_result():
         magnet="magnet:?xt=urn:btih:GONE",
         status=TaskStatus.downloading,
     )
-    store.add(item)
+    await store.add(item)
 
     qbit._removed = {"gone"}
 
     loop = QBitSyncLoop(
         qbit_client=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=bus,
         poll_interval=0.05,
         downloads=transitions,
@@ -497,7 +497,7 @@ async def test_sync_removed_torrent_emits_store_changed_and_download_result():
     await asyncio.sleep(0.15)
     await loop.stop()
 
-    updated = store.get("GONE")
+    updated = await store.get("GONE")
     assert updated.status == TaskStatus.error
     assert updated.torrent_state == "removed"
     assert any(e.type == EventType.STORE_CHANGED for e in bus.events)
@@ -511,7 +511,7 @@ async def test_concurrent_start_creates_only_one_task():
     store = FakeStore()
     bus = MessageBus()
 
-    loop = QBitSyncLoop(qbit_client=qbit, store=AsyncItemStore(store), bus=bus, poll_interval=0.05)
+    loop = QBitSyncLoop(qbit_client=qbit, store=store, bus=bus, poll_interval=0.05)
 
     # 并发发起多个 start()
     await asyncio.gather(loop.start(), loop.start(), loop.start())
@@ -549,7 +549,7 @@ async def test_sync_loop_survives_store_error_and_keeps_polling():
     """一轮取库失败不能让同步循环永久停摆（循环死了不会自己重启）。"""
     store = FlakyListStore()
     hash_key = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
-    store.add(
+    await store.add(
         MagnetItem(
             hash=hash_key,
             name="x",
@@ -562,7 +562,7 @@ async def test_sync_loop_survives_store_error_and_keeps_polling():
     qbit._snapshot = {hash_key.lower(): {"state": "uploading", "progress": 1.0}}
     loop = QBitSyncLoop(
         qbit_client=qbit,
-        store=AsyncItemStore(store),
+        store=store,
         bus=MessageBus(),
         poll_interval=0.01,
     )
@@ -570,10 +570,10 @@ async def test_sync_loop_survives_store_error_and_keeps_polling():
     await loop.start()
     try:
         for _ in range(100):
-            if store.get(hash_key).status == TaskStatus.success:
+            if (await store.get(hash_key)).status == TaskStatus.success:
                 break
             await asyncio.sleep(0.01)
         assert loop._task is not None and not loop._task.done(), "同步循环不能因为一轮异常就退出"
-        assert store.get(hash_key).status == TaskStatus.success, "下一轮应继续对账"
+        assert (await store.get(hash_key)).status == TaskStatus.success, "下一轮应继续对账"
     finally:
         await loop.stop()

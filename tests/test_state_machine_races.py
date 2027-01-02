@@ -12,7 +12,7 @@ import pytest
 from magnet_harvester.bus import MessageBus
 from magnet_harvester.models import MagnetItem, TaskStatus
 from magnet_harvester.pipeline import HarvestPipeline
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DownloadTransitions
 
 HASH = "A" * 40
@@ -28,8 +28,8 @@ def build_item(status: TaskStatus, name: str = "item") -> MagnetItem:
 
 
 async def _setup(status: TaskStatus):
-    store = AsyncItemStore(InMemoryItemStore())
-    store._backend.add(build_item(status))
+    store = InMemoryItemStore()
+    await store.add(build_item(status))
     bus = MessageBus()
     return store, ClassificationTransitions(store=store, bus=bus)
 
@@ -151,8 +151,8 @@ class FakeQbit:
 
 @pytest.mark.asyncio
 async def test_reclassify_skips_paused_items():
-    store = AsyncItemStore(InMemoryItemStore())
-    store._backend.add(build_item(TaskStatus.paused))
+    store = InMemoryItemStore()
+    await store.add(build_item(TaskStatus.paused))
     classifier = FakeClassifier()
     classification = FakeClassification()
     pipeline = HarvestPipeline(
@@ -176,8 +176,8 @@ async def test_reclassify_skips_paused_items():
 
 
 async def _download_setup(status: TaskStatus):
-    store = AsyncItemStore(InMemoryItemStore())
-    store._backend.add(build_item(status))
+    store = InMemoryItemStore()
+    await store.add(build_item(status))
     bus = MessageBus()
     events: list = []
 

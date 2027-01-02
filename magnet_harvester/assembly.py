@@ -44,7 +44,7 @@ from magnet_harvester.services.qbit_sync import QBitSyncLoop
 from magnet_harvester.services.site_auth import SiteAuth
 from magnet_harvester.services.stats import SystemStats
 from magnet_harvester.services.user_actions import UserActionExecutor
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore, SQLiteItemStore
+from magnet_harvester.store import InMemoryItemStore, SQLiteItemStore
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 
 log = logging.getLogger(__name__)
@@ -132,6 +132,13 @@ class AppRuntime:
         except Exception as e:
             log.error("qbit 关闭失败: %s", e)
 
+        store_close = getattr(self.ctx.core.store, "close", None)
+        if callable(store_close):
+            try:
+                await store_close()
+            except Exception as e:
+                log.error("store 关闭失败: %s", e)
+
         if self.ctx.runtime.db is not None:
             try:
                 await self.ctx.runtime.db.dispose()
@@ -149,16 +156,13 @@ class AppRuntime:
 def _build_store(db: SQLiteDatabase | None = None):
     """Create the ItemStore backend based on configuration."""
     if settings.STORE_BACKEND == "sqlite":
-        backend = SQLiteItemStore(db_path=settings.STORE_DB_PATH, db=db)
+        store = SQLiteItemStore(db_path=settings.STORE_DB_PATH, db=db)
         log.info("使用 SQLite 持久化存储: %s", settings.STORE_DB_PATH)
-    elif settings.STORE_BACKEND == "memory":
-        backend = InMemoryItemStore()
+        return store
+    if settings.STORE_BACKEND == "memory":
         log.info("使用内存存储")
-    else:
-        raise ValueError(
-            f"STORE_BACKEND={settings.STORE_BACKEND!r} 无效，只支持 'sqlite' 或 'memory'"
-        )
-    return AsyncItemStore(backend)
+        return InMemoryItemStore()
+    raise ValueError(f"STORE_BACKEND={settings.STORE_BACKEND!r} 无效，只支持 'sqlite' 或 'memory'")
 
 
 def _build_job_store(db: SQLiteDatabase | None = None) -> JobStore:
@@ -167,11 +171,7 @@ def _build_job_store(db: SQLiteDatabase | None = None) -> JobStore:
 
 
 def _build_qbit_client(db: SQLiteDatabase | None = None):
-    try:
-        params = inspect.signature(Aria2BridgeClient).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "db" in params:
+    if db is not None and "db" in inspect.signature(Aria2BridgeClient).parameters:
         return Aria2BridgeClient(config=settings.aria2, db=db)
     return Aria2BridgeClient(config=settings.aria2)
 
@@ -232,14 +232,8 @@ def _build_services(
     qbit_probe=None,
 ):
     """Application services: observability, actions, sync, ingest."""
-    try:
-        ws_params = inspect.signature(WSBroadcaster).parameters
-    except (TypeError, ValueError):
-        ws_params = {}
-    if "task_manager" in ws_params:
-        broadcaster = WSBroadcaster(bus=bus, store=store, task_manager=bg_manager)
-    else:
-        broadcaster = WSBroadcaster(bus=bus, store=store)
+    # WSBroadcaster 拥有独立的内部任务管理器，使业务 bg_manager 先排空时不会提前掐断 ws-sender
+    broadcaster = WSBroadcaster(bus=bus, store=store)
     observability = ObservabilitySnapshot(
         store=store,
         qbit=qbit,

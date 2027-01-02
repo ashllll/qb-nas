@@ -15,7 +15,7 @@ from magnet_harvester.bus import MessageBus
 from magnet_harvester.classifier.local_classifier import LocalClassifier
 from magnet_harvester.jobs import CrawlJob, JobStatus, JobStore
 from magnet_harvester.services.ingest import IngestService
-from magnet_harvester.store import AsyncItemStore, InMemoryItemStore
+from magnet_harvester.store import InMemoryItemStore
 from magnet_harvester.transitions import ClassificationTransitions, DiscoveryTransitions
 from magnet_harvester.utils.bg_tasks import BGTaskManager
 
@@ -30,7 +30,7 @@ class NoopCrawler:
 
 
 def build(tmp_path):
-    store = AsyncItemStore(InMemoryItemStore())
+    store = InMemoryItemStore()
     bus = MessageBus()
     jobs = JobStore(tmp_path / "jobs.db")
     service = IngestService(
@@ -49,15 +49,15 @@ def build(tmp_path):
 @pytest.mark.asyncio
 async def test_running_entry_is_cleared_when_job_update_fails(tmp_path):
     service, jobs = build(tmp_path)
-    job = jobs.create(CrawlJob(job_id="job-1", url=URL))
+    job = await jobs.create(CrawlJob(job_id="job-1", url=URL))
     assert job.status == JobStatus.queued
 
     original_update = jobs.update
 
-    def failing_update(job_id, **fields):
+    async def failing_update(job_id, **fields):
         if fields.get("status") == JobStatus.running:
             raise RuntimeError("database is locked")
-        return original_update(job_id, **fields)
+        return await original_update(job_id, **fields)
 
     jobs.update = failing_update  # type: ignore[method-assign]
     assert service.start_job("job-1") is True
@@ -65,6 +65,8 @@ async def test_running_entry_is_cleared_when_job_update_fails(tmp_path):
 
     assert "job-1" not in service._running, "任务抛错后不能留在 _running 里变成僵尸"
     assert service.start_job("job-1") is True, "同一个 job_id 还要能被重新启动"
+    await asyncio.gather(*list(service._running.values()), return_exceptions=True)
+    await jobs.dispose()
 
 
 @pytest.mark.asyncio
@@ -79,4 +81,5 @@ async def test_same_url_concurrent_ingest_creates_one_job(tmp_path):
 
     assert first["status"] == "accepted"
     assert second["job_id"] == first["job_id"]
-    assert jobs.counts()["total"] == 1
+    assert (await jobs.counts())["total"] == 1
+    await jobs.dispose()

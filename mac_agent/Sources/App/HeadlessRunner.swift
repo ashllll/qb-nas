@@ -37,7 +37,7 @@ enum HeadlessRunner {
             options = try HeadlessOptions.parse(cliArgs)
         } catch {
             let message = HeadlessOptions.message(for: error)
-            FileHandle.standardError.write(Data("参数错误：\(message)\n".utf8))
+            try? FileHandle.standardError.write(contentsOf: Data("参数错误：\(message)\n".utf8))
             instanceLock.release()
             exit(2)
         }
@@ -78,6 +78,8 @@ enum HeadlessRunner {
             Task {
                 await core.shutdown()
                 client.invalidate()
+                store.close()
+                await log.shutdown()
                 instanceLock.release()
                 exit(0)
             }
