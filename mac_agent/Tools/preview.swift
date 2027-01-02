@@ -67,7 +67,7 @@ func menuBarStrip() {
 
 let settings = AgentSettings()
 let settingsModel = SettingsModel(settings: settings, launchAtLogin: true, installed: true)
-settingsModel.address = "http://192.168.20.193:8899"
+settingsModel.address = "http://192.0.2.10:8899"
 settingsModel.keySource = "钥匙串"
 settingsModel.message = "连接成功 · NAS 1.0 · qB 没连上 · 取页就绪"
 capture(SettingsView(model: settingsModel), size: NSSize(width: 460, height: 430), name: "settings")
@@ -81,7 +81,7 @@ var snapshot = AgentSnapshot()
 snapshot.online = true
 snapshot.keyConfigured = true
 snapshot.queueCount = 2
-snapshot.baseURL = "http://192.168.20.193:8899"
+snapshot.baseURL = "http://192.0.2.10:8899"
 snapshot.results = [
     ResultRecord(at: Date().timeIntervalSince1970, kind: "magnet", status: "accepted", detail: "已入库 · 8f3c1a2b…"),
     ResultRecord(at: Date().timeIntervalSince1970 - 40, kind: "url", status: "accepted", detail: "已交给 NAS 检查 · nyaa.si"),
@@ -91,7 +91,7 @@ snapshot.results = [
 let selfCheck = SelfCheckModel(snapshot: snapshot, settings: settings, log: AgentLog(dir: nil))
 selfCheck.lines = [
     ("版本", "1.0.0(1) · /Applications/NAS 剪贴板代理.app"),
-    ("地址", "http://192.168.20.193:8899"),
+    ("地址", "http://192.0.2.10:8899"),
     ("NAS", "在线"),
     ("队列", "2 条待发"),
     ("API Key", "钥匙串"),

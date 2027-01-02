@@ -25,7 +25,12 @@ from magnet_harvester.models import (
     TaskStatus,
 )
 from magnet_harvester.services.user_actions import BatchLimitExceededError
-from magnet_harvester.utils.auth import require_api_key, resolve_auth
+from magnet_harvester.utils.auth import (
+    check_auth_fail_rate_limit,
+    is_auth_rate_limited,
+    require_api_key,
+    resolve_auth,
+)
 from magnet_harvester.utils.infohash import normalize_infohash
 
 log = logging.getLogger(__name__)
@@ -141,16 +146,11 @@ async def get_items(
             detail=f"Invalid status_bucket: {status_bucket}. Valid values: {sorted(_VALID_BUCKETS)}",
         )
     if category is not None and category not in VALID_CATEGORIES:
-        if category == "未分类":
-            exists = False
-        else:
-            cat_check = getattr(ctx.core.store, "category_exists", None)
-            if callable(cat_check):
-                exists = await cat_check(category)
-            else:
-                in_use = (await ctx.core.store.stats()).by_category
-                exists = category in in_use
-        if not exists:
+        if (
+            category == "未分类"
+            or len(category) > 128
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in category)
+        ):
             raise HTTPException(
                 status_code=422,
                 detail=f"Invalid category: {category}. Valid values: {sorted(VALID_CATEGORIES)}",
@@ -377,7 +377,28 @@ async def update_config(
 
 @router.get("/api/auth")
 async def auth_status(request: Request, ctx: AppContext = Depends(get_context)):
-    return resolve_auth(request).as_auth_payload()
+    auth = resolve_auth(request)
+    supplied = (request.headers.get("x-api-key") or "").strip()
+    if auth.required and not auth.trusted and supplied:
+        if is_auth_rate_limited(request):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "detail": "认证失败次数过多，请稍后重试",
+                    "code": "auth_rate_limited",
+                    "hint": "请检查客户端 X-API-Key 配置，1 分钟后自动解除限流。",
+                },
+            )
+        if auth.key_state == "invalid" and not check_auth_fail_rate_limit(request):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "detail": "认证失败次数过多，请稍后重试",
+                    "code": "auth_rate_limited",
+                    "hint": "请检查客户端 X-API-Key 配置，1 分钟后自动解除限流。",
+                },
+            )
+    return auth.as_auth_payload()
 
 
 @router.delete("/api/items")
@@ -398,6 +419,12 @@ async def clear_items(
     actions = _require_svc(ctx.app_services.action_executor, "Action executor not configured")
     try:
         result = await actions.clear_items()
+        cleanup = getattr(ctx.core.qbit, "purge_terminal_bindings", None)
+        if callable(cleanup):
+            try:
+                await cleanup()
+            except Exception:
+                log.debug("清理已结束 aria2_bindings 记录失败", exc_info=True)
         log.warning("资源库被清空（scope=all）：%s", result)
         return result
     except Exception as exc:
@@ -454,6 +481,12 @@ async def delete_item(
                 "hint": "刷新列表确认它是否已被删除；删除下载任务请到 NAS 下载中心操作。",
             },
         )
+    cleanup = getattr(ctx.core.qbit, "purge_terminal_bindings", None)
+    if callable(cleanup):
+        try:
+            await cleanup(normalized)
+        except Exception:
+            log.debug("删除单条时清理终态 aria2_bindings 失败 hash=%s", normalized, exc_info=True)
     return {"status": "removed", "hash": normalized}
 
 
@@ -476,7 +509,17 @@ async def unlock_pending_item(
     unlock = getattr(ctx.core.qbit, "unlock_pending_binding", None)
     if not callable(unlock):
         raise HTTPException(status_code=501, detail="当前下载器适配器不支持未决占位解锁")
-    unlocked = await unlock(normalized)
+    try:
+        unlocked = await unlock(normalized)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "detail": f"下载中心桥接配置不合法：{exc}",
+                "code": "invalid_config",
+                "hint": "请先在连接设置中修正 Aria2 RPC 地址后再执行解锁。",
+            },
+        ) from exc
     return {"status": "unlocked" if unlocked else "not_pending", "hash": normalized}
 
 
@@ -494,8 +537,8 @@ async def get_categories(ctx: AppContext = Depends(get_context)):
                 for name in (await ctx.core.store.stats()).by_category
                 if name and name != "未分类"
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("获取动态分类失败，回退至静态分类列表: %s", exc)
     return {"categories": sorted(VALID_CATEGORIES | extra)}
 
 

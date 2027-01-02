@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import secrets
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
@@ -18,6 +17,7 @@ from starlette.websockets import WebSocketState
 from magnet_harvester.bus import Event, MessageBus
 from magnet_harvester.store import ItemStore
 from magnet_harvester.utils.auth import (
+    _safe_compare,
     check_auth_fail_rate_limit,
     expected_api_key,
     is_auth_rate_limited,
@@ -72,7 +72,8 @@ class WSBroadcaster:
         self._store = store
         self._init_max_items = init_max_items
         self._max_connections = max(1, int(max_connections))
-        self._task_manager = task_manager
+        self._owns_task_manager = task_manager is None
+        self._task_manager = task_manager if task_manager is not None else BGTaskManager()
         self._clients: dict[WebSocket, _Client] = {}
         self._active_ws: set[WebSocket] = set()
         self._preauth_count: int = 0
@@ -131,6 +132,19 @@ class WSBroadcaster:
     async def aclose(self) -> None:
         self._bus.unsubscribe(None, self._on_event)
         clients = list(self._clients.values())
+        pending_joins = [
+            c.queue.join()
+            for c in clients
+            if c.sender is not None and not c.sender.done() and not c.queue.empty()
+        ]
+        if pending_joins:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_joins, return_exceptions=True),
+                    timeout=1.0,
+                )
+            except asyncio.TimeoutError:
+                pass
         sockets = [c.ws for c in clients]
         senders = [c.sender for c in clients if c.sender is not None]
         for ws in sockets:
@@ -142,6 +156,8 @@ class WSBroadcaster:
                 *(self._close_ws(ws, 1001, "server shutting down") for ws in sockets),
                 return_exceptions=True,
             )
+        if self._owns_task_manager:
+            await self._task_manager.shutdown()
 
     @property
     def active_count(self) -> int:
@@ -309,11 +325,14 @@ class WSBroadcaster:
         self._detach(client)
         if client.sender is not None:
             client.sender.cancel()
-        BGTaskManager.spawn(
-            self._close_ws(client.ws, _CLOSE_SLOW, reason),
-            task_manager=self._task_manager,
-            name="ws-close-slow",
-        )
+        try:
+            BGTaskManager.spawn(
+                self._close_ws(client.ws, _CLOSE_SLOW, reason),
+                task_manager=self._task_manager,
+                name="ws-close-slow",
+            )
+        except RuntimeError:
+            pass
 
     @staticmethod
     async def _close_ws(ws: WebSocket, code: int, reason: str) -> None:
@@ -366,15 +385,14 @@ class WSBroadcaster:
             client = self._clients.pop(ws, None)
             self._active_ws.discard(ws)
             if client is not None and client.sender is not None:
-                client.sender.cancel()
-                current = asyncio.current_task()
-                try:
-                    await client.sender
-                except asyncio.CancelledError:
-                    if current is not None and current.cancelling():
-                        raise
-                except Exception:
-                    pass
+                if not client.sender.done():
+                    client.sender.cancel()
+                await asyncio.wait([client.sender])
+                if not client.sender.cancelled() and client.sender.exception() is not None:
+                    log.debug(
+                        "WebSocket sender 任务退出时发生异常",
+                        exc_info=client.sender.exception(),
+                    )
 
     async def handle_client_message(self, ws: WebSocket, raw: str) -> None:
         try:
@@ -391,6 +409,12 @@ class WSBroadcaster:
 
         message_type = str(payload.get("type", "")).lower()
         if message_type == "auth":
+            required_key = expected_api_key()
+            if required_key:
+                provided = str(payload.get("token") or payload.get("api_key") or "").strip()
+                if not provided or not _safe_compare(provided, required_key):
+                    await self._send_control(ws, {"type": "error", "message": "unauthorized"})
+                    return
             await self._send_control(ws, {"type": "auth_ok"})
         elif message_type == "ping":
             await self._send_control(ws, {"type": "pong"})
@@ -443,9 +467,7 @@ class WSBroadcaster:
 
 
 def _key_matches(supplied: str, expected: str) -> bool:
-    return bool(supplied) and secrets.compare_digest(
-        supplied.encode("utf-8"), expected.encode("utf-8")
-    )
+    return bool(supplied) and bool(expected) and _safe_compare(supplied, expected)
 
 
 async def _first_frame_api_key(ws: WebSocket) -> tuple[str, str]:

@@ -13,14 +13,15 @@ from __future__ import annotations
 import ipaddress
 import re
 import secrets
+import threading
+import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from functools import lru_cache
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, status
-from limits import RateLimitItemPerMinute
-from limits.storage import MemoryStorage
-from limits.strategies import MovingWindowRateLimiter
+from limits import RateLimitItem, RateLimitItemPerMinute
 
 from magnet_harvester.config import read_secret, settings
 
@@ -33,17 +34,79 @@ _WS_SCHEME_TO_HTTP = {"ws": "http", "wss": "https"}
 # RFC 1123 单标签主机名（禁止斜杠、空白、控制字符，且排除纯数字十进制 IP）
 _RFC1123_SINGLE_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
+
+class _BoundedMovingWindowLimiter:
+    """有界同步滑动窗口限流器（零后台线程、过期空键即刻回收、兼容 limits RateLimitItem 接口）。"""
+
+    def __init__(self, max_keys: int = 4096) -> None:
+        self._max_keys = max(64, int(max_keys))
+        self._lock = threading.Lock()
+        self._events: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def _prune_key_locked(self, bucket_key: str, cutoff: float) -> deque[float] | None:
+        dq = self._events.get(bucket_key)
+        if dq is None:
+            return None
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if not dq:
+            self._events.pop(bucket_key, None)
+            return None
+        return dq
+
+    @staticmethod
+    def _compose_key(
+        item: RateLimitItem, identifiers: tuple[object, ...]
+    ) -> tuple[str, int, float]:
+        amount = max(1, int(item.amount))
+        window_sec = max(0.001, float(item.get_expiry()))
+        key = item.key_for(*identifiers)
+        return key, amount, window_sec
+
+    def test(self, item: RateLimitItem, *identifiers: object) -> bool:
+        bucket_key, amount, window_sec = self._compose_key(item, identifiers)
+        cutoff = time.monotonic() - window_sec
+        with self._lock:
+            dq = self._prune_key_locked(bucket_key, cutoff)
+            return dq is None or len(dq) < amount
+
+    def hit(self, item: RateLimitItem, *identifiers: object) -> bool:
+        bucket_key, amount, window_sec = self._compose_key(item, identifiers)
+        now = time.monotonic()
+        cutoff = now - window_sec
+        with self._lock:
+            dq = self._prune_key_locked(bucket_key, cutoff)
+            if dq is not None and len(dq) >= amount:
+                self._events.move_to_end(bucket_key)
+                return False
+            if dq is None:
+                while len(self._events) >= self._max_keys:
+                    oldest_key, oldest_dq = next(iter(self._events.items()))
+                    while oldest_dq and oldest_dq[0] <= cutoff:
+                        oldest_dq.popleft()
+                    self._events.pop(oldest_key, None)
+                dq = deque()
+                self._events[bucket_key] = dq
+            else:
+                self._events.move_to_end(bucket_key)
+            dq.append(now)
+            return True
+
+    @property
+    def tracked_key_count(self) -> int:
+        with self._lock:
+            return len(self._events)
+
+
 # 错误密钥防暴力爆破限流（仅对认证失败计数，正常局域网请求永不触发；每来源每分钟 60 次）
 _AUTH_FAIL_LIMIT = RateLimitItemPerMinute(60)
-_auth_fail_storage = MemoryStorage()
-_auth_fail_limiter = MovingWindowRateLimiter(_auth_fail_storage)
+_auth_fail_limiter = _BoundedMovingWindowLimiter(max_keys=4096)
 
 
 def reset_auth_rate_limiter() -> None:
     """测试辅助：清空内存中的认证失败限流窗口。"""
-    global _auth_fail_storage, _auth_fail_limiter
-    _auth_fail_storage = MemoryStorage()
-    _auth_fail_limiter = MovingWindowRateLimiter(_auth_fail_storage)
+    global _auth_fail_limiter
+    _auth_fail_limiter = _BoundedMovingWindowLimiter(max_keys=4096)
 
 
 def auth_mode_of(value: object) -> str:
@@ -332,7 +395,7 @@ def host_block_payload() -> dict[str, str]:
     return {
         "detail": "这个地址不在 NAS 允许访问的主机名列表里",
         "code": "untrusted_host",
-        "hint": "用 NAS 的局域网 IP（如 http://192.168.20.193:8899）打开；"
+        "hint": "用 NAS 的局域网地址（如 http://NAS:8899）打开；"
         "如果是通过域名/反向代理访问，把这个域名加进 NAS config/.env 的 TRUSTED_HOSTS。",
     }
 

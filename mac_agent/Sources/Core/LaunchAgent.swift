@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import ServiceManagement
 
@@ -95,8 +96,23 @@ public struct LaunchAgent {
             process.arguments = ["bootout", "gui/\(getuid())/\(label)"]
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
-            try? process.run()
-            process.waitUntilExit()
+            let done = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in done.signal() }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                NSLog("[LaunchAgent] failed to spawn launchctl bootout: %@", String(describing: error))
+                try? FileManager.default.removeItem(at: plist)
+                return
+            }
+            if done.wait(timeout: .now() + 5.0) == .timedOut {
+                process.terminate()
+                if done.wait(timeout: .now() + 1.0) == .timedOut && process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = done.wait(timeout: .now() + 1.0)
+                }
+            }
         }
         try? FileManager.default.removeItem(at: plist)
     }

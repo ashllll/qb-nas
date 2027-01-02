@@ -4,14 +4,15 @@
 #
 # 配置唯一事实源与主 compose 一致：@@CONFIG_DIR@@/.env（挂到 /config，ENV_FILE 指过去），
 # 不用 env_file 注入（否则界面写入会被启动时的环境值盖回）。
-name: @@PROJECT@@
+name: "@@PROJECT@@"
 
 services:
   center:
     image: python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
-    container_name: @@CONTAINER@@
+    container_name: "@@CONTAINER@@"
     restart: unless-stopped
     init: true
+    stop_grace_period: 20s
     read_only: true
     shm_size: "256m"
     tmpfs:
@@ -29,6 +30,7 @@ services:
       PYTHONPATH: /app
       PATH: /venv/bin:/usr/local/bin:/usr/bin:/bin
       HOME: /tmp
+      PYPI_INDEX: "@@PYPI_INDEX@@"
     working_dir: /app
     command:
       - sh
@@ -38,11 +40,15 @@ services:
         REQ_SHA=$$(sha256sum /app/requirements.txt | cut -d' ' -f1)
         if [ ! -f /venv/.deps-ready ] || [ "$$(cat /venv/.deps-ready 2>/dev/null || true)" != "$$REQ_SHA" ]; then
           echo "初始化/同步 /venv 锁定依赖（requirements.txt 指纹变化时执行）"
+          rm -rf /venv/bin /venv/lib /venv/lib64 /venv/include /venv/pyvenv.cfg /venv/.deps-ready /venv/.tmp
           mkdir -p /venv/.tmp
           export TMPDIR=/venv/.tmp
-          rm -rf /venv/bin /venv/lib /venv/include /venv/pyvenv.cfg /venv/.deps-ready
           python -m venv /venv
-          /venv/bin/pip install --no-cache-dir --index-url "$${PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}" -r requirements.txt
+          if [ -n "$${PYPI_INDEX:-}" ]; then
+            /venv/bin/pip install --no-cache-dir --index-url "$$PYPI_INDEX" -r requirements.txt
+          else
+            /venv/bin/pip install --no-cache-dir -r requirements.txt
+          fi
           /venv/bin/python -c "import magnet_harvester.main"
           rm -rf /venv/.tmp
           printf '%s\n' "$$REQ_SHA" > /venv/.deps-ready
@@ -51,11 +57,11 @@ services:
     ports:
       - "@@BIND_IP@@:@@HOST_PORT@@:8899"
     volumes:
-      - @@APP@@:/app:ro
-      - @@PREFIX@@/venv:/venv
-      - @@CONFIG_DIR@@:/config
-      - @@DATA_DIR@@:/data
-      - @@LOG_DIR@@:/logs
+      - "@@APP@@:/app:ro"
+      - "@@PREFIX@@/venv:/venv"
+      - "@@CONFIG_DIR@@:/config"
+      - "@@DATA_DIR@@:/data"
+      - "@@LOG_DIR@@:/logs"
     user: "1000:1001"
     logging:
       driver: json-file

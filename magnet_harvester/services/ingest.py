@@ -40,6 +40,7 @@ from magnet_harvester.utils.url_validator import (
     URLValidationError,
     sanitize_detail_url,
     validate_crawl_url,
+    validate_httpx_response_peer,
 )
 
 if TYPE_CHECKING:
@@ -305,6 +306,9 @@ class IngestService:
                             current,
                             headers={"Accept-Encoding": "identity"},
                         ) as response:
+                            validate_httpx_response_peer(
+                                response, admission, using_proxy=bool(proxy)
+                            )
                             if response.status_code in {301, 302, 303, 307, 308}:
                                 location = response.headers.get("location")
                                 if not location or hop == 5:
@@ -418,26 +422,49 @@ class IngestService:
         self._running.clear()
 
     async def retry_job(self, job_id: str) -> dict:
-        job = await self._jobs.get(job_id)
-        if job is None:
-            return {"ok": False, "status": "rejected", "reason": "任务不存在"}
-        if job.status in JobStatus.ACTIVE:
-            return {
-                "ok": False,
-                "status": "conflict",
-                "job_id": job_id,
-                "reason": "任务正在运行或排队中，无法重复重试",
-            }
-        updated = await self._jobs.update(
-            job_id,
-            status=JobStatus.queued,
-            reason="",
-            message="重新抓取",
-            attempts=0,
-            finished_at="",
-        )
-        if updated is not None:
-            await self._emit_job(updated)
+        update_guard = getattr(self._jobs, "update_if_not_active", None)
+        if callable(update_guard):
+            updated = await update_guard(
+                job_id,
+                status=JobStatus.queued,
+                reason="",
+                message="重新抓取",
+                attempts=0,
+                finished_at="",
+            )
+            if updated is None:
+                existing = await self._jobs.get(job_id)
+                if existing is None:
+                    return {"ok": False, "status": "rejected", "reason": "任务不存在"}
+                return {
+                    "ok": False,
+                    "status": "conflict",
+                    "job_id": job_id,
+                    "reason": "任务正在运行或排队中，无法重复重试",
+                }
+        else:
+            job = await self._jobs.get(job_id)
+            if job is None:
+                return {"ok": False, "status": "rejected", "reason": "任务不存在"}
+            if job.status in JobStatus.ACTIVE:
+                return {
+                    "ok": False,
+                    "status": "conflict",
+                    "job_id": job_id,
+                    "reason": "任务正在运行或排队中，无法重复重试",
+                }
+            updated = await self._jobs.update(
+                job_id,
+                status=JobStatus.queued,
+                reason="",
+                message="重新抓取",
+                attempts=0,
+                finished_at="",
+            )
+            if updated is None:
+                return {"ok": False, "status": "rejected", "reason": "任务不存在"}
+
+        await self._emit_job(updated)
         if not self.start_job(job_id):
             return {
                 "ok": False,
@@ -582,6 +609,7 @@ class IngestService:
             except asyncio.CancelledError:
                 cancel_fields = {
                     "status": JobStatus.queued,
+                    "attempts": int(job.attempts or 0) + 1,
                     "message": "服务关闭，重启后继续",
                     "submission_unknown": True,
                     **counters,
