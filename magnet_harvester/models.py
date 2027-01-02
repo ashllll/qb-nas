@@ -109,6 +109,8 @@ class MagnetItem(BaseModel):
     # 乐观锁版本号与手动分类锁（防并发状态覆写与提交前自动分类覆盖用户手动分类）
     version: int = 0
     category_locked: bool = False
+    # 内部持久化标记：进入 classifying 前是否处于 error 态，供原子恢复与崩溃自愈使用（不外泄到 API/WS 载荷）
+    classifying_from_error: bool = Field(default=False, exclude=True)
     # 带时区的 UTC（《约定》第 1 条）：naive 时间戳不许进库、不许进响应。
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)

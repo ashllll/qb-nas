@@ -25,7 +25,11 @@ import httpx
 
 from magnet_harvester.utils.atomic_io import atomic_write_text
 from magnet_harvester.utils.bg_tasks import BGTaskManager
-from magnet_harvester.utils.url_validator import URLValidationError, _validate_hostname
+from magnet_harvester.utils.url_validator import (
+    URLValidationError,
+    _is_unsafe_address,
+    _validate_hostname,
+)
 
 log = logging.getLogger(__name__)
 
@@ -75,10 +79,10 @@ def parse_trackers(text: str) -> list[str]:
                 continue
             host = parsed.hostname
             _validate_hostname(host, allow_fake_ip=False)
-            # 若是字面 IP，进一步确保全局公网地址（防御所有非公网网段）
+            # 若是字面 IP，进一步确保全局公网地址且非过渡/受阻网段
             try:
                 ip = ipaddress.ip_address(host.rstrip("."))
-                if not ip.is_global:
+                if not ip.is_global or _is_unsafe_address(str(ip), allow_fake_ip=False):
                     continue
             except ValueError:
                 pass
@@ -279,7 +283,7 @@ class TrackerService:
                 slot.task.cancel()
                 try:
                     await slot.task
-                except asyncio.CancelledError:
+                except BaseException:
                     pass
             raise
         finally:
@@ -358,7 +362,7 @@ class TrackerService:
             if not part:
                 continue
             k, sep, v = part.partition("=")
-            if sep and k == "tr":
+            if sep and k.lower() == "tr":
                 existing.add(unquote(v))
 
         base, separator, fragment = magnet.partition("#")

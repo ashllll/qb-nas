@@ -71,7 +71,7 @@ if [[ "$MODE" == staged ]]; then
   fi
 fi
 
-PY_VERSION="$(run_py -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+PY_VERSION="$(run_py -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null | tr -d '\r' || true)"
 if [[ "$PY_VERSION" != "3.11" ]]; then
   printf '检测到 Python %s，项目按 3.11 验证（.python-version）。\n' "${PY_VERSION:-unknown}" >&2
   printf '重建：uv sync --python 3.11 --extra dev --extra browser --locked\n' >&2

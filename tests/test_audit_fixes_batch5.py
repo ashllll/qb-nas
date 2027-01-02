@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,9 +81,11 @@ def test_lib_env_anchored_quotes_and_render_compose_dollar_escaping():
     """P2: 未闭合/尾随字符的引号按字面处理；render-compose 仅转义替换值里的 $ 为 $$。"""
     lib_env = _load_module("deploy_lib_env_batch5", "deploy/lib_env.py")
 
-    # 合法单/双引号与行尾注释正常剥离
+    # 合法单/双引号与行尾注释正常剥离（含无空格紧贴注释）
     assert lib_env.decode_dotenv_value("'hello' # trailing") == "hello"
     assert lib_env.decode_dotenv_value('"world"   # note') == "world"
+    assert lib_env.decode_dotenv_value("'hello'#nospace") == "hello"
+    assert lib_env.decode_dotenv_value('"world"#nospace') == "world"
     # 引号后紧跟非注释字符时绝不截断丢弃尾部
     assert lib_env.decode_dotenv_value("'bar'baz") == "'bar'baz"
     assert lib_env.decode_dotenv_value('"bar"baz') == '"bar"baz'
@@ -99,34 +102,25 @@ def test_lib_env_anchored_quotes_and_render_compose_dollar_escaping():
 def test_verify_sh_accepts_both_trusted_and_strict_api_auth_payloads():
     """P1: verify.sh 的 /api/auth 断言兼容默认 trusted (not_required) 与 strict (valid)。"""
     verify_sh = (ROOT / "deploy/verify.sh").read_text(encoding="utf-8")
-    match = re.search(r"python3 -c '([^']+)'", verify_sh)
+    contract = next(line for line in verify_sh.splitlines() if '"$auth_valid" |' in line)
+    match = re.search(r"python3 -c '([^']+)'", contract)
     assert match is not None
     snippet = match.group(1)
 
     for payload, expected_rc in (
         ({"mode": "trusted", "write": True, "key": "not_required"}, 0),
+        ({"mode": "trusted", "write": True, "key": "valid"}, 0),
         ({"mode": "strict", "write": True, "key": "valid"}, 0),
         ({"mode": "strict", "write": False, "key": "invalid"}, 1),
         ({"mode": "trusted", "write": False, "key": "not_required"}, 1),
     ):
         proc = subprocess.run(
-            ["python", "-c", snippet],
+            [sys.executable, "-c", snippet],
             input=json.dumps(payload),
             text=True,
             capture_output=True,
             check=False,
         )
-        # 在未设系统 python 时回退当前解释器
-        if proc.returncode not in (0, 1):
-            import sys
-
-            proc = subprocess.run(
-                [sys.executable, "-c", snippet],
-                input=json.dumps(payload),
-                text=True,
-                capture_output=True,
-                check=False,
-            )
         assert proc.returncode == expected_rc, f"payload={payload}, rc={proc.returncode}"
 
 
@@ -151,7 +145,8 @@ def test_ci_docker_nobuild_and_deploy_hardening_invariants():
     install_sh = (ROOT / "deploy/install.sh").read_text(encoding="utf-8")
     assert "PYPI_INDEX_SET=1" in install_sh
     assert "archive_legacy_envs" in install_sh
-    assert "PRE_UPGRADE_KEY" in install_sh
+    assert '"$PREFIX/api-key.txt"' in install_sh.split("LIVE=(", 1)[1].split(")", 1)[0]
+    assert "key" in install_sh.split("NAMES=(", 1)[1].split(")", 1)[0].split()
     assert "^198\\.1[89]\\." in install_sh
     assert 'lib_env.py" render-compose' in install_sh
 

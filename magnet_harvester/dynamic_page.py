@@ -24,7 +24,7 @@ class DynamicPagePolicy:
     async def prepare(self, page) -> str:
         if self._config.remove_overlay_elements or self._config.remove_consent_popups:
             await page.evaluate(
-                """
+                r"""
                 ({ removeOverlays, removeConsent }) => {
                     // 定点候选选择器：仅扫描弹层/对话框/固定遮罩候选，绝不遍历整个 body *
                     const candidates = document.querySelectorAll(
@@ -46,13 +46,21 @@ class DynamicPagePolicy:
                             Number(style.zIndex || 0) >= 10;
                         const looksConsent =
                             /cookie|consent|privacy|同意|隐私|接受|accept|agree/.test(text);
-                        if (
-                            looksModal ||
+                        const shouldRemove =
                             (removeOverlays && blocksPage) ||
-                            (removeConsent && (looksModal || isFloating) && looksConsent)
-                        ) {
-                            toRemove.push(el);
+                            (removeConsent && (looksModal || isFloating) && looksConsent);
+                        if (!shouldRemove) {
+                            continue;
                         }
+                        if (
+                            (el.querySelector && el.querySelector("a[href*='magnet:' i]")) ||
+                            /magnet:\?|magnet%3a%3f|magnet\s*&#0*(?:58|x3a);|magnet:\s*&#0*(?:63|x3f);|bWFnbmV0/i.test(
+                                el.innerHTML || ""
+                            )
+                        ) {
+                            continue;
+                        }
+                        toRemove.push(el);
                     }
                     // 第二阶段：批量移除
                     for (const el of toRemove) {

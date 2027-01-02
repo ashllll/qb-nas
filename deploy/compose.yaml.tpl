@@ -1,6 +1,6 @@
 # qb-nas 中心服务 · 由 deploy/install.sh 生成（改配置请改 config/.env 后重跑安装脚本）
 #
-# 配置的唯一事实源：@@CONFIG_DIR@@/.env（600，属主 llll 1000:1001）
+# 配置的唯一事实源：@@CONFIG_DIR@@/.env（600，属主 <NAS_USER> 1000:1001）
 #   · 界面「保存并测试」写它 —— 挂的是整个 config/ 目录，同目录临时文件 + 原子 rename
 #   · install.sh 写它 —— 幂等合并：只补缺，不改已有值
 #   · 容器启动读它 —— ENV_FILE=/config/.env

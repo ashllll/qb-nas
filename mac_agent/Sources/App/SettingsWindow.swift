@@ -47,7 +47,7 @@ final class SettingsModel: ObservableObject {
     func save() {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let normalizedURL = AgentSettings.normalizedBaseURL(from: trimmedAddress) else {
-            message = "请输入有效的 HTTP(S) 地址，且不要在地址中包含用户名或密码。"
+            message = "请输入有效的 HTTP(S) 地址，且不要包含用户名、密码、查询参数或片段。"
             messageIsError = true
             return
         }
@@ -73,7 +73,7 @@ final class SettingsModel: ObservableObject {
 
     func testConnection() {
         guard let targetURL = AgentSettings.normalizedBaseURL(from: address) else {
-            message = "请输入有效的 HTTP(S) 地址，且不要在地址中包含用户名或密码。"
+            message = "请输入有效的 HTTP(S) 地址，且不要包含用户名、密码、查询参数或片段。"
             messageIsError = true
             return
         }
@@ -97,8 +97,11 @@ final class SettingsModel: ObservableObject {
                 if let crawler = info.crawlerOK { text += " · 取页 \(crawler ? "就绪" : "未就绪")" }
                 let writable = auth.isWritableOrValidKey
                 let hasEffectiveKey = !(effectiveKey?.isEmpty ?? true)
-                let readyForAgent = writable && hasEffectiveKey
-                if readyForAgent {
+                let keyInvalid = auth.key == "invalid"
+                let readyForAgent = writable && hasEffectiveKey && !keyInvalid
+                if keyInvalid && writable {
+                    text += " · 局域网当前允许写入，但所填 API Key 与 NAS 不匹配（切换 strict 模式将失败）"
+                } else if readyForAgent {
                     text += auth.key == "valid" ? " · API Key 有效" : " · 局域网可写（已带 Key）"
                 } else if writable {
                     text += " · NAS 局域网可写，但 Mac 代理自动上报仍需填写 API Key"
@@ -186,7 +189,7 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("地址").font(.caption).foregroundStyle(.secondary)
-                TextField("http://192.168.20.193:8899", text: $model.address)
+                TextField("http://192.0.2.10:8899", text: $model.address)
                     .textFieldStyle(.roundedBorder)
             }
 

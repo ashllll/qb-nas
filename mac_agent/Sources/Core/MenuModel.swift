@@ -44,6 +44,7 @@ public enum MenuBuilder {
 
     public static func statusText(_ s: AgentSnapshot) -> String {
         if s.keyRejected { return "API Key 被拒绝" }
+        if s.accessDenied { return "NAS 拒绝访问（403）" }
         if !s.keyConfigured { return "还没设置 API Key" }
         if s.paused { return "已暂停监视" }
         return s.online ? "NAS 在线" : "NAS 不在线"
@@ -54,15 +55,19 @@ public enum MenuBuilder {
         let address = prettyAddress(s.baseURL)
         if s.paused {
             rows.append(.info("\(address) · 待发 \(s.queueCount) 条"))
-        } else if s.online {
+        } else if s.online && !s.keyRejected && !s.accessDenied {
             rows.append(.info("\(address) · 队列 \(s.queueCount) 条"))
         } else {
             rows.append(.info("\(address) · 待发 \(s.queueCount) 条"))
-            rows.append(.info("连上以后自动补发，先复制不影响"))
+            if !s.online {
+                rows.append(.info("连上以后自动补发，先复制不影响"))
+            }
         }
         if s.trackedJobCount > 0 { rows.append(.info("跟踪网页任务 \(s.trackedJobCount) 个（重启后继续）")) }
         if s.keyRejected || !s.keyConfigured {
             rows.append(.item("设置 API Key…", .openSettings))
+        } else if s.accessDenied {
+            rows.append(.item("检查 NAS 地址设置…", .openSettings))
         }
         return rows
     }
@@ -88,7 +93,7 @@ public enum MenuBuilder {
     private static func actionRows(snapshot s: AgentSnapshot) -> [MenuRow] {
         [.separator,
          .toggle(s.paused ? "继续监视" : "暂停监视", .togglePause, on: s.paused),
-         .item("现在重试", .retryNow, enabled: !s.online || s.queueCount > 0 || s.keyRejected),
+         .item("现在重试", .retryNow, enabled: !s.online || s.queueCount > 0 || s.keyRejected || s.accessDenied),
          .item("打开 NAS 页面", .openNAS, enabled: Settings.normalizedBaseURL(from: s.baseURL) != nil),
          .item("设置…", .openSettings)]
     }
@@ -115,8 +120,9 @@ public enum MenuBuilder {
 
     public static func prettyAddress(_ raw: String) -> String {
         if let url = Settings.normalizedBaseURL(from: raw), let host = url.host, !host.isEmpty {
+            let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
             let port = url.port.map { ":\($0)" } ?? ""
-            return host + port
+            return formattedHost + port
         }
         return Redact.urlSummary(raw)
     }

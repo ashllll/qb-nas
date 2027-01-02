@@ -213,6 +213,22 @@ class HarvestPipeline:
             await self._stream_classify(added)
             if auto_download:
                 await self._download_items([item.hash for item in added])
+        except asyncio.CancelledError:
+            if found_items:
+                snapshot = list(found_items)
+                found_items.clear()
+
+                async def _persist_found() -> None:
+                    try:
+                        await self._discovery.found_many(snapshot)
+                    except Exception:
+                        log.debug("取消退出前补存已发现条目失败", exc_info=True)
+
+                try:
+                    await asyncio.shield(_persist_found())
+                except BaseException:
+                    log.debug("取消退出前等待补存已发现条目被中断", exc_info=True)
+            raise
         except Exception:
             if found_items:
                 try:
@@ -228,20 +244,38 @@ class HarvestPipeline:
             )
             raise
 
-    async def _stream_classify(self, items: List[MagnetItem]):
+    async def _stream_classify(
+        self, items: List[MagnetItem], *, exclude_category_locked: bool = False
+    ):
         """批量两阶段落盘分类：1 次批量 started + 0 逐条 task + 1 次批量 classified。"""
         if not items:
             return
-        index_to_hash = {i: item.hash for i, item in enumerate(items)}
-        classify_input = [{"index": i, "name": item.name} for i, item in enumerate(items)]
         all_hashes = [item.hash for item in items]
 
         try:
-            await self._classification.started_many(all_hashes)
+            if exclude_category_locked:
+                claimed = await self._classification.started_many(
+                    all_hashes, exclude_category_locked=True
+                )
+            else:
+                claimed = await self._classification.started_many(all_hashes)
         except Exception as exc:
             log.error("classification started_many failed: %s", exc)
+            return
 
-        await self._bus.emit(Event(EventType.CLASSIFY_START, {"count": len(items)}))
+        claimed_hashes_set = {c.hash if hasattr(c, "hash") else str(c) for c in (claimed or ())}
+        seen_claimed: set[str] = set()
+        claimed_items: List[MagnetItem] = []
+        for item in items:
+            if item.hash in claimed_hashes_set and item.hash not in seen_claimed:
+                seen_claimed.add(item.hash)
+                claimed_items.append(item)
+        if not claimed_items:
+            return
+
+        index_to_hash = {i: item.hash for i, item in enumerate(claimed_items)}
+        classify_input = [{"index": i, "name": item.name} for i, item in enumerate(claimed_items)]
+        claimed_hashes = [item.hash for item in claimed_items]
         collected: dict[int, dict] = {}
 
         def on_result(index: int, result: dict):
@@ -252,18 +286,20 @@ class HarvestPipeline:
                 collected[index] = result
 
         try:
+            await self._bus.emit(Event(EventType.CLASSIFY_START, {"count": len(claimed_items)}))
             await self._classifier.classify_stream_batch(classify_input, on_result=on_result)
         except (Exception, asyncio.CancelledError) as exc:
             is_cancel = isinstance(exc, asyncio.CancelledError)
             err_msg = "分类任务被取消" if is_cancel else str(exc)
             if is_cancel:
-                log.warning("classify_stream_batch 被取消，安全回滚 %d 条", len(all_hashes))
+                log.warning("分类阶段被取消，安全回滚 %d 条", len(claimed_hashes))
             else:
-                log.exception("classify_stream_batch 失败，安全回滚 %d 条", len(all_hashes))
-            await asyncio.shield(self._classification.failed_many(all_hashes, err_msg))
+                log.exception("分类阶段失败，安全回滚 %d 条", len(claimed_hashes))
+            await asyncio.shield(self._classification.failed_many(claimed_hashes, err_msg))
             raise
 
         pairs = [(index_to_hash[idx], res) for idx, res in collected.items()]
+        missing_hashes = [item.hash for i, item in enumerate(claimed_items) if i not in collected]
         if pairs:
             try:
                 await self._classification.classified_many(pairs)
@@ -271,15 +307,16 @@ class HarvestPipeline:
                 is_cancel = isinstance(exc, asyncio.CancelledError)
                 err_msg = "分类保存被取消" if is_cancel else str(exc)
                 log.error("classified_many 失败: %s", err_msg)
-                await asyncio.shield(
-                    self._classification.failed_many([h for h, _ in pairs], err_msg)
-                )
+                # 同时回滚 pairs 与 missing_hashes（全部未落盘的 claimed_hashes）
+                await asyncio.shield(self._classification.failed_many(claimed_hashes, err_msg))
                 if is_cancel:
                     raise
+                missing_hashes = []
 
-        missing_hashes = [item.hash for i, item in enumerate(items) if i not in collected]
         if missing_hashes:
-            await self._classification.failed_many(missing_hashes, "分类器未返回结果")
+            await asyncio.shield(
+                self._classification.failed_many(missing_hashes, "分类器未返回结果")
+            )
         await self._bus.emit(Event(EventType.CLASSIFY_ALL_DONE, {}))
 
     async def _download_items(self, hashes: List[str], concurrency: int = 3):
@@ -377,13 +414,14 @@ class HarvestPipeline:
         finally:
             self._submitting_hashes.discard(hash_key)
 
-    async def reclassify(self, hashes: List[str]):
+    async def reclassify(self, hashes: List[str], *, exclude_category_locked: bool = False):
         hashes = list(dict.fromkeys(normalize_infohash(h) or h for h in hashes))
         stored = await self._store.get_many(hashes)
         items = [
             item
             for h in hashes
             if (item := stored.get(h)) is not None
+            and not (exclude_category_locked and item.category_locked)
             and item.status
             not in {
                 TaskStatus.adding,
@@ -396,7 +434,7 @@ class HarvestPipeline:
         ]
         if not items:
             return
-        await self._stream_classify(items)
+        await self._stream_classify(items, exclude_category_locked=exclude_category_locked)
 
     async def download(self, hashes: List[str]):
         await self._download_items(hashes)

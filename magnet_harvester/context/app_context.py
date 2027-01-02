@@ -143,7 +143,10 @@ class QBitRuntime:
         old_config = getattr(old_qbit, "config", None)
         new_qbit = self.client_factory(config=candidate)
         try:
-            connected = await new_qbit.ping()
+            connected = await asyncio.wait_for(new_qbit.ping(), timeout=5.0)
+        except asyncio.TimeoutError:
+            await new_qbit.close()
+            return {"status": "failed", "connected": False}
         except (Exception, asyncio.CancelledError):
             await new_qbit.close()
             raise
@@ -153,7 +156,7 @@ class QBitRuntime:
 
         try:
             await asyncio.to_thread(persist, candidate)
-        except (OSError, asyncio.CancelledError):
+        except BaseException:
             await new_qbit.close()
             raise
 
@@ -167,7 +170,7 @@ class QBitRuntime:
                 try:
                     await asyncio.to_thread(persist, old_config)
                     commit(old_config)
-                except OSError:
+                except (OSError, ValueError):
                     log.exception("热替换失败后回滚下载器配置持久化失败")
             if isinstance(exc, (RuntimeError, asyncio.CancelledError)):
                 raise
@@ -197,7 +200,7 @@ class QBitRuntime:
     ) -> None:
         if old_qbit is not None and old_qbit is not new_qbit:
             try:
-                await asyncio.wait_for(old_qbit.close(), timeout=10.0)
+                await asyncio.wait_for(old_qbit.close(), timeout=15.0)
             except asyncio.TimeoutError:
                 log.error("关闭旧下载器客户端超时")
             except Exception:

@@ -237,3 +237,113 @@ class TestCrawlTargetAdmissionWithFakeIp:
         admission = CrawlTargetAdmission(resolver=fake_resolver, allow_fake_ip=True)
         with pytest.raises(URLValidationError, match="private"):
             await admission.admit("https://internal.example")
+
+
+class TestDNSRebindingPeerGuard:
+    def test_validate_httpx_response_peer_blocks_private_ip(self):
+        from types import SimpleNamespace
+        from magnet_harvester.utils.url_validator import validate_httpx_response_peer
+
+        admission = CrawlTargetAdmission(allow_fake_ip=False)
+        bad_stream = SimpleNamespace(
+            get_extra_info=lambda k: ("127.0.0.1", 80) if k == "server_addr" else None
+        )
+        bad_resp = SimpleNamespace(extensions={"network_stream": bad_stream})
+        with pytest.raises(URLValidationError, match="private"):
+            validate_httpx_response_peer(bad_resp, admission, using_proxy=False)
+
+        # Egress proxy connects to proxy host; skip direct peer check
+        validate_httpx_response_peer(bad_resp, admission, using_proxy=True)
+
+        good_stream = SimpleNamespace(
+            get_extra_info=lambda k: ("93.184.216.34", 443) if k == "server_addr" else None
+        )
+        good_resp = SimpleNamespace(extensions={"network_stream": good_stream})
+        validate_httpx_response_peer(good_resp, admission, using_proxy=False)
+
+    async def test_page_fetcher_blocks_curl_cffi_private_primary_ip(self):
+        from contextlib import asynccontextmanager
+        from magnet_harvester.config import CrawlerConfig
+        from magnet_harvester.page_fetch import PageFetcher
+
+        admission = CrawlTargetAdmission(allow_fake_ip=False)
+        body_read = []
+
+        class FakeStreamResp:
+            status_code = 200
+            url = "https://rebind.example/page"
+            headers = {"content-type": "text/html"}
+            primary_ip = "127.0.0.1"
+            encoding = "utf-8"
+
+            async def aiter_content(self):
+                body_read.append(True)
+                yield b"<html>secret</html>"
+
+        class FakeSession:
+            @asynccontextmanager
+            async def stream(self, *_args, **_kwargs):
+                yield FakeStreamResp()
+
+        cfg = CrawlerConfig(timeout=5, egress_proxy="")
+        fetcher = PageFetcher(config=cfg, target_admission=admission)
+        with pytest.raises(URLValidationError, match="private"):
+            await fetcher._perform_http_request(FakeSession(), "https://rebind.example/page")
+        assert body_read == [], "body must not be read when primary_ip is private"
+
+        # With egress_proxy set, direct peer IP check is bypassed (peer is proxy)
+        cfg_proxy = CrawlerConfig(timeout=5, egress_proxy="http://127.0.0.1:7890")
+        fetcher_proxy = PageFetcher(config=cfg_proxy, target_admission=admission)
+        resp = await fetcher_proxy._perform_http_request(
+            FakeSession(), "https://rebind.example/page"
+        )
+        assert resp.status == 200
+
+    async def test_db_invalidate_and_close_discards_tracked_connection(self):
+        import tempfile
+        from pathlib import Path
+        from magnet_harvester.db import SQLiteDatabase
+
+        with tempfile.TemporaryDirectory() as d:
+            db = SQLiteDatabase(Path(d) / "t.db")
+            try:
+                async with db.read_tx() as conn:
+                    await conn.exec_driver_sql("SELECT 1")
+                assert len(db._live_aiosqlite_conns) == 1
+                engine = db.get_async_engine()
+                async with engine.connect() as sa_conn:
+                    raw = await sa_conn.get_raw_connection()
+                    engine.sync_engine.pool.dispatch.invalidate(
+                        raw.dbapi_connection, None, RuntimeError("disconnect")
+                    )
+                assert len(db._live_aiosqlite_conns) == 0
+            finally:
+                await db.dispose()
+
+    async def test_db_handle_error_fires_on_disconnect_sql_error(self):
+        import tempfile
+        from pathlib import Path
+        from sqlalchemy import event, text
+        from magnet_harvester.db import SQLiteDatabase
+
+        with tempfile.TemporaryDirectory() as d:
+            db = SQLiteDatabase(Path(d) / "t.db")
+            try:
+                async with db.read_tx() as conn:
+                    await conn.exec_driver_sql("SELECT 1")
+                assert len(db._live_aiosqlite_conns) == 1
+                engine = db.get_async_engine()
+
+                # Register marking listener before db's listener via insert=True so
+                # db's _on_handle_error observes ctx.is_disconnect == True end-to-end.
+                def _mark_disconnect(ctx):
+                    ctx.is_disconnect = True
+
+                event.listen(engine.sync_engine, "handle_error", _mark_disconnect, insert=True)
+
+                with pytest.raises(Exception):
+                    async with engine.connect() as sa_conn:
+                        await sa_conn.execute(text("SELECT * FROM nonexistent_table_for_test"))
+                assert len(db._live_aiosqlite_conns) == 0
+            finally:
+                await db.dispose()

@@ -6,6 +6,8 @@ import hashlib
 import re
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
+from magnet_harvester.utils.url_validator import URLValidationError, _validate_hostname
+
 MAX_TORRENT_BYTES = 4 * 1024 * 1024
 _MAX_DEPTH = 32
 _MAX_ITEMS = 100_000
@@ -114,9 +116,12 @@ def _validate_info(info: dict[bytes, _BValue]) -> str:
         raise ValueError("Unsupported torrent meta version")
     if info.get(b"meta version") == 2 and b"pieces" not in info:
         raise ValueError("Pure v2 torrents have no v1 btih; only v1/hybrid torrents are supported")
-    name = _display_name(info.get(b"name"))
     if b"name.utf-8" in info:
         name = _display_name(info[b"name.utf-8"])
+        if b"name" in info and (not isinstance(info[b"name"], bytes) or not info[b"name"]):
+            raise ValueError("Torrent name must be a nonempty byte string")
+    else:
+        name = _display_name(info.get(b"name"))
     piece_length = info.get(b"piece length")
     pieces = info.get(b"pieces")
     if not isinstance(piece_length, int) or piece_length <= 0:
@@ -137,18 +142,30 @@ def _validate_info(info: dict[bytes, _BValue]) -> str:
             if not isinstance(entry, dict):
                 raise ValueError("Torrent file entry must be a dictionary")
             total += _length(entry.get(b"length"))
-            path = entry.get(b"path")
-            if not isinstance(path, list) or not path:
-                raise ValueError("Torrent file path must be a nonempty list")
-            components = tuple(_path_component(part) for part in path)
             if b"path.utf-8" in entry:
                 alternate = entry[b"path.utf-8"]
                 if not isinstance(alternate, list) or not alternate:
                     raise ValueError("Torrent UTF-8 file path must be a nonempty list")
                 components = tuple(_path_component(part) for part in alternate)
-            if components in paths:
-                raise ValueError("Duplicate torrent file path")
-            paths.add(components)
+                if b"path" in entry:
+                    legacy_path = entry[b"path"]
+                    if (
+                        not isinstance(legacy_path, list)
+                        or not legacy_path
+                        or not all(isinstance(part, bytes) and part for part in legacy_path)
+                    ):
+                        raise ValueError("Torrent file path must be a nonempty list")
+            else:
+                path = entry.get(b"path")
+                if not isinstance(path, list) or not path:
+                    raise ValueError("Torrent file path must be a nonempty list")
+                components = tuple(_path_component(part) for part in path)
+            attr = entry.get(b"attr")
+            is_padding = isinstance(attr, bytes) and b"p" in attr
+            if not is_padding:
+                if components in paths:
+                    raise ValueError("Duplicate torrent file path")
+                paths.add(components)
     expected = (total + piece_length - 1) // piece_length
     if len(pieces) // 20 != expected:
         raise ValueError("Torrent piece count does not match its file lengths")
@@ -164,8 +181,9 @@ def _tracker(value: _BValue) -> str | None:
         if any(c.isspace() or ord(c) < 32 or 127 <= ord(c) < 160 for c in decoded):
             return None
         url = urlsplit(text)
+        scheme = (url.scheme or "").lower()
         if (
-            url.scheme not in {"http", "https", "udp"}
+            scheme not in {"http", "https", "udp"}
             or not url.hostname
             or url.username is not None
             or url.password is not None
@@ -174,9 +192,14 @@ def _tracker(value: _BValue) -> str | None:
             or url.fragment
         ):
             return None
-        _ = url.port  # 校验端口范围；不解析 DNS、不连接 tracker。
+        port = url.port  # 校验端口范围；不解析 DNS、不连接 tracker。
+        if port is not None and port == 0:
+            return None
+        if scheme == "udp" and port is None:
+            return None
+        _validate_hostname(url.hostname, allow_fake_ip=False)
         return text
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, URLValidationError):
         return None
 
 

@@ -1,7 +1,7 @@
 import AppKit
 
 enum StatusIcon {
-    enum Visual { case online, offline, paused, keyMissing, keyRejected }
+    enum Visual { case online, offline, paused, keyMissing, keyRejected, accessDenied }
 
     static func image(for visual: Visual) -> NSImage {
         let size = NSSize(width: 22, height: 22)
@@ -31,7 +31,7 @@ enum StatusIcon {
             case .offline: color = .systemRed
             case .paused: color = .systemGray
             case .keyMissing: color = .systemOrange
-            case .keyRejected: color = .systemRed
+            case .keyRejected, .accessDenied: color = .systemRed
             }
             let dotRect = NSRect(x: 13.4, y: 1.6, width: 7, height: 7)
             NSColor.windowBackgroundColor.setFill()

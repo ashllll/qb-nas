@@ -11,6 +11,7 @@ public enum StatusReport {
         let online: Bool
         let key_configured: Bool
         let key_rejected: Bool
+        let access_denied: Bool
         let key_source: String
         let queue_count: Int
         let tracked_job_count: Int
@@ -23,7 +24,8 @@ public enum StatusReport {
     }
 
     public static func signature(for snapshot: AgentSnapshot) -> String {
-        "\(snapshot.online)|\(snapshot.paused)|\(snapshot.queueCount)|\(snapshot.trackedJobCount)|\(snapshot.keyConfigured)|\(snapshot.keyRejected)|\(snapshot.keySourceDescription)|\(snapshot.lastError ?? "")|\(snapshot.results.count)|\(snapshot.lastSentAt ?? 0)|\(snapshot.lastCaptureAt ?? 0)|\(snapshot.baseURL)|\(snapshot.version)"
+        let safeBaseURL = Redact.urlSummary(snapshot.baseURL)
+        return "\(snapshot.online)|\(snapshot.paused)|\(snapshot.queueCount)|\(snapshot.trackedJobCount)|\(snapshot.keyConfigured)|\(snapshot.keyRejected)|\(snapshot.accessDenied)|\(snapshot.keySourceDescription)|\(snapshot.lastError ?? "")|\(snapshot.results.count)|\(snapshot.lastSentAt ?? 0)|\(snapshot.lastCaptureAt ?? 0)|\(safeBaseURL)|\(snapshot.version)"
     }
 
     @discardableResult
@@ -32,7 +34,11 @@ public enum StatusReport {
         settings: Settings,
         previousSignature: String
     ) -> String {
-        let sig = signature(for: snapshot)
+        let rawBaseURL = snapshot.baseURL.isEmpty ? settings.baseURLString : snapshot.baseURL
+        let safeBaseURL = Redact.urlSummary(rawBaseURL)
+        var effectiveSnapshot = snapshot
+        effectiveSnapshot.baseURL = safeBaseURL
+        let sig = signature(for: effectiveSnapshot)
         if sig == previousSignature { return previousSignature }
         let dir = settings.supportDir
         Settings.ensurePrivateDirectory(dir)
@@ -44,10 +50,11 @@ public enum StatusReport {
             online: snapshot.online,
             key_configured: snapshot.keyConfigured,
             key_rejected: snapshot.keyRejected,
+            access_denied: snapshot.accessDenied,
             key_source: snapshot.keySourceDescription,
             queue_count: snapshot.queueCount,
             tracked_job_count: snapshot.trackedJobCount,
-            base_url: snapshot.baseURL,
+            base_url: safeBaseURL,
             last_health_at: snapshot.lastHealthAt ?? 0,
             last_sent_at: snapshot.lastSentAt ?? 0,
             last_capture_label: snapshot.lastCaptureLabel ?? "",
@@ -55,7 +62,7 @@ public enum StatusReport {
             results: snapshot.results
         )
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let data = try? encoder.encode(payload) else { return previousSignature }
         let file = dir.appendingPathComponent("status.json")
         try? data.write(to: file, options: [.atomic])
