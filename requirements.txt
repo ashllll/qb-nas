@@ -48,7 +48,7 @@ httptools==0.8.0
     # via uvicorn
 httpx==0.28.1
     # via magnet-harvester
-idna==3.18
+idna==3.22
     # via
     #   anyio
     #   httpx
